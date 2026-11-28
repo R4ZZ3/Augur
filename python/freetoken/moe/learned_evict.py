@@ -276,3 +276,134 @@ def learned_ensure(cache, layer_id: int, expert_ids: torch.Tensor, rule: Learned
         USAGE_MAX=torch.iinfo(torch.int64).max, COLLECT_STATS=stats is not None, GLOBAL=rule.global_rule,
         num_warps=8 if block_c >= 2048 else 4,
     )
+
+
+@triton.jit(do_not_specialize=['K', 'num_cached', 'id_base', 'layer_id', 'gate', 'E', 'M', 'cpu_cap', 'cpu_thresh'])
+def _learned_ensure_hybrid_kernel(
+    query_ptr, weights_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
+    out_ptr, gpu_w_ptr, cpu_ids_ptr, src_ptr, dst_ptr, num_copy_ptr,
+    keep_ptr, valid_ptr, target_of_layer_ptr, counters_ptr, protect_ptr,
+    K, num_cached, id_base, layer_id, gate, E, M, cpu_cap, cpu_thresh,
+    BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, SLOT_BITS: tl.constexpr,
+    USAGE_MAX: tl.constexpr,
+):
+    """3-way learned-hybrid ensure: global keep-score eviction + rule.protect + coldest-miss CPU overflow."""
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+
+    k = tl.arange(0, BLOCK_K)
+    kmask = k < K
+    q = tl.load(query_ptr + k, mask=kmask, other=-1) + id_base
+    w = tl.load(weights_ptr + k, mask=kmask, other=0.0)
+    s = tl.load(slot_of_id_ptr + q, mask=kmask, other=-1)
+    hit = kmask & (s >= 0)
+    miss = kmask & (s == -1)
+    same = (q[:, None] == q[None, :]) & (k[:, None] > k[None, :]) & kmask[:, None] & kmask[None, :]
+    first = kmask & (tl.sum(same.to(tl.int32), axis=1) == 0)
+    first_miss = miss & first
+    tl.store(usage_ptr + s, step, mask=hit)
+    out = tl.where(hit, s, -1)
+
+    use_scores = gate != 0
+    if use_scores:
+        use_scores = tl.load(valid_ptr) != 0
+
+    # Split misses: route up to cpu_cap coldest misses (keep < cpu_thresh) to CPU; rest fetch to GPU.
+    is_cpu_first = tl.zeros([BLOCK_K], dtype=tl.int1)
+    if use_scores and (cpu_cap > 0):
+        t_m = tl.load(target_of_layer_ptr + layer_id)
+        if t_m >= 0:
+            local_e = tl.where(first_miss, q - id_base, 0)
+            m_score = tl.load(keep_ptr + t_m * E + local_e, mask=first_miss, other=1.0)
+            cand_k = first_miss & (m_score < cpu_thresh)
+            for _ in tl.range(cpu_cap):
+                if tl.sum(cand_k.to(tl.int32)) > 0:
+                    sc = tl.where(cand_k, m_score, float('inf'))
+                    low = tl.min(sc)
+                    best_q = tl.min(tl.where(cand_k & (sc == low), q, 0x7FFFFFFF))
+                    pick = cand_k & (q == best_q)
+                    is_cpu_first = is_cpu_first | pick
+                    cand_k = cand_k & ~pick
+
+    is_cpu_route = miss & (tl.sum(((q[:, None] == q[None, :]) & is_cpu_first[None, :]).to(tl.int32), axis=1) > 0)
+    first_gpu_miss = first_miss & ~is_cpu_first
+    gpu_miss = miss & ~is_cpu_route
+    rank_gpu = tl.sum(((q[None, :] < q[:, None]) & first_gpu_miss[None, :]).to(tl.int32), axis=1)
+    num_gpu_miss = tl.sum(first_gpu_miss.to(tl.int32))
+    tl.store(num_copy_ptr, num_gpu_miss.to(tl.int64))
+
+    if num_gpu_miss > 0:
+        tl.debug_barrier()
+        c = tl.arange(0, BLOCK_C)
+        cmask = c < num_cached
+        u0 = tl.load(usage_ptr + c, mask=cmask, other=USAGE_MAX)
+        evictable = cmask & (u0 != step) & ~((u0 > tl.load(protect_ptr)) & (u0 <= tl.load(protect_ptr + 1)))
+        batch = tl.full([BLOCK_K], -1, tl.int32)
+        if use_scores:
+            owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
+            owned = cmask & (owner >= 0)
+            target = tl.load(target_of_layer_ptr + tl.where(owned, owner // E, 0), mask=owned, other=-1)
+            scored = evictable & (target >= 0)
+            score = tl.load(keep_ptr + target * E + tl.where(owned, owner % E, 0), mask=scored, other=0.0)
+            score = tl.where(scored, score, -1.0)
+            packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
+            cand = evictable
+            for i in tl.range(num_gpu_miss):
+                low = tl.min(tl.where(cand, score, float('inf')))
+                best = tl.min(tl.where(cand & (score == low), packed, 0x7FFFFFFFFFFFFFFF))
+                v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                batch = tl.where(k == i, v, batch)
+                cand = cand & (c != v)
+            tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
+            tl.debug_barrier()
+        else:
+            umax = tl.full([BLOCK_C], USAGE_MAX, u0.dtype)
+            u = tl.where(evictable, u0, umax)
+            for i in tl.range(num_gpu_miss):
+                v = tl.argmin(u, axis=0).to(tl.int32)
+                batch = tl.where(k == i, v, batch)
+                u = tl.where(c == v, umax, u)
+
+        for i in tl.range(num_gpu_miss):
+            victim = _gather(batch, i, k)
+            old = tl.load(id_of_slot_ptr + victim)
+            if old >= 0:
+                tl.store(slot_of_id_ptr + old, -1)
+            e = tl.sum(tl.where((rank_gpu == i) & first_gpu_miss, q, 0))
+            tl.store(id_of_slot_ptr + victim, e)
+            tl.store(slot_of_id_ptr + e, victim)
+            tl.store(usage_ptr + victim, step)
+            tl.store(dst_ptr + i, victim)
+            tl.store(src_ptr + i, e - id_base)
+            out = tl.where((rank_gpu == i) & gpu_miss, victim, out)
+
+    tl.store(cpu_ids_ptr + k, tl.where(is_cpu_route, q - id_base, -1), mask=kmask)
+    tl.store(gpu_w_ptr + k, tl.where(is_cpu_route, 0.0, w), mask=kmask)
+    tl.store(out_ptr + k, tl.where(is_cpu_route, 0, out), mask=kmask)
+
+
+def learned_ensure_hybrid(
+    cache, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, rule: LearnedEvict,
+    cpu_cap: int, cpu_thresh: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """3-way learned-hybrid ensure: global keep eviction + rule.protect + coldest-miss CPU split."""
+    query = expert_ids.view(-1)
+    w_flat = weights.contiguous().view(-1)
+    k = query.numel()
+    num_cached = cache.id_of_slot.numel()
+    assert query.dtype == torch.int32 and query.is_contiguous()
+    gpu_w = torch.empty_like(w_flat)
+    cpu_ids = torch.empty_like(query)
+    block_c = max(2, triton.next_power_of_2(num_cached))
+    slot_bits = block_c.bit_length() - 1
+    _learned_ensure_hybrid_kernel[(1,)](
+        query, w_flat, cache.slot_for_id.view(-1), cache.id_of_slot, cache.usage, cache.step,
+        query, gpu_w, cpu_ids, cache.src_indices, cache.evict_slots, cache.num_indices,
+        rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
+        k, num_cached, layer_id * cache.num_experts, layer_id, int(layer_id >= rule.start_layer),
+        cache.num_experts, rule.keep.shape[0], int(cpu_cap), float(cpu_thresh),
+        BLOCK_K=max(2, triton.next_power_of_2(k)), BLOCK_C=block_c, SLOT_BITS=slot_bits,
+        USAGE_MAX=torch.iinfo(torch.int64).max,
+        num_warps=8 if block_c >= 2048 else 4,
+    )
+    return expert_ids, gpu_w.view_as(weights), cpu_ids.view_as(expert_ids)

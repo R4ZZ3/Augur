@@ -85,6 +85,7 @@ class SpecRouteHooks(StripedDemandHooks):
     """The striped demand copy, plus the recorder and the predictor described in the module text."""
 
     single_request = False  # verify steps get their own callbacks; before_verify refuses larger batches
+    supports_hybrid = True  # _decode_hybrid calls observe(), copy_missing(), and reads keep-guided expert_recency
 
     def __init__(self, num_layers: int, num_experts: int, stripes: int, top_k: int, rows: int,
                  record_dir: str | None, predictor_path: str | None, capacity: int = 640):
@@ -114,6 +115,10 @@ class SpecRouteHooks(StripedDemandHooks):
         self.oracle_mode = ""
         self.finished = 0
         self.stage = self.staging = False
+        self.conf_stop = 0.0
+        self.hybrid_3way = False
+        self.hybrid_cpu_cap = 1
+        self.hybrid_cpu_thresh = 0.30
 
     # -- setup -----------------------------------------------------------------------
 
@@ -142,6 +147,8 @@ class SpecRouteHooks(StripedDemandHooks):
         if got != expected:
             raise ValueError(f"{self.predictor_path}: trained for {got}, the engine runs {expected}")
         self.model = {name: value.to(dev) for name, value in saved["state"].items()}
+        self.model_arch = str(config.get("arch", "legacy"))
+        self.model_num_heads = int(config.get("num_heads", 4))
         inputs = tuple(config.get("inputs", PER_STEP_INPUTS))
         if inputs[:3] != PER_STEP_INPUTS or inputs[3:] not in ((), ("token",)):
             raise ValueError(f"{self.predictor_path}: the engine does not have the inputs {inputs}")
@@ -153,18 +160,27 @@ class SpecRouteHooks(StripedDemandHooks):
             share = (saved["token_uses"].float() + prior * base) / (saved["token_rows"].float().view(-1, 1) + prior)
             share = torch.cat([share, share.new_full((1, share.shape[1]), base)])
             share = (share * 255).round().clamp(0, 255).to(torch.uint8)
+            # FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048 keeps only the top-K most frequent tokens in GPU
+            # memory (~20 MiB = ~6 slots) so the lookup runs inside the predictor CUDA graph with
+            # zero tokens.cpu() host sync. Otherwise FREETOKEN_SPEC_TOKEN_TABLE=host (default) keeps
+            # the full table in pinned host memory.
+            gpu_topk = int(os.environ.get("FREETOKEN_SPEC_TOKEN_GPU_TOPK", "2048"))
             ids = saved["token_ids"].long()
-            line = torch.full((int(ids.max()) + 2,), ids.numel(), dtype=torch.int64)
+            if 0 < gpu_topk < ids.numel():
+                top = torch.topk(saved["token_rows"].float(), gpu_topk).indices.sort().values
+                share = torch.cat([share[top], share[-1:]], dim=0)
+                ids = ids[top]
+                self.token_on_host = False
+            else:
+                self.token_on_host = os.environ.get("FREETOKEN_SPEC_TOKEN_TABLE", "host") == "host"
+            line = torch.full((int(saved["token_ids"].max()) + 2,), ids.numel(), dtype=torch.int64)
             line[ids] = torch.arange(ids.numel())
-            # FREETOKEN_SPEC_TOKEN_TABLE=host keeps the table in pinned host memory, so that its
-            # device memory goes to expert slots. A step then copies its own lines to the device.
-            self.token_on_host = os.environ.get("FREETOKEN_SPEC_TOKEN_TABLE", "gpu") == "host"
             if self.token_on_host:
                 self.token_share, self.token_line = share.pin_memory(), line
                 self.token_lines = torch.zeros((self.rows, share.shape[1]), dtype=torch.uint8).pin_memory()
             else:
                 self.token_share, self.token_line = share.to(dev), line.to(dev)
-            logger.info("spec routes: token table of %d tokens, %.0f MiB on the %s", ids.numel(), share.numel() / 2**20,
+            logger.info("spec routes: token table of %d tokens, %.1f MiB on the %s", ids.numel(), share.numel() / 2**20,
                         "host" if self.token_on_host else "device")
         self.decay = float(config["ema_decay"])
         self.threshold = float(os.environ.get("FREETOKEN_SPEC_PREFETCH_THRESHOLD", config["threshold"]))
@@ -192,6 +208,17 @@ class SpecRouteHooks(StripedDemandHooks):
         self.plan_num = z(L, 1, dtype=torch.int64)
         self.row_is_first = torch.tensor([1.0] + [0.0] * (self.rows - 1), device=dev)
         self.row_position = torch.arange(self.rows, device=dev) / self.rows
+        # Dynamic draft confidence stop: cut verify rows after the first draft with top-1 prob < conf_stop.
+        self.conf_stop = float(os.environ.get("FREETOKEN_SPEC_CONF_STOP", "0.55"))
+        self.conf_min_rows = max(1, min(self.rows, int(os.environ.get("FREETOKEN_SPEC_CONF_MIN_ROWS", "1"))))
+        self.active_rows = torch.full((1,), self.rows, dtype=torch.int64, device=dev)
+        self._row_idx = torch.arange(self.rows, dtype=torch.int64, device=dev).view(-1, 1)
+        # 3-way learned-hybrid (global keep eviction + rule.protect prefetch + resident overlap + CPU cold overflow).
+        self.hybrid_3way = os.environ.get("FREETOKEN_SPEC_HYBRID_3WAY", "0") == "1"
+        self.hybrid_cpu_cap = int(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_CAP", "1"))
+        self.hybrid_cpu_thresh = float(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_THRESH", "0.30"))
+        if self.conf_stop > 0.0:
+            logger.info("spec routes: dynamic draft confidence stop at p < %.2f (min rows %d)", self.conf_stop, self.conf_min_rows)
         # A second copy state with its own stream: prefetch copies must not queue behind demand copies.
         self.pdemand = StripedDemand(L, E, self.stripes_count(), stage_slots=1, device=dev)
         oracle = os.environ.get("FREETOKEN_SPEC_ORACLE_DIR")
@@ -222,13 +249,13 @@ class SpecRouteHooks(StripedDemandHooks):
                         early, self.early_threshold, self.early_budget, P)
         if os.environ.get("FREETOKEN_SPEC_STAGE", "0") == "1":
             self._reserve_stage(dev)
-        # PREDICT_GRAPH=1: the predictor of a verify step is one CUDA graph (about 30 kernels in one launch).
+        # PREDICT_GRAPH=1 (default when not using oracle): the predictor of a verify step is one CUDA graph.
         # The token lines are read before the launch. The oracle reads host state per step.
-        self.graph_predictor = os.environ.get("FREETOKEN_SPEC_PREDICT_GRAPH", "0") == "1"
+        self.graph_predictor = os.environ.get("FREETOKEN_SPEC_PREDICT_GRAPH", "0" if self.oracle_mode else "1") == "1"
         if self.graph_predictor and self.oracle_mode:
             raise ValueError("FREETOKEN_SPEC_PREDICT_GRAPH does not work with the oracle")
-        # AFTER_GRAPH=1: the counters and the history update after a verify step are one CUDA graph (about 20 kernels).
-        self.graph_after = os.environ.get("FREETOKEN_SPEC_AFTER_GRAPH", "0") == "1"
+        # AFTER_GRAPH=1 (default when not using early prefetch): counters and history update as one CUDA graph.
+        self.graph_after = os.environ.get("FREETOKEN_SPEC_AFTER_GRAPH", "0" if self.early is not None else "1") == "1"
         if self.graph_after and self.early is not None:
             raise ValueError("FREETOKEN_SPEC_AFTER_GRAPH does not work with the early prefetch")
         if self.evict:
@@ -236,7 +263,7 @@ class SpecRouteHooks(StripedDemandHooks):
                 keep=z(L, E, dtype=torch.float32), valid=z(1, dtype=torch.int32),
                 target_of_layer=torch.arange(L, dtype=torch.int32, device=dev), start_layer=0,
                 counters=z(3, dtype=torch.int64),
-                global_rule=os.environ.get("FREETOKEN_SPEC_EVICT_GLOBAL", "0") == "1",
+                global_rule=os.environ.get("FREETOKEN_SPEC_EVICT_GLOBAL", "1") == "1",
             )
         logger.info("spec routes: predictor %s, prefetch %s (p >= %.2f, at most %d per layer), learned eviction %s",
                     self.predictor_path, self.prefetch, self.threshold, M, self.evict)
@@ -393,6 +420,9 @@ class SpecRouteHooks(StripedDemandHooks):
             self.step_index.fill_(r)
             self.demand.gen.fill_(r + 1)
         hidden, q = proposer.state_hidden[0], proposer.state_q[0]
+        if self.conf_stop > 0.0:
+            keep_draft = (q.float().amax(-1) >= self.conf_stop).to(torch.int64).cumprod(0).sum()
+            self.active_rows.copy_((keep_draft + 1).clamp(min=self.conf_min_rows, max=self.rows).view(1))
         rec = self.rec
         if rec is not None:
             if r < self.capacity:
@@ -417,7 +447,8 @@ class SpecRouteHooks(StripedDemandHooks):
 
     def _predict_in_graph(self, hidden: torch.Tensor, q: torch.Tensor, tokens: torch.Tensor) -> None:
         """``_predict`` as one graph launch. The graph reads fixed buffers, so the inputs are copied into them first."""
-        values = (hidden, q, tokens) if self.token_share is None else (hidden, q, tokens, self._token_share(tokens))
+        # When token table is on GPU (token_on_host=False), _token_share runs inside the graph with zero host sync.
+        values = (hidden, q, tokens, self._token_share(tokens)) if (self.token_share is not None and self.token_on_host) else (hidden, q, tokens)
         inputs = self.predict_inputs
         if inputs is None or any(a.shape != b.shape or a.dtype != b.dtype for a, b in zip(inputs, values)):
             inputs = self.predict_inputs = tuple(torch.empty_like(value) for value in values)
@@ -527,32 +558,80 @@ class SpecRouteHooks(StripedDemandHooks):
         ``lines``: the token lines of ``tokens`` when the caller has read them already.
         """
         m, L, E = self.model, self.num_layers, self.num_experts
-        dtype = m["inp.weight"].dtype
         qf = q.float()
         top1 = torch.cat([qf.new_ones(1), qf.amax(-1)])
         entropy = torch.cat([qf.new_zeros(1), -(qf * qf.clamp_min(1e-9).log()).sum(-1) / math.log(q.shape[-1])])
         scalars = torch.stack([self.row_is_first, top1, entropy, self.row_position], dim=1)
-        x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["norm.weight"].float(), m["norm.bias"].float())
-        x = torch.cat([x, scalars], dim=1).to(dtype)
-        h = torch.nn.functional.gelu(torch.nn.functional.linear(x, m["inp.weight"], m["inp.bias"]))
-        h = h + torch.nn.functional.gelu(torch.nn.functional.linear(h, m["mid.weight"], m["mid.bias"]))
         features = round_features(self.ema, self.last, self.anchor)
         share = None
         if self.token_share is not None:
             share = (self._token_share(tokens) if lines is None else lines).view(-1, L, E)
-        now = torch.nn.functional.linear(h, m["now.weight"], m["now.bias"]).float().view(-1, L, E)
-        if share is not None:
-            now = now + m["now_scale"][3].float() * share
-        now = now.amax(0) + (m["now_scale"][:3].float() * features).sum(0)
-        if self.learned is not None:
-            future = torch.nn.functional.linear(h, m["future.weight"], m["future.bias"]).float().view(-1, L, E)
+        if self.model_arch == "sep_v10":
+            dtype = m["now.inp.weight"].dtype
+            nx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["now.norm.weight"].float(), m["now.norm.bias"].float())
+            nx = torch.cat([nx, scalars], dim=1).to(dtype)
+            nh = torch.nn.functional.gelu(torch.nn.functional.linear(nx, m["now.inp.weight"], m["now.inp.bias"]))
+            nh = nh + torch.nn.functional.gelu(torch.nn.functional.linear(nh, m["now.mid.weight"], m["now.mid.bias"]))
+            H = self.model_num_heads
+            R, W = nh.shape
+            D = W // H
+            an = torch.nn.functional.layer_norm(nh.float(), (W,), m["now.attn_norm.weight"].float(), m["now.attn_norm.bias"].float()).to(dtype)
+            qkv = torch.nn.functional.linear(an, m["now.attn_qkv.weight"], m["now.attn_qkv.bias"]).view(R, 3, H, D)
+            aq, ak, av = qkv[:, 0].transpose(0, 1), qkv[:, 1].transpose(0, 1), qkv[:, 2].transpose(0, 1)
+            att = torch.softmax(torch.matmul(aq, ak.transpose(-2, -1)) * (D ** -0.5), dim=-1)
+            aout = torch.matmul(att, av).transpose(0, 1).contiguous().view(R, W)
+            nh = nh + m["now.attn_scale"].to(dtype) * torch.nn.functional.linear(aout, m["now.attn_out.weight"], m["now.attn_out.bias"])
+            n_sc = m["now.scale"].float().unsqueeze(0) + torch.nn.functional.linear(nh, m["now.gate.weight"], m["now.gate.bias"]).float().view(R, 4, L, 1)
+            now = torch.nn.functional.linear(nh, m["now.head.weight"], m["now.head.bias"]).float().view(R, L, E)
+            now = now + (n_sc[:, :3] * features.unsqueeze(0)).sum(1)
             if share is not None:
-                future = future + m["future_scale"][3].float() * share
-            future = future.amax(0) + (m["future_scale"][:3].float() * features).sum(0)
-            keep = torch.sigmoid(future)
-            self.learned.keep.copy_(keep)
-            # the victim kernel needs finite scores
-            self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
+                now = now + n_sc[:, 3] * share
+            if self.conf_stop > 0.0:
+                rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
+                now = torch.where(rmask, now, now.new_full((), float("-inf")))
+            now = now.amax(0)
+            if self.learned is not None:
+                fx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["fut.norm.weight"].float(), m["fut.norm.bias"].float())
+                fx = torch.cat([fx, scalars], dim=1).to(dtype)
+                fh = torch.nn.functional.gelu(torch.nn.functional.linear(fx, m["fut.inp.weight"], m["fut.inp.bias"]))
+                fh = fh + torch.nn.functional.gelu(torch.nn.functional.linear(fh, m["fut.mid.weight"], m["fut.mid.bias"]))
+                plog = torch.nn.functional.linear(torch.cat([fh, scalars.to(dtype)], dim=1), m["fut.pool.weight"], m["fut.pool.bias"]).float()
+                if self.conf_stop > 0.0:
+                    plog = torch.where(self._row_idx < self.active_rows, plog, plog.new_full((), float("-inf")))
+                w = torch.softmax(plog, dim=0)
+                h_step = (w.to(dtype) * fh).sum(0)
+                f_sc = m["fut.scale"].float() + torch.nn.functional.linear(h_step, m["fut.gate.weight"], m["fut.gate.bias"]).float().view(4, L, 1)
+                future = torch.nn.functional.linear(h_step, m["fut.head.weight"], m["fut.head.bias"]).float().view(L, E)
+                future = future + (f_sc[:3] * features).sum(0)
+                if share is not None:
+                    future = future + f_sc[3] * (w.view(R, 1, 1) * share).sum(0)
+                keep = torch.sigmoid(future)
+                self.learned.keep.copy_(keep)
+                self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
+                if self.cache is not None and getattr(self.cache, "decode_target", None) == "hybrid":
+                    self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
+        else:
+            dtype = m["inp.weight"].dtype
+            x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["norm.weight"].float(), m["norm.bias"].float())
+            x = torch.cat([x, scalars], dim=1).to(dtype)
+            h = torch.nn.functional.gelu(torch.nn.functional.linear(x, m["inp.weight"], m["inp.bias"]))
+            h = h + torch.nn.functional.gelu(torch.nn.functional.linear(h, m["mid.weight"], m["mid.bias"]))
+            now = torch.nn.functional.linear(h, m["now.weight"], m["now.bias"]).float().view(-1, L, E)
+            if share is not None:
+                now = now + m["now_scale"][3].float() * share
+            if self.conf_stop > 0.0:
+                rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
+                now = torch.where(rmask, now, now.new_full((), float("-inf")))
+            now = now.amax(0) + (m["now_scale"][:3].float() * features).sum(0)
+            if self.learned is not None:
+                future = torch.nn.functional.linear(h, m["future.weight"], m["future.bias"]).float().view(-1, L, E)
+                if share is not None:
+                    future = future + m["future_scale"][3].float() * share
+                future = future.amax(0) + (m["future_scale"][:3].float() * features).sum(0)
+                keep = torch.sigmoid(future)
+                self.learned.keep.copy_(keep)
+                # the victim kernel needs finite scores
+                self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
         if self.stage:
             if self.oracle_mode == "step":
                 known = self.finished < len(self.oracle) and self.rounds < self.oracle[self.finished].shape[0]
@@ -652,9 +731,12 @@ class SpecRouteHooks(StripedDemandHooks):
             self.staging = False
         if topk_ids.shape != (self.rows, self.top_k) or router_logits is None:
             return  # not a verify step of one request
+        if self.conf_stop > 0.0:
+            keep = self._row_idx < self.active_rows
+            topk_ids.copy_(torch.where(keep, topk_ids, topk_ids[:1].expand_as(topk_ids)))
         if layer_id == 0:
             self.staging = self.stage
-        if layer_id == 0 and self.model is not None and self.prefetch:
+        if layer_id == 0 and self.model is not None and self.prefetch and (getattr(self.cache, "decode_target", None) != "hybrid" or self.hybrid_3way):
             self._prefetch_all()
         ids = topk_ids.reshape(-1).to(torch.int64)
         self.cur_ids[layer_id].copy_(ids)

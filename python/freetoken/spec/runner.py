@@ -123,12 +123,14 @@ class SpecRunner:
         if timing is not None:
             timing.mark("forward_end")
         proposal, self._proposal = self._proposal, None
+        max_drafts = (hooks.active_rows - 1) if (hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0) else None
         if proposal.draft_support_probs is not None:
             out, emitted = reject_with_draft_probs(
                 logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
+                max_drafts=max_drafts,
             )
         else:
-            out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+            out, emitted = reject(logits, drafts, sample_args, engine.sampler, max_drafts=max_drafts)
         if hooks is not None:
             hooks.after_verify(batch, out, emitted)
         host = self._host[:bs]

@@ -991,7 +991,7 @@ class Engine:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
         self.moe_offload_cache = cache
         if self.decode_hooks is not None:
-            _refuse_hooks_bypass(cache)
+            _refuse_hooks_bypass(cache, self.decode_hooks)
             cache.decode_hooks = self.decode_hooks
             self.decode_hooks.bind(self, cache)
         return cache
@@ -1725,7 +1725,7 @@ def _parse_cpu_layers_spec(spec: str, num_moe_layers: int) -> frozenset[int]:
     return frozenset(round(i * num_moe_layers / k) for i in range(k))
 
 
-def _refuse_hooks_bypass(cache: OffloadMoeCache) -> None:
+def _refuse_hooks_bypass(cache: OffloadMoeCache, hooks=None) -> None:
     """Refuse decode hooks on a resolved cache whose decode path would skip them.
 
     The hooks (predictor prefetch, learned and shared eviction, striped demand copies) run only on the
@@ -1739,8 +1739,10 @@ def _refuse_hooks_bypass(cache: OffloadMoeCache) -> None:
     fetch, --moe-cache-scope, mixed formats), not the CLI flags, and runs before graph capture.
     """
     problems = []
-    if cache.decode_target != "gpu":
-        problems.append(f"decode target {cache.decode_target!r} (needs 'gpu': every layer on the GPU offload path)")
+    h = hooks if hooks is not None else getattr(cache, "decode_hooks", None)
+    allowed = ("gpu", "hybrid") if getattr(h, "supports_hybrid", False) else ("gpu",)
+    if cache.decode_target not in allowed:
+        problems.append(f"decode target {cache.decode_target!r} (needs {allowed!r})")
     if cache.cpu_layer_ids:
         problems.append(f"CPU or locked MoE layers {sorted(cache.cpu_layer_ids)}")
     if cache.locked_hybrid:

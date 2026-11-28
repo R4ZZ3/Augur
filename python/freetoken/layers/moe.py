@@ -286,11 +286,11 @@ class OffloadMoELayer(MoELayer):
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
-        if cache.decode_target == "hybrid":
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         hooks = cache.decode_hooks
         if hooks is not None:
             hooks.observe(self.layer_id, hidden_states, router_logits, topk_ids)
+        if cache.decode_target == "hybrid":
+            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         if _OVERLAP_RESIDENT:
             return self._decode_overlap(cache, hooks, hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)
@@ -331,7 +331,32 @@ class OffloadMoELayer(MoELayer):
         # complete payload or the bank's zero fill (never uninitialized storage), times weight 0
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
+        hooks = cache.decode_hooks
+        if hooks is not None and getattr(hooks, "hybrid_3way", False) and getattr(hooks, "learned", None) is not None and _OVERLAP_RESIDENT:
+            from freetoken.moe.learned_evict import learned_ensure_hybrid
+            from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+            from freetoken.layers.quantization.moe.base import limit_or_inf
+            from freetoken.moe.legacy_format import canonical_role
+
+            resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+            gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(
+                cache, self.layer_id, topk_ids, topk_weights, hooks.learned,
+                hooks.hybrid_cpu_cap, hooks.hybrid_cpu_thresh,
+            )
+            if getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+                cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
+            # 3-way overlap: CPU cold misses + PCIe hot fetches + GPU Pass-1 resident GEMM all run concurrently.
+            pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
+            finish = hooks.begin_copy(cache, self.layer_id)
+            t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+            gpu_out = fused_experts_decode_fp8_blockscale_split(
+                hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                gpu_w, gpu_slots, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+            )
+            return executor.decode_sync(pending, add_to=gpu_out)
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        if hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+            cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -340,7 +365,8 @@ class OffloadMoELayer(MoELayer):
             executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
         )
 
-        cache.copy_missing()
+        if hooks is None or not hooks.copy_missing(cache, self.layer_id):
+            cache.copy_missing()
         gpu_routed = self._expert_gemm(
             cache,
             hidden_states,

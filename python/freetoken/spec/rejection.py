@@ -20,11 +20,15 @@ def reject(
     drafts: torch.Tensor,   # [bs, k] int64
     args: BatchSamplingArgs,
     sampler: Sampler,
+    max_drafts: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """(out [bs, k+1], emitted [bs]): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
     bs, k = drafts.shape
     target = sampler.sample_verify(logits, args, drafts).view(bs, k + 1).to(torch.int64)
-    emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
+    match = drafts == target[:, :k]
+    if max_drafts is not None:
+        match = match & (torch.arange(k, device=drafts.device).unsqueeze(0) < max_drafts.view(-1, 1))
+    emitted = match.to(torch.int64).cumprod(dim=1).sum(dim=1)
     return target, emitted
 
 
@@ -35,13 +39,14 @@ def reject_with_draft_probs(
     q: torch.Tensor,        # [bs, k, K] q over support
     args: BatchSamplingArgs,
     sampler: Sampler,
+    max_drafts: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``reject`` for drafts sampled from q: slot j accepts d with probability min(1, p(d)/q(d)) and on a reject samples max(0, p - q); greedy rows and rows whose q is not a distribution take the one-hot result."""
     from freetoken.engine.sample import sampling_module
 
     p = sampler.probs(logits, args, drafts)
     if p is None:
-        return reject(logits, drafts, args, sampler)
+        return reject(logits, drafts, args, sampler, max_drafts=max_drafts)
     bs, k = drafts.shape
     p = p.view(bs, k + 1, -1)
     # a NaN or a wrong total in q would reach the target's output through the residual
@@ -54,10 +59,13 @@ def reject_with_draft_probs(
     # a row without a usable q verifies with q one-hot at its draft, which is ``reject``: accept with p(d), else sample p without d; a greedy row's p is one-hot at its argmax
     q_d = torch.where(ok.view(-1, 1), (q * (support == d)).sum(dim=-1), 1.0)
     accept = torch.rand_like(p_d) * q_d < p_d
+    if max_drafts is not None:
+        accept = accept & (torch.arange(k, device=p.device).unsqueeze(0) < max_drafts.view(-1, 1))
     emitted = accept.to(torch.int64).cumprod(dim=1).sum(dim=1)
     rows = torch.arange(bs, device=p.device)
     slot = emitted.clamp(max=k - 1)
-    rejected = (emitted < k).view(-1, 1)
+    limit = k if max_drafts is None else max_drafts.view(-1, 1)
+    rejected = emitted.view(-1, 1) < limit
     # the residual max(0, p - q) at the first rejected slot; the bonus row is p itself
     pick = p[rows, emitted]
     pick.scatter_add_(1, support[rows, slot], -q[rows, slot] * rejected)
