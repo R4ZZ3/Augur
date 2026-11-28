@@ -39,6 +39,12 @@ class DecodeHooks:
     def after_decode(self, step: int, consumed: torch.Tensor, sampled: torch.Tensor) -> None:
         """Called after decode step ``step``: ``consumed`` is its input token, ``sampled`` the next."""
 
+    def before_verify(self, batch, proposer) -> None:
+        """Called before the forward of a speculative verify step; ``proposer`` holds the draft state of the step."""
+
+    def after_verify(self, batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
+        """Called after a verify step: ``out`` are the target's tokens per row, ``emitted`` the accepted draft count."""
+
     def observe(self, layer_id: int, hidden: torch.Tensor, router_logits: torch.Tensor | None,
                 topk_ids: torch.Tensor) -> None:
         """Called per decode MoE layer before ``topk_ids`` is rewritten into slot ids."""
@@ -50,6 +56,17 @@ class DecodeHooks:
         also made the current stream wait for its copy before the expert GEMM.
         """
         return False
+
+    def begin_copy(self, cache: OffloadMoeCache, layer_id: int):
+        """Like ``copy_missing``, but return a ``finish`` callable instead of joining (EXP538).
+
+        The caller may enqueue work that reads no missing expert (the resident routes) on the
+        current stream, then must call ``finish()`` before any work that reads a missing expert.
+        ``finish`` joins the copy and enqueues the rest of the hook's per-layer schedule, with the
+        same dependencies as ``copy_missing``. Hooks without this split raise, so the overlap path
+        fails closed instead of running an unsupported schedule.
+        """
+        raise RuntimeError(f"{type(self).__name__} cannot split its copy (FREETOKEN_OVERLAP_RESIDENT)")
 
 
 def charge_reservation(engine, hooks: DecodeHooks) -> int:

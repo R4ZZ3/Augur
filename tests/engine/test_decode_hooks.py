@@ -54,6 +54,8 @@ def test_refuses_unsupported_settings_and_names_each():
 
 def test_missing_package_is_a_clear_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "commitmoe_prefetch", None)  # makes the import fail
+    # an earlier test may have imported the submodule; a cached submodule is returned without its parent
+    monkeypatch.setitem(sys.modules, "commitmoe_prefetch.freetoken", None)
     with pytest.raises(RuntimeError, match="commitmoe-prefetch"):
         _load_decode_hooks(_cfg())
 
@@ -162,7 +164,7 @@ class _Cache:
     def copy_missing(self):
         self.log.append(("engine copy",))
 
-    def bank_views(self):
+    def pool_bank_views(self, layer_id):
         return None
 
     def alphas_for_slots(self, layer_id):
@@ -213,3 +215,52 @@ def test_flags_parse():
                   "--moe-demand-copy-stripes", "16")
     assert args.expert_predictor == "RASMUS/predictor"
     assert args.pretouch_host_banks is True and args.moe_demand_copy_stripes == 16
+
+
+# _refuse_hooks_bypass: the hooks run only on the GPU offload path of OffloadMoELayer.decode. A CPU layer or a
+# hybrid target returns before hooks.observe/copy_missing, and learned_ensure needs one global slot space. The
+# fake caches below stand for the cache state after every engine resolution step: the explicit flags
+# (--moe-strategy hybrid, --moe-cpu-layers 3) and the auto cases (--moe-cpu-layers auto or the pin probe resolving
+# CPU layers while the decode target stays "gpu", locked fetch, several pools from --moe-cache-scope or mixed formats).
+def _resolved_cache(**changes):
+    state = dict(decode_target="gpu", cpu_layer_ids=frozenset(), locked_hybrid=frozenset(), pool_sizes=[3237])
+    state.update(changes)
+    return SimpleNamespace(**state)
+
+
+def test_hooks_accept_a_gpu_offload_cache_with_one_pool():
+    from freetoken.engine.engine import _refuse_hooks_bypass
+
+    _refuse_hooks_bypass(_resolved_cache())
+
+
+@pytest.mark.parametrize("changes, words", [
+    (dict(decode_target="hybrid"), "decode target 'hybrid'"),                      # explicit --moe-strategy hybrid
+    (dict(decode_target="cpu", cpu_layer_ids=frozenset(range(40))), "decode target 'cpu'"),
+    (dict(cpu_layer_ids=frozenset({3})), "CPU or locked MoE layers [3]"),          # explicit --moe-cpu-layers
+    (dict(cpu_layer_ids=frozenset({30, 31})), "CPU or locked MoE layers [30, 31]"),  # auto: probe resolved layers
+    (dict(decode_target="hybrid", cpu_layer_ids=frozenset({5}), locked_hybrid=frozenset({5})),
+     "locked-fetch layers [5]"),
+    (dict(pool_sizes=[1600, 1637]), "2 MoE slot pools"),
+])
+def test_hooks_refuse_every_resolved_bypass(changes, words):
+    from freetoken.engine.engine import _refuse_hooks_bypass
+
+    with pytest.raises(ValueError, match="decode hooks") as info:
+        _refuse_hooks_bypass(_resolved_cache(**changes))
+    assert words in str(info.value)
+
+
+def test_refusal_runs_before_every_hook_bind():
+    # Both bind sites (cache construction and the rebind before each recapture) must check the resolved cache
+    # first, so no graph is captured with hooks on a path that skips them.
+    import inspect
+
+    from freetoken.engine import engine as eng
+
+    source = inspect.getsource(eng.Engine)
+    binds = [i for i in range(len(source)) if source.startswith("self.decode_hooks.bind(", i)]
+    assert len(binds) == 2
+    for at in binds:
+        before = source[:at]
+        assert before.rfind("_refuse_hooks_bypass(") > before.rfind("\n    def "), "bind without a refusal check"

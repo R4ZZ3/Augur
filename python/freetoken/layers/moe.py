@@ -25,6 +25,12 @@ TopK = Tuple[torch.Tensor, torch.Tensor]
 # GPU work) -- a measurement-only escape hatch to A/B the overlap benefit.
 _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 
+# EXP538 (research, off by default): compute the resident routes while the demand copy runs, then
+# the missing routes after it. FP8 block experts on the Triton kernel, with decode hooks that can
+# split their copy (DecodeHooks.begin_copy: the striped demand copy, with or without the expert
+# predictor). The output is bit-identical to the one-pass GEMM.
+_OVERLAP_RESIDENT = os.getenv("FREETOKEN_OVERLAP_RESIDENT", "0") == "1"
+
 
 class MoELayer(BaseOP):
     """Resident routed experts.
@@ -81,16 +87,12 @@ class MoELayer(BaseOP):
         self.strategy = strategy
         self.decode_target = decode_target
         self.prefix = prefix
-        # offload layers without a quant config stay on the format-tag banks (GGUF q4_0)
-        self.quant_method = None
-        if quant_config is not None or allocate_experts:
-            self.quant_method = quant_method_for(quant_config, self, prefix)
-            if allocate_experts:
-                self.quant_method.create_weights(self)
+        self.quant_method = quant_method_for(quant_config, self, prefix)
+        if allocate_experts:
+            self.quant_method.create_weights(self)
 
     def finalize(self) -> None:
-        if self.quant_method is not None:
-            self.quant_method.finalize(self)
+        self.quant_method.finalize(self)
 
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.tp_size > 1:
@@ -103,7 +105,6 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
-        assert self.quant_method is not None
         return self.quant_method.apply(
             hidden_states, topk_weights, topk_ids, self.quant_method.resident_view(self),
             layer=self, is_prefill=get_global_ctx().batch.is_prefill,
@@ -188,6 +189,10 @@ class OffloadMoELayer(MoELayer):
             prefix=prefix,
         )
         self.offload_cache: OffloadMoeCache | None = None
+
+    @property
+    def skips_inactive_slots(self) -> bool:
+        return self.quant_method.kernel.supports_inactive_slots
 
     def forward(
         self,
@@ -281,11 +286,13 @@ class OffloadMoELayer(MoELayer):
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
-        if cache.decode_target == "hybrid":
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         hooks = cache.decode_hooks
         if hooks is not None:
             hooks.observe(self.layer_id, hidden_states, router_logits, topk_ids)
+        if cache.decode_target == "hybrid":
+            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+        if _OVERLAP_RESIDENT:
+            return self._decode_overlap(cache, hooks, hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)
         if hooks is None or not hooks.copy_missing(cache, self.layer_id):
             cache.copy_missing()
@@ -294,7 +301,7 @@ class OffloadMoELayer(MoELayer):
             hidden_states,
             topk_weights,
             topk_ids,
-            views=cache.bank_views(),
+            views=cache.pool_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
@@ -312,7 +319,7 @@ class OffloadMoELayer(MoELayer):
 
         The CPU pool is kicked off (``decode_submit``) before the GPU PCIe fetch + GEMM so
         the CPU overflow GEMV runs concurrently with the GPU work. Capture-safe: the
-        routing split is device-side elementwise and the CPU submit/sync are host nodes.
+        routing split runs inside the hybrid ensure kernel and the CPU submit/sync are host nodes.
         Each route is computed exactly once -- CPU-assigned routes reach the GPU as slot -1 with
         weight 0 (a kernel with ``supports_inactive_slots`` skips them without a read; any other reads
         slot 0, whose storage is a payload or the bank's zero fill) and the CPU ids are -1 for
@@ -320,14 +327,36 @@ class OffloadMoELayer(MoELayer):
         """
         executor = cache.cpu_executor
         assert executor is not None, "CPU MoE executor was not initialized"
-        raw_ids = topk_ids.clone()
-        cache.ensure_experts_hybrid(self.layer_id, topk_ids)
-        on_gpu = topk_ids >= 0
-        cpu_ids = torch.where(on_gpu, -1, raw_ids).contiguous()
-        gpu_w = torch.where(on_gpu, topk_weights, 0.0).contiguous()
-        gpu_slots = topk_ids
-        if cache.collect_stats:
-            cache.record_decode_stats_hybrid(self.layer_id)
+        # the kernel reads every route's slot: give the inactive ones slot 0, which holds a
+        # complete payload or the bank's zero fill (never uninitialized storage), times weight 0
+        # with several quants this holds only because the cache zeroes its staging area after prefill
+        clamp = not self.skips_inactive_slots
+        hooks = cache.decode_hooks
+        if hooks is not None and getattr(hooks, "hybrid_3way", False) and getattr(hooks, "learned", None) is not None and _OVERLAP_RESIDENT:
+            from freetoken.moe.learned_evict import learned_ensure_hybrid
+            from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+            from freetoken.layers.quantization.moe.base import limit_or_inf
+            from freetoken.moe.legacy_format import canonical_role
+
+            resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+            gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(
+                cache, self.layer_id, topk_ids, topk_weights, hooks.learned,
+                hooks.hybrid_cpu_cap, hooks.hybrid_cpu_thresh,
+            )
+            if getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+                cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
+            # 3-way overlap: CPU cold misses + PCIe hot fetches + GPU Pass-1 resident GEMM all run concurrently.
+            pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
+            finish = hooks.begin_copy(cache, self.layer_id)
+            t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+            gpu_out = fused_experts_decode_fp8_blockscale_split(
+                hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                gpu_w, gpu_slots, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+            )
+            return executor.decode_sync(pending, add_to=gpu_out)
+        gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        if hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+            cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -336,23 +365,21 @@ class OffloadMoELayer(MoELayer):
             executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
         )
 
-        cache.copy_missing()
-        if not (self.quant_method is not None and self.quant_method.kernel.supports_inactive_slots):
-            # the kernel reads every route's slot: give the inactive ones slot 0, which holds a
-            # complete payload or the bank's zero fill (never uninitialized storage), times weight 0
-            gpu_slots = gpu_slots.clamp_min(0)
+        if hooks is None or not hooks.copy_missing(cache, self.layer_id):
+            cache.copy_missing()
         gpu_routed = self._expert_gemm(
             cache,
             hidden_states,
             gpu_w,
             gpu_slots,
-            views=cache.bank_views(),
+            views=cache.pool_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
         )
-        cpu_routed = cpu_routed_early if not _HYBRID_OVERLAP else executor.decode_sync(pending)
-        return gpu_routed + cpu_routed
+        if not _HYBRID_OVERLAP:
+            return gpu_routed + cpu_routed_early
+        return executor.decode_sync(pending, add_to=gpu_routed)
 
     def _prefill_routed(
         self,
@@ -382,16 +409,18 @@ class OffloadMoELayer(MoELayer):
             return out
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()
-        return self._expert_gemm(
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
             topk_ids,
-            views=cache.bank_views(self.num_experts),
+            views=cache.stage_views(self.layer_id, 0),
             n=self.num_experts,
             alphas=cache.alphas_for_layer(self.layer_id),
             is_prefill=True,
         )
+        cache.release_prefill_layer(self.layer_id)
+        return out
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache) -> tuple[torch.Tensor, ...]:
         """Double-buffer choreography for this layer's overlap prefill: kick off the
@@ -407,8 +436,42 @@ class OffloadMoELayer(MoELayer):
 
     # ------------------------------------------------------------------
     # Kernel dispatch: ``views`` are the bank tensors the movement step produced (in bank registration order) and ``topk_ids`` already index their rows.
-    # GGUF q4_0 experts still dispatch on the cache's format tag until they get a method.
     # ------------------------------------------------------------------
+
+    def _decode_overlap(self, cache: OffloadMoeCache, hooks, hidden_states: torch.Tensor,
+                        topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
+        """The decode GPU path with FREETOKEN_OVERLAP_RESIDENT=1 (EXP538).
+
+        The residency mask is read from the slot map before this layer's ensure_experts: a route
+        is resident when its expert holds a cache slot before the copy is planned. A route served
+        from a predictor stage slot is not resident (the stage-to-slot copy is part of the demand
+        copy), so it runs in pass 2. ensure_experts stamps every hit of this layer with the new
+        clock and never evicts a stamped slot (lru_ensure and learned_ensure alike), so the copy
+        never writes a slot that pass 1 reads.
+        """
+        method = self.quant_method
+        if hooks is None or type(method).__name__ != "Fp8BlockMoEMethod" \
+                or type(method.kernel).__name__ != "TritonFp8BlockMoEKernel" or self.apply_router_weight_on_input:
+            # the one-pass FP8 decode (fused_experts_decode_fp8_block) also rejects router weights on the input
+            raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs FP8 block experts on the Triton kernel, router "
+                               "weights on the output and --moe-demand-copy-stripes")
+        resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+        # A hook may hold slots whose copy is still running (spec_routes, deferred prefetch): pass 2 serves those routes.
+        pending = getattr(hooks, "prefetch_pending", None)
+        ready = None if pending is None else pending(self.layer_id, topk_ids)
+        if ready is not None:
+            resident = resident * ready
+        cache.ensure_experts(self.layer_id, topk_ids)
+        finish = hooks.begin_copy(cache, self.layer_id)
+        from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+        from freetoken.layers.quantization.moe.base import limit_or_inf
+        from freetoken.moe.legacy_format import canonical_role
+
+        t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+        return fused_experts_decode_fp8_blockscale_split(
+            hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+            topk_weights, topk_ids, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+        )
 
     def _expert_gemm(
         self,
@@ -422,27 +485,15 @@ class OffloadMoELayer(MoELayer):
         alphas: tuple[torch.Tensor, torch.Tensor] | None,
         is_prefill: bool,
     ) -> torch.Tensor:
-        if self.quant_method is not None:
-            from freetoken.moe.legacy_format import canonical_role  # legacy_format imports this package
+        from freetoken.moe.legacy_format import canonical_role  # legacy_format imports this package
 
-            view = ExpertView(
-                {canonical_role(name): t for name, t in zip(cache.bank_schema, views)},
-                slots=None if n is not None else topk_ids, n=n, alphas=alphas,
-            )
-            return self.quant_method.apply(
-                hidden_states, topk_weights, topk_ids, view, layer=self, is_prefill=is_prefill
-            )
-        fmt = cache.quant_format
-        if fmt == "q4_0":
-            # Native GGUF Q4_0 experts: dequant-in-kernel grouped GEMV (MMVQ) over the
-            # streamed packed banks; topk_ids already index the cache slots / layer.
-            from freetoken.moe.fused_q4_0 import fused_experts_gguf_q4_0
-
-            gate_up, down = views
-            return fused_experts_gguf_q4_0(
-                hidden_states, gate_up, down, topk_weights, topk_ids, self.activation
-            )
-        raise AssertionError(f"offload experts without a quant method only serve q4_0 banks, got {fmt!r}")
+        view = ExpertView(
+            {canonical_role(name): t for name, t in zip(cache.bank_schema, views)},
+            slots=None if n is not None else topk_ids, n=n, alphas=alphas,
+        )
+        return self.quant_method.apply(
+            hidden_states, topk_weights, topk_ids, view, layer=self, is_prefill=is_prefill
+        )
 
 
 def iter_moe_layers(model) -> Iterator[MoELayer]:

@@ -1,0 +1,381 @@
+"""Self-Improving Local MoE Predictor CLI (`freetoken-predictor`).
+
+Provides a harness-agnostic local loop so any user running FreeToken as an OpenAI-compatible
+local server (for opencode, pi, gnomon, chat, etc.) can:
+  1. `serve-config` : print ready-to-run server flags + client config for a chosen harness profile,
+                      with passive disk-capped trace recording enabled.
+  2. `sync-traces`  : enforce a ring-buffer disk cap (`--max-gb`) on recorded trace shards and
+                      automatically maintain a deterministic 90/10 personal train/eval manifest split.
+  3. `tune`         : fast (~2 min) head+gate+scale fine-tune (or `--mode full`) from a base
+                      checkpoint on the user's own traces + refreshed top-2048 GPU token table.
+  4. `bench`        : evaluate `active` vs `candidate` checkpoint in exact `learned_ensure` replay
+                      on the user's personal held-out eval split, print a Before/After report,
+                      and safely promote (`--promote`) ONLY if the candidate beats the active model.
+  5. `status`       : show active checkpoint, profile, trace counts, disk usage, and history.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_STATE_DIR = ROOT / "engine_bench/predictor_state"
+
+PROFILES: dict[str, dict[str, Any]] = {
+    "auto": {
+        "description": "Multi-harness balanced default (coding, chat, and agent loops)",
+        "conf_stop": "0.55",
+        "prefetch_threshold": "0.65",
+        "hybrid_3way": "0",
+        "hybrid_cpu_cap": "2",
+        "hybrid_cpu_thresh": "0.30",
+        "token_gpu_topk": "2048",
+    },
+    "short": {
+        "description": "Short coding/chat prompts (enables 3-way learned-hybrid on 6+ core CPUs)",
+        "conf_stop": "0.55",
+        "prefetch_threshold": "0.65",
+        "hybrid_3way": "1",
+        "hybrid_cpu_cap": "2",
+        "hybrid_cpu_thresh": "0.30",
+        "token_gpu_topk": "2048",
+    },
+    "opencode": {
+        "description": "OpenCode multi-turn coding agent profile (long context + tool calls)",
+        "model": str(ROOT / "engine_bench/models/predictor_v13_opencode_ft.pt"),
+        "conf_stop": "0.55",
+        "prefetch_threshold": "0.65",
+        "hybrid_3way": "0",
+        "hybrid_cpu_cap": "1",
+        "hybrid_cpu_thresh": "0.30",
+        "token_gpu_topk": "2048",
+    },
+    "pi": {
+        "description": "Pi agent harness profile (OpenAI-compatible local server)",
+        "model": str(ROOT / "engine_bench/models/predictor_v13_pi_ft.pt"),
+        "conf_stop": "0.55",
+        "prefetch_threshold": "0.65",
+        "hybrid_3way": "0",
+        "hybrid_cpu_cap": "1",
+        "hybrid_cpu_thresh": "0.30",
+        "token_gpu_topk": "2048",
+    },
+    "gnomon": {
+        "description": "Gnomon agent harness profile (OpenAI-compatible local server)",
+        "conf_stop": "0.55",
+        "prefetch_threshold": "0.65",
+        "hybrid_3way": "0",
+        "hybrid_cpu_cap": "1",
+        "hybrid_cpu_thresh": "0.30",
+        "token_gpu_topk": "2048",
+    },
+}
+
+
+def load_state(state_dir: Path) -> dict[str, Any]:
+    path = state_dir / "state.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "active_model": str(ROOT / "engine_bench/models/predictor_dflash2_k7_token_v13_sep.pt"),
+        "profile": "auto",
+        "history": [],
+    }
+
+
+def save_state(state_dir: Path, state: dict[str, Any]) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def sync_traces(traces_dir: Path, out_dir: Path, max_gb: float = 5.0, eval_fraction: float = 0.10, dry_run: bool = False) -> dict[str, Any]:
+    """Enforce ring-buffer disk cap (oldest shards deleted first) and build deterministic 90/10 train/eval manifests."""
+    import torch
+
+    req_dir = traces_dir / "requests" if (traces_dir / "requests").is_dir() else traces_dir
+    files = sorted(req_dir.glob("request_*.pt"), key=lambda p: p.stat().st_mtime)
+    max_bytes = int(max_gb * (2**30))
+    total_bytes = sum(p.stat().st_size for p in files)
+    pruned: list[str] = []
+    while files and total_bytes > max_bytes:
+        oldest = files.pop(0)
+        sz = oldest.stat().st_size
+        if not dry_run:
+            oldest.unlink()
+        total_bytes -= sz
+        pruned.append(oldest.name)
+
+    train_rows: list[dict[str, Any]] = []
+    eval_rows: list[dict[str, Any]] = []
+    skipped = 0
+    for idx, path in enumerate(files):
+        rec = torch.load(path, weights_only=True, mmap=True)
+        n = int(rec["verify_steps"])
+        overflow = bool(rec["overflow"])
+        del rec
+        if overflow or n < 1:
+            skipped += 1
+            continue
+        seq = int(path.name.split("_")[1]) if len(path.name.split("_")) > 1 and path.name.split("_")[1].isdigit() else idx
+        h = int(hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
+        row = {"sequence": seq, "prompt_id": f"personal_{path.stem}", "verify_steps": n, "file": path.name}
+        if h < eval_fraction:
+            eval_rows.append(row)
+        else:
+            train_rows.append(row)
+
+    # Guarantee at least 2 eval requests when >= 10 valid traces exist
+    if not eval_rows and len(train_rows) >= 10:
+        eval_rows.append(train_rows.pop())
+        eval_rows.append(train_rows.pop())
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for split, rows in (("personal_train", train_rows), ("personal_eval", eval_rows)):
+        sdir = out_dir / split
+        sdir.mkdir(parents=True, exist_ok=True)
+        manifest = {"arm": "personal_passive_record", "requests_dir": str(req_dir), "requests": rows}
+        (sdir / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+
+    summary = {
+        "requests_dir": str(req_dir),
+        "kept_files": len(files),
+        "pruned_files": len(pruned),
+        "skipped_invalid": skipped,
+        "total_gb": round(total_bytes / (2**30), 3),
+        "max_gb": max_gb,
+        "train_requests": len(train_rows),
+        "eval_requests": len(eval_rows),
+        "train_steps": sum(r["verify_steps"] for r in train_rows),
+        "eval_steps": sum(r["verify_steps"] for r in eval_rows),
+    }
+    return summary
+
+
+def cmd_serve_config(args: argparse.Namespace) -> int:
+    state = load_state(Path(args.state_dir))
+    prof = PROFILES[args.profile]
+    env = {
+        "FREETOKEN_SPEC_PREDICTOR": prof.get("model", state["active_model"]),
+        "FREETOKEN_SPEC_PREFETCH_THRESHOLD": prof["prefetch_threshold"],
+        "FREETOKEN_SPEC_PREFETCH_LEAD": "1",
+        "FREETOKEN_OVERLAP_RESIDENT": "1",
+        "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+        "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+        "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+        "FREETOKEN_SPEC_CONF_STOP": prof["conf_stop"],
+        "FREETOKEN_SPEC_TOKEN_GPU_TOPK": prof["token_gpu_topk"],
+        "FREETOKEN_SPEC_HYBRID_3WAY": prof["hybrid_3way"],
+        "FREETOKEN_SPEC_HYBRID_CPU_CAP": prof["hybrid_cpu_cap"],
+        "FREETOKEN_SPEC_HYBRID_CPU_THRESH": prof["hybrid_cpu_thresh"],
+    }
+    if args.record_dir:
+        env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(args.record_dir) / "requests")
+    moe_flags = "--moe-strategy hybrid --moe-hybrid-max-fetch 8" if prof["hybrid_3way"] == "1" else "--moe-strategy offload"
+    out = {
+        "profile": args.profile,
+        "description": prof["description"],
+        "env": env,
+        "server_flags": f"--embed-weights host {moe_flags} --spec-method dflash --spec-num-draft-tokens 7 --port {args.port}",
+        "openai_client_config": {
+            "baseURL": f"http://127.0.0.1:{args.port}/v1",
+            "apiKey": "local-freetoken",
+            "model": "Qwen/Qwen3.6-35B-A3B-FP8",
+        },
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_sync_traces(args: argparse.Namespace) -> int:
+    summary = sync_traces(Path(args.traces_dir), Path(args.state_dir) / "manifests", max_gb=args.max_gb, eval_fraction=args.eval_fraction, dry_run=args.dry_run)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_tune(args: argparse.Namespace) -> int:
+    import torch
+
+    sys.path.insert(0, str(ROOT / "analysis"))
+    import train_engine_predictor as trainer
+    import proto_arch_round2 as r2
+    import train_sep_v10 as v10
+    import train_sep_v11 as v11
+    import exp_agent_specialization as exp
+
+    state_dir = Path(args.state_dir)
+    state = load_state(state_dir)
+    base_path = Path(args.base_model or state["active_model"])
+    train_manifest_dir = Path(args.train_dir) if args.train_dir else state_dir / "manifests/personal_train"
+    out_model = Path(args.output) if args.output else state_dir / f"candidate_{int(time.time())}.pt"
+    out_model.parent.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device("cuda")
+    t0 = time.monotonic()
+    saved_base = torch.load(base_path, map_location="cpu", weights_only=True)
+    paths = trainer.load_requests({"trace_dirs": (train_manifest_dir,)})
+    if len(paths) < 5:
+        print(f"ERROR: need at least 5 training requests, found {len(paths)} in {train_manifest_dir}", flush=True)
+        return 1
+
+    cfg = {**v11.CONFIG}
+    data = v11.load_light_train_data(paths, cfg, device)
+    sel_count = max(1, len(paths) // 10)
+    train_count = len(paths) - sel_count
+    req_idx = data.request_of_step
+    train_steps = torch.nonzero(req_idx < train_count).flatten()
+    select_steps = torch.nonzero(req_idx >= train_count).flatten()
+    data.build_token_table(train_steps, folds=0)
+
+    torch.manual_seed(cfg["seed"])
+    now_net = v10.NowNetV10(data.hidden.shape[-1], data.layers, data.experts, data.top_k, width=cfg["now_width"], num_heads=cfg["num_heads"], dropout=cfg["dropout"]).to(device)
+    fut_net = v10.FutureNetV10(data.hidden.shape[-1], data.layers, data.experts, width=cfg["fut_width"], dropout=cfg["dropout"]).to(device)
+    exp.load_weights_from_saved(now_net, fut_net, saved_base)
+
+    if args.mode == "fast":
+        ft_cfg = {**cfg, "learning_rate": 5e-4, "warmup_batches": 25, "max_epochs": args.epochs, "patience": 2, "learning_rate_drops": 0}
+        for net in (now_net, fut_net):
+            for name, p in net.named_parameters():
+                p.requires_grad = any(k in name for k in ("head", "gate", "scale"))
+    else:
+        ft_cfg = {**cfg, "learning_rate": 2e-4, "warmup_batches": 50, "max_epochs": args.epochs, "patience": 2}
+
+    info_now = r2.fit_single(now_net, "now", data, train_steps, select_steps, ft_cfg)
+    info_fut = r2.fit_single(fut_net, "future", data, train_steps, select_steps, ft_cfg)
+    exp.save_model(now_net, fut_net, data, out_model, cfg)
+    dt = round(time.monotonic() - t0, 1)
+    result = {
+        "mode": args.mode,
+        "base_model": str(base_path),
+        "candidate_model": str(out_model),
+        "train_requests": train_count,
+        "select_requests": sel_count,
+        "seconds": dt,
+        "now": info_now,
+        "fut": info_fut,
+    }
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    import torch
+
+    sys.path.insert(0, str(ROOT / "analysis"))
+    import train_engine_predictor as trainer
+    import train_sep_v11 as v11
+
+    state_dir = Path(args.state_dir)
+    state = load_state(state_dir)
+    active_path = Path(args.active_model or state["active_model"])
+    cand_path = Path(args.candidate)
+    eval_dir = Path(args.eval_dir) if args.eval_dir else state_dir / "manifests/personal_eval"
+
+    device = torch.device("cuda")
+    reqs = trainer.load_requests({"trace_dirs": (eval_dir,)})
+    if len(reqs) < 2:
+        print(f"ERROR: need at least 2 eval requests, found {len(reqs)} in {eval_dir}", flush=True)
+        return 1
+    slots = torch.load(reqs[0], weights_only=True, mmap=True)["geometry"]["slots"]
+    d = trainer.Data(reqs, {**trainer.CONFIG, "store_target": False}, device, device)
+    steps = torch.arange(d.steps, device=device)
+    warm = min(2, max(0, len(reqs) - 2))
+    counted = d.request_of_step >= warm
+
+    saved_act = torch.load(active_path, map_location="cpu", weights_only=True)
+    saved_cand = torch.load(cand_path, map_location="cpu", weights_only=True)
+    r_act = v11.eval_saved_v10_model(saved_act, d, steps, counted, slots, device, topk=2048)
+    r_cand = v11.eval_saved_v10_model(saved_cand, d, steps, counted, slots, device, topk=2048)
+
+    ga, gc = r_act["replay"]["p65_glb"], r_cand["replay"]["p65_glb"]
+    delta_all = gc["all"] - ga["all"]
+    delta_dem = gc["demand"] - ga["demand"]
+    # Safe promotion gate: candidate must strictly reduce blocking demand copies AND not increase total copies by > 0.5
+    passed = (delta_dem <= -args.min_demand_drop) and (delta_all <= 0.5)
+    promoted = False
+    if passed and args.promote:
+        state["active_model"] = str(cand_path)
+        state.setdefault("history", []).append({
+            "ts": int(time.time()),
+            "promoted": str(cand_path),
+            "replaced": str(active_path),
+            "delta_demand": round(delta_dem, 2),
+            "delta_all": round(delta_all, 2),
+        })
+        save_state(state_dir, state)
+        promoted = True
+
+    report = {
+        "eval_dir": str(eval_dir),
+        "eval_requests": len(reqs),
+        "slots": slots,
+        "before_active": {"model": str(active_path), "auc": round(r_act["auc"], 4), "demand": round(ga["demand"], 2), "prefetch": round(ga["prefetch"], 2), "all": round(ga["all"], 2)},
+        "after_candidate": {"model": str(cand_path), "auc": round(r_cand["auc"], 4), "demand": round(gc["demand"], 2), "prefetch": round(gc["prefetch"], 2), "all": round(gc["all"], 2)},
+        "delta": {"demand": round(delta_dem, 2), "all": round(delta_all, 2)},
+        "gate_passed": passed,
+        "promoted": promoted,
+    }
+    print(json.dumps(report, indent=2), flush=True)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state = load_state(state_dir)
+    for split in ("personal_train", "personal_eval"):
+        mp = state_dir / "manifests" / split / "manifest.json"
+        if mp.exists():
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            state[split] = {"requests": len(m["requests"]), "steps": sum(r["verify_steps"] for r in m["requests"])}
+    print(json.dumps(state, indent=2))
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="freetoken-predictor", description="Self-improving local MoE route predictor CLI")
+    p.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("serve-config", help="Print server & OpenAI client config for a harness profile")
+    ps.add_argument("--profile", choices=sorted(PROFILES), default="auto")
+    ps.add_argument("--port", type=int, default=8000)
+    ps.add_argument("--record-dir", default="")
+    ps.set_defaults(func=cmd_serve_config)
+
+    py = sub.add_parser("sync-traces", help="Enforce disk cap on trace shards & build 90/10 train/eval manifests")
+    py.add_argument("traces_dir")
+    py.add_argument("--max-gb", type=float, default=5.0)
+    py.add_argument("--eval-fraction", type=float, default=0.10)
+    py.add_argument("--dry-run", action="store_true")
+    py.set_defaults(func=cmd_sync_traces)
+
+    pt = sub.add_parser("tune", help="Fine-tune predictor on personal/harness traces")
+    pt.add_argument("--base-model", default="")
+    pt.add_argument("--train-dir", default="")
+    pt.add_argument("--output", default="")
+    pt.add_argument("--mode", choices=("fast", "full"), default="fast")
+    pt.add_argument("--epochs", type=int, default=6)
+    pt.set_defaults(func=cmd_tune)
+
+    pb = sub.add_parser("bench", help="Evaluate before/after replay on held-out eval split & optionally promote")
+    pb.add_argument("candidate")
+    pb.add_argument("--active-model", default="")
+    pb.add_argument("--eval-dir", default="")
+    pb.add_argument("--min-demand-drop", type=float, default=0.5)
+    pb.add_argument("--promote", action="store_true")
+    pb.set_defaults(func=cmd_bench)
+
+    pst = sub.add_parser("status", help="Show active model, trace counts, and promotion history")
+    pst.set_defaults(func=cmd_status)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

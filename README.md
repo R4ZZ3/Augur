@@ -19,7 +19,34 @@
 > the automatic cache budget (`--moe-cache-auto` with `--num-pages`).
 > The FreeToken team did not make or review this fork.
 
-## Precog: learned expert prefetch and eviction on FreeToken
+## Precog: learned expert prefetch, eviction, and speculative routing on FreeToken
+
+### New: `Qwen3.6-35B-A3B-FP8` + DFlash 2 Speculative Route Predictor (`v13`) & 3-Way Learned-Hybrid
+
+On the `spec-predictor` branch, Precog merges upstream FreeToken's **DFlash 2** speculative decoding, **GDN-aware radix prefix cache**, and **hybrid CPU MoE executor**, and adds a CUDA-graphed decoupled gated route predictor (`SpecRouteHooks`) trained across single-turn and multi-turn coding agent harnesses (OpenCode & Pi):
+
+- **Learned eviction & paced prefetch** across 8-row DFlash 2 verify blocks (with confidence stopping at `0.55` and a GPU `top2048` token table).
+- **3-Way Learned-Hybrid routing** (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `cap=2`, `t=0.30`): routes predicted low-reuse cache misses to CPU AVX-512 instead of stalling PCIe or evicting hot experts.
+- **Self-improving local CLI** ([`tools/predictor_cli.py`](tools/predictor_cli.py)): passive disk-capped trace recording (`sync-traces`), 1–2 min personal fine-tuning (`tune`), and gated promotion (`bench --promote`).
+- **Pretrained `v13` weights on Hugging Face:** [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) (`v13_sep`, `v13_opencode_ft`, `v13_pi_ft`).
+
+#### Standardized 3-Tier Benchmarks (RTX 4080 16 GB, i5-11600K 6c/12t DDR4, 24k Context, Greedy)
+
+| Engine / Arm | Format / Runtime | Tier 1: Unseen Single-Turn (60) | Tier 2: Unseen 5-Turn (60 turns) | Tier 3a: OpenCode (36) Dec / E2E | Tier 3b: Pi (34) Dec / E2E |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Precog `v13` Best** (`v13_sep_3way` T1–2; `v13_oc_ft`/`v13_pi_ft` T3) | **FP8 (8-bit), WSL2** | **91.09 med / 91.05 tot** | 87.20 med / **87.42 tot** | **69.94 / 73.34** (**38.71** E2E) | **70.84 / 74.43** (**46.57** E2E) |
+| **Strata 0.2.22** (MTP, `--vision off`) | **UD-Q4_K_XL (4-bit), Native Win** | 81.06 / 79.89 | **90.09** / 87.00 (**63.01** E2E) | 59.07 / 57.30 (26.01 E2E) | 61.19 / 61.44 (43.52 E2E) |
+| **FreeToken Default — Plain (`k=0`)** | FP8 (8-bit), WSL2 | 64.72 / 64.04 | 68.22 / 65.83 | 56.25 / 58.45 (34.18 E2E) | 53.59 / 55.22 (38.36 E2E) |
+| **FreeToken Default — DFlash 2 (`k=7`, LRU)** | FP8 (8-bit), WSL2 | 64.61 / 64.93 | 61.77 / 62.02 | 50.66 / 52.07 (33.58 E2E) | 47.77 / 51.30 (39.48 E2E) |
+| **FreeToken Default — Hybrid (`max_fetch=8`, LRU)** | FP8 (8-bit), WSL2 | 58.23 / 57.60 | 53.86 / 53.95 | 42.14 / 44.79 (31.39 E2E) | 40.45 / 46.58 (39.64 E2E) |
+| **Magnitude 0.3.5** (ref) | GGUF Q6 (6-bit), WSL2 | *26.02 / 26.11 (30 short)* | — | *14.17 / 15.54* | — |
+| **TensorFold `v1.3.6`** | NVFP4 / MLX-4bit | *Unsupported on 16 GB VRAM* | *GPU-resident only (>=22.3 GiB, no CPU offload)* | — | — |
+
+Full per-domain breakdowns, determinism audits (`60/60` Tier 1, `60/60` Tier 2, `36/36` OpenCode bit-exact across offload predictors), and paired ABBA confidence intervals are in [docs/qwen36-spec-benchmarks.md](docs/qwen36-spec-benchmarks.md).
+
+---
+
+### Previous Milestone: `Qwen3.5-35B-A3B-FP8` Single-Token Predictor (R584)
 
 <div align="center">
   <a href="https://www.youtube.com/watch?v=7EmCkXHASLk">
@@ -103,7 +130,7 @@ FreeToken is an edge-native Mixture-of-Experts (MoE) serving engine designed for
 - **Fast Edge-Native Runtime**: Provides efficient MoE serving with bandwidth-adaptive CPU–GPU co-execution ($q^\star$ policy), full-layer double-buffered prefill streaming, global LRU expert caching, graph-compatible execution, and the FTW fast weight format.  
 - **Semantic-Aware Caching**: Features semantic anchor checkpoints for recurrent state and KV caches, allowing agentic context edits (e.g., tool calls, thinking blocks) to avoid redundant context recomputation.  
 - **Elastic Memory Management**: Supports dynamic, runtime VRAM re-allocation between expert caches and KV memory without engine restarts or weight reloading.  
-- **Broad MoE & Ecosystem Support**: Supports frontier open-weight MoE models (e.g., DeepSeek-V4-Flash, Qwen3.6-35B-A3B, GLM-5.2) across various parameter scales and quantization formats (e.g., MXFP4, NVFP4, FP8, BF16), with Anthropic/OpenAI-compatible APIs for seamless integration with real-world coding and tool-calling agents (e.g., Codex, Claude Code, OpenCode, OpenClaw, DeepSeek Harness). 
+- **Broad MoE & Ecosystem Support**: Supports frontier open-weight MoE models (e.g., DeepSeek-V4-Flash, Qwen3.6-35B-A3B, GLM-5.2) across various parameter scales and quantization formats (e.g., MXFP4, NVFP4, FP8, BF16, GGUF), with Anthropic/OpenAI-compatible APIs for seamless integration with real-world coding and tool-calling agents (e.g., Codex, Claude Code, OpenCode, OpenClaw, DeepSeek Harness). 
 - **Diverse Consumer Hardware**: Scales across consumer laptops, gaming desktops, and workstation GPUs, with native support for NVIDIA RTX 30, RTX 40, and RTX 50 series GPUs.  
 
 ## Getting Started
@@ -139,6 +166,7 @@ For More details:
 - [Supported models](https://github.com/FlashML-org/FreeToken/blob/main/docs/models.md)
 - [CLI reference](https://github.com/FlashML-org/FreeToken/blob/main/docs/cli.md)
 - [Repairing old FTW checkpoints](https://github.com/FlashML-org/FreeToken/blob/main/docs/ftw-hotfix.md)
+- [Diagnosing a checkpoint that fails to load](https://github.com/FlashML-org/FreeToken/blob/main/scripts/checkpoint_diagnose/README.md)
 
 ## Citation
 

@@ -49,6 +49,68 @@ def _reference_paged_attention(
     return torch.stack(outs, dim=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton attention needs a GPU")
+@pytest.mark.parametrize("path", ["paged", "decode", "extend", "split_extend"])
+@pytest.mark.parametrize("offset_bits", [31, 32])
+def test_triton_attention_high_physical_slots(path: str, offset_bits: int):
+    from freetoken.kernel.triton.attention import (
+        decode_paged_attention,
+        extend_paged_attention,
+        paged_attention,
+    )
+
+    torch.manual_seed(1347)
+    device = torch.device("cuda")
+    head_dim, num_kv_heads, num_q_heads = 64, 2, 4
+    stride = num_kv_heads * head_dim
+    low, count = 128, 66
+    high = (1 << 32) // stride + low
+    required = (high + count) * stride * 2
+    if torch.cuda.mem_get_info()[0] < required + (1 << 30):
+        # Release inactive cached blocks before deciding this case cannot fit.
+        torch.cuda.empty_cache()
+        if torch.cuda.mem_get_info()[0] < required + (1 << 30):
+            pytest.skip("High-offset attention regression needs 9 GiB of free GPU memory")
+
+    # Share K/V storage to keep the real allocation near 8 GiB. Int32 overflow
+    # aliases initialized low rows, so a regression fails numerically, not by OOB.
+    cache = torch.empty(high + count, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16)
+    cache[low : low + count].fill_(-2)
+    cache[high : high + count].normal_(mean=3, std=2)
+    if offset_bits == 31:
+        # Keep the old negative offset inside allocated guard storage too.
+        guard = (1 << 31) // stride
+        cache = cache[guard:]
+        high -= guard
+    q = torch.randn(1, num_q_heads, head_dim, device=device, dtype=cache.dtype)
+    indices = torch.arange(high, high + count, device=device, dtype=torch.int32)
+    indptr = torch.tensor([0, count], device=device, dtype=torch.int32)
+    q_to_req = torch.zeros(1, device=device, dtype=torch.int32)
+    q_positions = torch.tensor([count - 1], device=device, dtype=torch.int64)
+    sm_scale = head_dim**-0.5
+    expected = _reference_paged_attention(
+        q, cache, cache, indptr, indices, q_to_req, q_positions, sm_scale, None,
+    )
+
+    if path == "paged":
+        actual = paged_attention(q, cache, cache, indptr, indices, q_to_req, q_positions, sm_scale)
+    elif path == "decode":
+        mid = torch.empty(1, num_q_heads, 64, head_dim, device=device, dtype=torch.float32)
+        lse = torch.empty(1, num_q_heads, 64, device=device, dtype=torch.float32)
+        actual = decode_paged_attention(q, cache, cache, indptr, indices, q_positions, mid, lse, sm_scale)
+    else:
+        qo_indptr = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        prefix_lens = torch.tensor([count - 1], device=device, dtype=torch.int32)
+        # 65 cached tokens cover both the full-tile and masked split-prefix loads.
+        extend = cache[high + count - 1 : high + count] if path == "split_extend" else None
+        actual = extend_paged_attention(
+            q, cache, cache, qo_indptr, indptr, indices, prefix_lens, 1, sm_scale,
+            k_extend=extend, v_extend=extend,
+        )
+
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+
 def test_triton_backend_passes_attention_sinks_to_paged_kernel(monkeypatch):
     from freetoken.attention import AttentionSpec
     from freetoken.attention.triton import TritonAttentionBackend, TritonMetadata
@@ -286,7 +348,6 @@ def test_decode_triton_attention_matches_reference(
         device=device,
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q,
@@ -297,8 +358,6 @@ def test_decode_triton_attention_matches_reference(
         q_positions,
         attn_logits,
         attn_lse,
-        num_kv_splits,
-        max_kv_splits,
         sm_scale,
         sliding_window=sliding_window,
     )
@@ -344,11 +403,10 @@ def test_decode_triton_attention_non_pow2_group(num_q_heads: int, num_kv_heads: 
         batch, num_q_heads, max_kv_splits, head_dim, dtype=torch.float32, device=device
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q, k_cache, v_cache, indptr, indices, q_positions,
-        attn_logits, attn_lse, num_kv_splits, max_kv_splits, sm_scale,
+        attn_logits, attn_lse, sm_scale,
     )
     expected = _reference_paged_attention(
         q, k_cache, v_cache, indptr, indices, q_to_req, q_positions, sm_scale, None,
@@ -392,7 +450,6 @@ def test_decode_triton_attention_with_sinks_matches_reference():
         device=device,
     )
     attn_lse = torch.empty(batch, num_q_heads, max_kv_splits, dtype=torch.float32, device=device)
-    num_kv_splits = torch.full((batch,), max_kv_splits, dtype=torch.int32, device=device)
 
     actual = decode_paged_attention(
         q,
@@ -403,8 +460,6 @@ def test_decode_triton_attention_with_sinks_matches_reference():
         q_positions,
         attn_logits,
         attn_lse,
-        num_kv_splits,
-        max_kv_splits,
         sm_scale,
         sinks=sinks,
     )
@@ -421,6 +476,54 @@ def test_decode_triton_attention_with_sinks_matches_reference():
         sinks=sinks,
     )
 
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton attention needs CUDA")
+@pytest.mark.parametrize(
+    ("seq_lens", "num_kv_heads", "sliding_window", "scratch_splits", "use_sinks"),
+    [
+        ([1, 129, 1000, 8193], 2, None, 64, False),
+        ([1, 129, 1000, 8193], 2, None, 8, False),
+        ([300, 2000, 70], 8, 300, 64, True),
+    ],
+)
+def test_decode_triton_attention_splits_long_requests(
+    seq_lens: list[int],
+    num_kv_heads: int,
+    sliding_window: int | None,
+    scratch_splits: int,
+    use_sinks: bool,
+):
+    """Requests of many splits next to short ones, a scratch smaller than the split cap, and windows that span several splits."""
+    from freetoken.kernel.triton.attention import decode_paged_attention
+
+    torch.manual_seed(5)
+    device = torch.device("cuda")
+    batch = len(seq_lens)
+    num_q_heads = 16
+    head_dim = 256
+    total_kv = sum(seq_lens)
+    q = torch.randn(batch, num_q_heads, head_dim, device=device, dtype=torch.bfloat16)
+    k_cache = torch.randn(total_kv, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16)
+    v_cache = torch.randn(total_kv, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16)
+    indptr = torch.tensor([0, *seq_lens], dtype=torch.int32, device=device).cumsum(0).to(torch.int32)
+    indices = torch.randperm(total_kv, device=device).to(torch.int32)
+    q_positions = torch.tensor([n - 1 for n in seq_lens], dtype=torch.int64, device=device)
+    q_to_req = torch.arange(batch, dtype=torch.int32, device=device)
+    sinks = torch.randn(num_q_heads, dtype=torch.float32, device=device) if use_sinks else None
+    sm_scale = head_dim**-0.5
+    attn_logits = torch.empty(batch, num_q_heads, scratch_splits, head_dim, dtype=torch.float32, device=device)
+    attn_lse = torch.empty(batch, num_q_heads, scratch_splits, dtype=torch.float32, device=device)
+
+    actual = decode_paged_attention(
+        q, k_cache, v_cache, indptr, indices, q_positions,
+        attn_logits, attn_lse, sm_scale,
+        sliding_window=sliding_window, sinks=sinks,
+    )
+    expected = _reference_paged_attention(
+        q, k_cache, v_cache, indptr, indices, q_to_req, q_positions, sm_scale, sliding_window, sinks=sinks,
+    )
     torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
@@ -837,10 +940,8 @@ def test_triton_backend_replay_metadata_uses_capture_buffers(monkeypatch):
     assert replay_metadata.q_positions.data_ptr() == backend.capture.positions.data_ptr()
     assert replay_metadata.attn_logits is not None
     assert replay_metadata.attn_lse is not None
-    assert replay_metadata.num_kv_splits is not None
     assert replay_metadata.attn_logits.data_ptr() == backend.capture.attn_logits.data_ptr()
     assert replay_metadata.attn_lse.data_ptr() == backend.capture.attn_lse.data_ptr()
-    assert replay_metadata.num_kv_splits.data_ptr() == backend.capture.num_kv_splits.data_ptr()
 
     torch.testing.assert_close(backend.capture.cu_seqlens_k[:3], expected_indptr)
     torch.testing.assert_close(backend.capture.page_table.view(-1)[:8], expected_indices)
