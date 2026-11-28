@@ -39,6 +39,12 @@ class DecodeHooks:
     def after_decode(self, step: int, consumed: torch.Tensor, sampled: torch.Tensor) -> None:
         """Called after decode step ``step``: ``consumed`` is its input token, ``sampled`` the next."""
 
+    def before_verify(self, batch, proposer) -> None:
+        """Called before the forward of a speculative verify step; ``proposer`` holds the draft state of the step."""
+
+    def after_verify(self, batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
+        """Called after a verify step: ``out`` are the target's tokens per row, ``emitted`` the accepted draft count."""
+
     def observe(self, layer_id: int, hidden: torch.Tensor, router_logits: torch.Tensor | None,
                 topk_ids: torch.Tensor) -> None:
         """Called per decode MoE layer before ``topk_ids`` is rewritten into slot ids."""

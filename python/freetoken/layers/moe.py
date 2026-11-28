@@ -430,6 +430,11 @@ class OffloadMoELayer(MoELayer):
             raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs FP8 block experts on the Triton kernel, router "
                                "weights on the output and --moe-demand-copy-stripes")
         resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+        # A hook may hold slots whose copy is still running (spec_routes, deferred prefetch): pass 2 serves those routes.
+        pending = getattr(hooks, "prefetch_pending", None)
+        ready = None if pending is None else pending(self.layer_id, topk_ids)
+        if ready is not None:
+            resident = resident * ready
         cache.ensure_experts(self.layer_id, topk_ids)
         finish = hooks.begin_copy(cache, self.layer_id)
         from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split

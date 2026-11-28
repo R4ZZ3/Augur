@@ -25,10 +25,19 @@ guaranteed to exist, and those events use plain LRU (the replay's missing-score 
 With no target owning a batch slot, or with ``valid == 0``, the result equals ``lru_ensure`` slot
 for slot (tested).
 
+``global_rule`` (research, FREETOKEN_SPEC_EVICT_GLOBAL=1) replaces steps 2 to 4 for the scored
+events: the victims are the evictable slots with the lowest keep score over all layers, then
+(usage, slot). No layer has a quota and no clock is swapped. An empty slot, or a slot of a layer
+without scores, goes first.
+
 Contracts the caller keeps (the kernel does not check them on the device):
 - ``keep`` is finite whenever ``valid == 1``. A NaN never compares equal to the row minimum, so
   the selection would read the sentinel key and return a slot outside the cache. The decode
   hooks publish ``valid = 0`` for a token whose scores are not all finite.
+- A slot whose usage is in (protect[0], protect[1]] is never evicted, by LRU or by the rule.
+  Decode hooks that copy experts ahead of the layer that uses them publish the clock range of
+  those installs there. Such a copy can still be in flight when an earlier layer picks victims;
+  the earlier layer's own copy into the same slot would race with it. The default range is empty.
 - The usage clock stays below 2**(63 - SLOT_BITS): (usage, slot) is packed into one int64 key
   (2**51 at 4096 lanes, about 10**13 decode tokens at 40 layer events per token).
 """
@@ -53,6 +62,7 @@ class LearnedEvict:
     target_of_layer: (L,) int32, the row m of ``keep`` for a target layer, -1 otherwise.
     start_layer: events of layers below it use LRU (the scores may not exist yet there).
     counters: (len(COUNTERS),) int64.
+    protect: (2,) int64, see the module text. Created empty when not given.
     """
 
     keep: torch.Tensor
@@ -60,6 +70,8 @@ class LearnedEvict:
     target_of_layer: torch.Tensor
     start_layer: int
     counters: torch.Tensor
+    protect: torch.Tensor | None = None
+    global_rule: bool = False
 
     def __post_init__(self) -> None:
         M, E = self.keep.shape
@@ -77,6 +89,10 @@ class LearnedEvict:
             problems.append(f'start_layer {self.start_layer} < 0')
         if self.counters.dtype != torch.int64 or self.counters.numel() != len(COUNTERS):
             problems.append(f'counters must be {len(COUNTERS)} int64')
+        if self.protect is None:
+            self.protect = torch.zeros(2, dtype=torch.int64, device=self.keep.device)
+        if self.protect.dtype != torch.int64 or self.protect.numel() != 2:
+            problems.append('protect must be two int64')
         if problems:
             raise ValueError('learned eviction: ' + '; '.join(problems))
 
@@ -91,10 +107,10 @@ def _gather(vec, idx, lanes):
 def _learned_ensure_kernel(
     query_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
     out_ptr, src_ptr, dst_ptr, num_copy_ptr, stats_ptr,
-    keep_ptr, valid_ptr, target_of_layer_ptr, counters_ptr,
+    keep_ptr, valid_ptr, target_of_layer_ptr, counters_ptr, protect_ptr,
     K, num_cached, id_base, gate, E, M,
     BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, SLOT_BITS: tl.constexpr,
-    USAGE_MAX: tl.constexpr, COLLECT_STATS: tl.constexpr,
+    USAGE_MAX: tl.constexpr, COLLECT_STATS: tl.constexpr, GLOBAL: tl.constexpr = False,
 ):
     step = tl.load(step_ptr) + 1
     tl.store(step_ptr, step)
@@ -122,7 +138,7 @@ def _learned_ensure_kernel(
         c = tl.arange(0, BLOCK_C)
         cmask = c < num_cached
         u0 = tl.load(usage_ptr + c, mask=cmask, other=USAGE_MAX)
-        evictable = cmask & (u0 != step)
+        evictable = cmask & (u0 != step) & ~((u0 > tl.load(protect_ptr)) & (u0 <= tl.load(protect_ptr + 1)))
         umax = tl.full([BLOCK_C], USAGE_MAX, u0.dtype)
         u = tl.where(evictable, u0, umax)
 
@@ -137,7 +153,24 @@ def _learned_ensure_kernel(
         use_scores = gate != 0
         if use_scores:
             use_scores = tl.load(valid_ptr) != 0
-        if use_scores:
+        if use_scores and GLOBAL:
+            owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
+            owned = cmask & (owner >= 0)
+            target = tl.load(target_of_layer_ptr + tl.where(owned, owner // E, 0), mask=owned, other=-1)
+            scored = evictable & (target >= 0)
+            score = tl.load(keep_ptr + target * E + tl.where(owned, owner % E, 0), mask=scored, other=0.0)
+            score = tl.where(scored, score, -1.0)
+            packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
+            cand = evictable
+            for i in tl.range(num_missing):
+                low = tl.min(tl.where(cand, score, float('inf')))
+                best = tl.min(tl.where(cand & (score == low), packed, 0x7FFFFFFFFFFFFFFF))
+                v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                batch = tl.where(k == i, v, batch)
+                cand = cand & (c != v)
+            tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
+            tl.debug_barrier()
+        elif use_scores:
             in_batch = k < num_missing
             owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
             # Integer division truncates toward zero, so an empty slot (-1) needs its own branch.
@@ -236,10 +269,10 @@ def learned_ensure(cache, layer_id: int, expert_ids: torch.Tensor, rule: Learned
         query, cache.slot_for_id.view(-1), cache.id_of_slot, cache.usage, cache.step,
         query, cache.src_indices, cache.evict_slots, cache.num_indices,
         stats if stats is not None else cache.num_indices,
-        rule.keep, rule.valid, rule.target_of_layer, rule.counters,
+        rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
         k, num_cached, layer_id * cache.num_experts, int(layer_id >= rule.start_layer),
         cache.num_experts, rule.keep.shape[0],
         BLOCK_K=max(2, triton.next_power_of_2(k)), BLOCK_C=block_c, SLOT_BITS=slot_bits,
-        USAGE_MAX=torch.iinfo(torch.int64).max, COLLECT_STATS=stats is not None,
+        USAGE_MAX=torch.iinfo(torch.int64).max, COLLECT_STATS=stats is not None, GLOBAL=rule.global_rule,
         num_warps=8 if block_c >= 2048 else 4,
     )

@@ -241,6 +241,37 @@ def test_duplicate_query_ids_match_lru():
             assert torch.equal(getattr(a, name), getattr(b, name))
 
 
+@pytest.mark.parametrize("protected", [False, True])
+def test_protected_clock_range_is_never_evicted(protected):
+    """Slots installed ahead of their layer (a prefetch) must survive the victim choice of other layers.
+
+    Two experts of layer 2 are installed early and get the lowest keep scores. Without the
+    protected range the rule evicts exactly them; with it, it takes other slots of layer 2.
+    """
+    S, L, E = 12, 3, 16
+    dev = torch.device("cuda")
+    cache = make_cache(S, L, E, dev)
+    rule = make_rule([0, 1, 2], L, E, 0, dev)
+    ids = lambda *experts: torch.tensor(experts, dtype=torch.int32, device=dev)  # noqa: E731
+    learned_ensure(cache, 2, ids(0, 1, 2, 3, 4, 5), rule)
+    learned_ensure(cache, 0, ids(0, 1, 2, 3, 4, 5), rule)
+    low = cache.step.clone()
+    learned_ensure(cache, 2, ids(6, 7), rule)  # the early install; evicts experts 0 and 1 of layer 2
+    early = cache.slot_for_id[2, [6, 7]].tolist()
+    assert min(early) >= 0
+    if protected:
+        rule.protect.copy_(torch.stack([low, cache.step]))
+    rule.keep.fill_(1.0)
+    rule.keep[2, [6, 7]] = 0.0
+    rule.valid.fill_(1)
+    learned_ensure(cache, 1, ids(0, 1), rule)  # LRU takes two slots of layer 2, so the rule reranks layer 2
+    survived = (cache.slot_for_id[2, [6, 7]] >= 0).tolist()
+    assert survived == [protected, protected]
+    if protected:
+        assert cache.slot_for_id[2, [6, 7]].tolist() == early
+        assert int((cache.slot_for_id[2] >= 0).sum()) == 4
+
+
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     if not REPLAY_SRC.is_file():
@@ -368,3 +399,49 @@ def test_release_shapes_match_compiled_replay(native, S, start, graph):
     assert int(cache.step) == clock
     events, reranked, rescued = rule.counters.tolist()
     assert reranked > 0 and rescued > 0, rule.counters  # the swap path ran at release shape
+
+
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("seed", [0, 1])
+def test_global_rule_matches_reference(case, seed):
+    """global_rule: the victims are the evictable slots with the lowest (keep score, usage, slot) over all layers."""
+    S, L, E, K, targets, start, hot, ties, avail = case
+    rng = np.random.default_rng(seed)
+    T = 40
+    routes = make_routes(rng, T, L, E, K, hot)
+    keep = make_keep(rng, T, len(targets), E, ties)
+    available = rng.random(T) < avail
+    dev = torch.device("cuda")
+    cache, rule = make_cache(S, L, E, dev), make_rule(targets, L, E, start, dev)
+    rule.global_rule = True
+    row = {layer: m for m, layer in enumerate(targets)}
+    owners, ages, clock, other_layer = [-1] * S, [0] * S, 0, 0
+    for t in range(T):
+        scored = bool(available[t])
+        rule.keep.copy_(torch.from_numpy(keep[t]))
+        rule.valid.fill_(int(scored))
+        for layer in range(L):
+            clock += 1
+            gids = [layer * E + int(e) for e in routes[t, layer]]
+            for gid in gids:
+                if gid in owners:
+                    ages[owners.index(gid)] = clock
+            missing = sorted(gid for gid in gids if gid not in owners)
+
+            def key(slot: int) -> tuple:
+                owner = owners[slot]
+                if not (scored and layer >= start):
+                    return (0.0, ages[slot], slot)
+                known = owner >= 0 and owner // E in row
+                return (float(keep[t][row[owner // E], owner % E]) if known else -1.0, ages[slot], slot)
+
+            victims = sorted((slot for slot in range(S) if ages[slot] != clock), key=key)[: len(missing)]
+            other_layer += sum(1 for slot in victims if owners[slot] >= 0 and owners[slot] // E != layer)
+            for slot, gid in zip(victims, missing):
+                owners[slot], ages[slot] = gid, clock
+            learned_ensure(cache, layer, torch.from_numpy(routes[t, layer].copy()).to(dev), rule)
+            n = int(cache.num_indices.item())
+            assert cache.evict_slots[:n].tolist() == victims, (t, layer)
+            assert cache.id_of_slot.tolist() == owners, (t, layer)
+            assert cache.usage.tolist() == ages, (t, layer)
+    assert other_layer > 0
