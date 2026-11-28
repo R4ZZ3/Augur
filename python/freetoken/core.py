@@ -26,6 +26,9 @@ class SamplingParams:
     stop_strs: list[str] = field(default_factory=list)
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
+    # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
+    # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
+    timings_per_token: bool = False
 
     @property
     def is_greedy(self) -> bool:
@@ -98,6 +101,8 @@ class Req:
     mamba_last_track_seqlen: int | None = None      # chunk-aligned committed len of the last snapshot
     mamba_restore_src: int | None = None            # on a prefix hit: tree snapshot slot to COW into the live slot (first chunk only)
     swa_evicted_seqlen: int = 0                      # SWA radix: positions < this had their swa KV freed (slid out of window) during decode
+    # SWA window states (tier 2, ...): per tier, the [lo, hi) position spans of this request's own live rows
+    state_live: tuple = ()
     decode_batch_idx: int = 0                        # SWA radix: # of decode forwards done; the proactive free_swa skips the first (overlap guard)
     # Set once, at the first sampled tool-call opener token (scheduler detection): the state
     # length just after that token (its index + 1). A client-side rewrite of the echoed tool
