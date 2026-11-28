@@ -44,6 +44,52 @@ On the `spec-predictor` branch, Precog merges upstream FreeToken's **DFlash 2** 
 
 Full per-domain breakdowns, determinism audits (`60/60` Tier 1, `60/60` Tier 2, `36/36` OpenCode bit-exact across offload predictors), and paired ABBA confidence intervals are in [docs/qwen36-spec-benchmarks.md](docs/qwen36-spec-benchmarks.md).
 
+#### Quick Start: Run `Qwen3.6-35B-A3B-FP8` as a Local Server
+
+**1. Download a `v13` predictor checkpoint from Hugging Face:**
+
+```bash
+hf download RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor predictor_dflash2_k7_token_v13_sep.pt --local-dir ./predictors
+# Optional harness-specialized profiles:
+# hf download RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor predictor_v13_opencode_ft.pt --local-dir ./predictors
+# hf download RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor predictor_v13_pi_ft.pt --local-dir ./predictors
+```
+
+**2. Launch the OpenAI / Anthropic-compatible server (24k context, GDN-aware radix prefix cache):**
+
+```bash
+export FREETOKEN_SPEC_PREDICTOR="$PWD/predictors/predictor_dflash2_k7_token_v13_sep.pt"
+export FREETOKEN_SPEC_PREFETCH_THRESHOLD=0.65
+export FREETOKEN_SPEC_PREFETCH_LEAD=1
+export FREETOKEN_OVERLAP_RESIDENT=1
+export FREETOKEN_SPEC_EVICT_GLOBAL=1
+export FREETOKEN_SPEC_PREDICT_GRAPH=1
+export FREETOKEN_SPEC_AFTER_GRAPH=1
+export FREETOKEN_SPEC_CONF_STOP=0.55
+export FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048
+
+# Agent / Multi-Turn Server (OpenCode, Pi, Gnomon, Claude Code) — swap predictor to predictor_v13_opencode_ft.pt or predictor_v13_pi_ft.pt if desired
+python -m freetoken.cli serve \
+  --model Qwen/Qwen3.6-35B-A3B-FP8 \
+  --speculative-algorithm dflash --speculative-num-steps 7 \
+  --speculative-draft-model-path incoai/Qwen3.6-35B-A3B-DFlash2 \
+  --text-model-only --cache-type radix --memory-ratio 0.9 \
+  --num-pages 24284 --max-seq-len-override 24448 \
+  --expert-load bounded --pretouch-host-banks \
+  --moe-strategy offload --moe-cache-scope unified --moe-cache-auto \
+  --embed-weights host --max-running-requests 1 --cuda-graph-max-bs 1 \
+  --moe-demand-copy-stripes 16 --moe-hybrid-max-fetch -1 \
+  --host 127.0.0.1 --port 8000
+```
+
+> **Short / Chat / Coding speedup (+3-Way Learned-Hybrid on 6+ core CPUs):** export `FREETOKEN_SPEC_HYBRID_3WAY=1 FREETOKEN_SPEC_HYBRID_CPU_CAP=2 FREETOKEN_SPEC_HYBRID_CPU_THRESH=0.30` and replace `--moe-strategy offload --moe-hybrid-max-fetch -1` with `--moe-strategy hybrid --moe-hybrid-max-fetch 2`.
+
+**3. Connect OpenCode, Pi, or any OpenAI client:**
+
+- **Base URL:** `http://127.0.0.1:8000/v1` (or `http://127.0.0.1:8000` for Anthropic `/v1/messages` clients)
+- **Model ID:** `Qwen3.6-35B-A3B-FP8` (check live via `curl http://127.0.0.1:8000/v1/models`)
+- **Self-improving personal tuning:** run `python tools/predictor_cli.py serve-config --profile opencode --record-dir ./traces` to record passive traces, then `sync-traces`, `tune --mode fast`, and `bench --promote` to adapt the predictor to your own workflow in ~1–2 minutes.
+
 ---
 
 ### Previous Milestone: `Qwen3.5-35B-A3B-FP8` Single-Token Predictor (R584)
