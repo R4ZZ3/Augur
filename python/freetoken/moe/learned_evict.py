@@ -142,97 +142,97 @@ def _learned_ensure_kernel(
         umax = tl.full([BLOCK_C], USAGE_MAX, u0.dtype)
         u = tl.where(evictable, u0, umax)
 
-        # Step 2: the global LRU batch. tl.argmin returns the lowest index among equal minima,
-        # so the order is (usage, slot), as in lru_ensure and the replay.
-        batch = tl.full([BLOCK_K], -1, tl.int32)
-        for i in tl.range(num_missing):
-            v = tl.argmin(u, axis=0).to(tl.int32)
-            batch = tl.where(k == i, v, batch)
-            u = tl.where(c == v, umax, u)
-
         use_scores = gate != 0
         if use_scores:
             use_scores = tl.load(valid_ptr) != 0
+        batch = tl.full([BLOCK_K], -1, tl.int32)
         if use_scores and GLOBAL:
+            # Single-pass packed (score_q [15b], usage [32b], slot [15b]) argmin: 3x fewer reductions than LRU + 2x min.
             owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
             owned = cmask & (owner >= 0)
             target = tl.load(target_of_layer_ptr + tl.where(owned, owner // E, 0), mask=owned, other=-1)
             scored = evictable & (target >= 0)
             score = tl.load(keep_ptr + target * E + tl.where(owned, owner % E, 0), mask=scored, other=0.0)
-            score = tl.where(scored, score, -1.0)
-            packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
-            cand = evictable
+            score_q = tl.where(scored, (tl.minimum(tl.maximum(score, 0.0), 1.0) * 32766.0 + 1.0).to(tl.int64), 0)
+            u_low = (u0 & 0xFFFFFFFF).to(tl.int64)
+            key = tl.where(evictable, (score_q << 47) | (u_low << 15) | c.to(tl.int64), 0x7FFFFFFFFFFFFFFF)
             for i in tl.range(num_missing):
-                low = tl.min(tl.where(cand, score, float('inf')))
-                best = tl.min(tl.where(cand & (score == low), packed, 0x7FFFFFFFFFFFFFFF))
-                v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                v = tl.argmin(key, axis=0).to(tl.int32)
                 batch = tl.where(k == i, v, batch)
-                cand = cand & (c != v)
+                key = tl.where(c == v, 0x7FFFFFFFFFFFFFFF, key)
             tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
             tl.debug_barrier()
-        elif use_scores:
-            in_batch = k < num_missing
-            owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
-            # Integer division truncates toward zero, so an empty slot (-1) needs its own branch.
-            owner_layer = tl.where(owner >= 0, owner // E, -1)
-            owner_expert = tl.where(owner >= 0, owner % E, 0)
-            b_owner = tl.load(id_of_slot_ptr + batch, mask=in_batch, other=-1)
-            b_layer = tl.where(b_owner >= 0, b_owner // E, -1)
-            b_target = tl.load(target_of_layer_ptr + b_layer, mask=in_batch & (b_layer >= 0), other=-1)
-            packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
-            KEY_MAX: tl.constexpr = 0x7FFFFFFFFFFFFFFF
-            # Loop-carried values must be tensors in Triton, not Python ints.
-            reranked = tl.full((), 0, tl.int32)
-            rescued_total = tl.full((), 0, tl.int32)
-            new_batch = batch
-            for m in tl.range(M):
-                is_t = in_batch & (b_target == m)
-                quota = tl.sum(is_t.to(tl.int32))
-                if quota > 0:
-                    t_layer = tl.max(tl.where(is_t, b_layer, -1))
-                    cand = evictable & (owner_layer == t_layer)
-                    score = tl.load(keep_ptr + m * E + owner_expert, mask=cand, other=0.0)
-                    # Step 3: quota slots by (keep score, usage, slot).
-                    sel = tl.full([BLOCK_K], -1, tl.int32)
-                    for j in tl.range(quota):
-                        sc = tl.where(cand, score, float('inf'))
-                        low = tl.min(sc)
-                        best = tl.min(tl.where(cand & (sc == low), packed, KEY_MAX))
-                        v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
-                        sel = tl.where(k == j, v, sel)
-                        cand = cand & (c != v)
-                    # The j-th batch position owned by m (in position order) takes sel[j].
-                    before = tl.sum((is_t[None, :] & (k[None, :] < k[:, None])).to(tl.int32), axis=1)
-                    taken = tl.sum(tl.where(before[:, None] == k[None, :], sel[None, :], 0), axis=1)
-                    new_batch = tl.where(is_t, taken, new_batch)
-                    # Step 4: clock swap between rescued and donor slots.
-                    sel_ok = k < quota
-                    ord_slots = tl.where(is_t, batch, -1)
-                    ord_in_sel = tl.sum(((ord_slots[:, None] == sel[None, :]) & sel_ok[None, :]).to(tl.int32), 1) > 0
-                    sel_in_ord = tl.sum(((sel[:, None] == ord_slots[None, :]) & is_t[None, :]).to(tl.int32), 1) > 0
-                    rescued = is_t & ~ord_in_sel
-                    donor = sel_ok & ~sel_in_ord
-                    r_slot = tl.where(rescued, batch, 0)
-                    d_slot = tl.where(donor, sel, 0)
-                    r_use = tl.load(usage_ptr + r_slot, mask=rescued, other=0)
-                    d_use = tl.load(usage_ptr + d_slot, mask=donor, other=0)
-                    r_key = tl.where(rescued, (r_use.to(tl.int64) << SLOT_BITS) | r_slot.to(tl.int64), KEY_MAX)
-                    d_key = tl.where(donor, (d_use.to(tl.int64) << SLOT_BITS) | d_slot.to(tl.int64), KEY_MAX)
-                    r_rank = tl.sum((r_key[None, :] < r_key[:, None]).to(tl.int32), axis=1)
-                    d_rank = tl.sum((d_key[None, :] < d_key[:, None]).to(tl.int32), axis=1)
-                    # Rescued i takes the usage of the donor with the same rank.
-                    swap_use = tl.sum(tl.where((d_rank[None, :] == r_rank[:, None]) & donor[None, :],
-                                               d_use[None, :], 0), axis=1)
-                    # Every donor is read above before any rescued slot is written (disjoint slots).
-                    tl.debug_barrier()
-                    tl.store(usage_ptr + r_slot, swap_use.to(u0.dtype), mask=rescued)
-                    reranked += 1
-                    rescued_total += tl.sum(rescued.to(tl.int32))
-            batch = new_batch
-            ci = tl.arange(0, 4)
-            cv = tl.where(ci == 0, 1, tl.where(ci == 1, reranked, rescued_total))
-            tl.atomic_add(counters_ptr + ci, cv.to(tl.int64), mask=ci < 3)
-            tl.debug_barrier()
+        else:
+            # Step 2: the global LRU batch. tl.argmin returns the lowest index among equal minima,
+            # so the order is (usage, slot), as in lru_ensure and the replay.
+            for i in tl.range(num_missing):
+                v = tl.argmin(u, axis=0).to(tl.int32)
+                batch = tl.where(k == i, v, batch)
+                u = tl.where(c == v, umax, u)
+
+            if use_scores:
+                in_batch = k < num_missing
+                owner = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
+                # Integer division truncates toward zero, so an empty slot (-1) needs its own branch.
+                owner_layer = tl.where(owner >= 0, owner // E, -1)
+                owner_expert = tl.where(owner >= 0, owner % E, 0)
+                b_owner = tl.load(id_of_slot_ptr + batch, mask=in_batch, other=-1)
+                b_layer = tl.where(b_owner >= 0, b_owner // E, -1)
+                b_target = tl.load(target_of_layer_ptr + b_layer, mask=in_batch & (b_layer >= 0), other=-1)
+                packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
+                KEY_MAX: tl.constexpr = 0x7FFFFFFFFFFFFFFF
+                # Loop-carried values must be tensors in Triton, not Python ints.
+                reranked = tl.full((), 0, tl.int32)
+                rescued_total = tl.full((), 0, tl.int32)
+                new_batch = batch
+                for m in tl.range(M):
+                    is_t = in_batch & (b_target == m)
+                    quota = tl.sum(is_t.to(tl.int32))
+                    if quota > 0:
+                        t_layer = tl.max(tl.where(is_t, b_layer, -1))
+                        cand = evictable & (owner_layer == t_layer)
+                        score = tl.load(keep_ptr + m * E + owner_expert, mask=cand, other=0.0)
+                        # Step 3: quota slots by (keep score, usage, slot).
+                        sel = tl.full([BLOCK_K], -1, tl.int32)
+                        for j in tl.range(quota):
+                            sc = tl.where(cand, score, float('inf'))
+                            low = tl.min(sc)
+                            best = tl.min(tl.where(cand & (sc == low), packed, KEY_MAX))
+                            v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                            sel = tl.where(k == j, v, sel)
+                            cand = cand & (c != v)
+                        # The j-th batch position owned by m (in position order) takes sel[j].
+                        before = tl.sum((is_t[None, :] & (k[None, :] < k[:, None])).to(tl.int32), axis=1)
+                        taken = tl.sum(tl.where(before[:, None] == k[None, :], sel[None, :], 0), axis=1)
+                        new_batch = tl.where(is_t, taken, new_batch)
+                        # Step 4: clock swap between rescued and donor slots.
+                        sel_ok = k < quota
+                        ord_slots = tl.where(is_t, batch, -1)
+                        ord_in_sel = tl.sum(((ord_slots[:, None] == sel[None, :]) & sel_ok[None, :]).to(tl.int32), 1) > 0
+                        sel_in_ord = tl.sum(((sel[:, None] == ord_slots[None, :]) & is_t[None, :]).to(tl.int32), 1) > 0
+                        rescued = is_t & ~ord_in_sel
+                        donor = sel_ok & ~sel_in_ord
+                        r_slot = tl.where(rescued, batch, 0)
+                        d_slot = tl.where(donor, sel, 0)
+                        r_use = tl.load(usage_ptr + r_slot, mask=rescued, other=0)
+                        d_use = tl.load(usage_ptr + d_slot, mask=donor, other=0)
+                        r_key = tl.where(rescued, (r_use.to(tl.int64) << SLOT_BITS) | r_slot.to(tl.int64), KEY_MAX)
+                        d_key = tl.where(donor, (d_use.to(tl.int64) << SLOT_BITS) | d_slot.to(tl.int64), KEY_MAX)
+                        r_rank = tl.sum((r_key[None, :] < r_key[:, None]).to(tl.int32), axis=1)
+                        d_rank = tl.sum((d_key[None, :] < d_key[:, None]).to(tl.int32), axis=1)
+                        # Rescued i takes the usage of the donor with the same rank.
+                        swap_use = tl.sum(tl.where((d_rank[None, :] == r_rank[:, None]) & donor[None, :],
+                                                   d_use[None, :], 0), axis=1)
+                        # Every donor is read above before any rescued slot is written (disjoint slots).
+                        tl.debug_barrier()
+                        tl.store(usage_ptr + r_slot, swap_use.to(u0.dtype), mask=rescued)
+                        reranked += 1
+                        rescued_total += tl.sum(rescued.to(tl.int32))
+                batch = new_batch
+                ci = tl.arange(0, 4)
+                cv = tl.where(ci == 0, 1, tl.where(ci == 1, reranked, rescued_total))
+                tl.atomic_add(counters_ptr + ci, cv.to(tl.int64), mask=ci < 3)
+                tl.debug_barrier()
 
         # Step 5: install, exactly as the lru_ensure sequential loop does.
         for i in tl.range(num_missing):
@@ -346,15 +346,13 @@ def _learned_ensure_hybrid_kernel(
             target = tl.load(target_of_layer_ptr + tl.where(owned, owner // E, 0), mask=owned, other=-1)
             scored = evictable & (target >= 0)
             score = tl.load(keep_ptr + target * E + tl.where(owned, owner % E, 0), mask=scored, other=0.0)
-            score = tl.where(scored, score, -1.0)
-            packed = (u0.to(tl.int64) << SLOT_BITS) | c.to(tl.int64)
-            cand = evictable
+            score_q = tl.where(scored, (tl.minimum(tl.maximum(score, 0.0), 1.0) * 32766.0 + 1.0).to(tl.int64), 0)
+            u_low = (u0 & 0xFFFFFFFF).to(tl.int64)
+            key = tl.where(evictable, (score_q << 47) | (u_low << 15) | c.to(tl.int64), 0x7FFFFFFFFFFFFFFF)
             for i in tl.range(num_gpu_miss):
-                low = tl.min(tl.where(cand, score, float('inf')))
-                best = tl.min(tl.where(cand & (score == low), packed, 0x7FFFFFFFFFFFFFFF))
-                v = (best & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                v = tl.argmin(key, axis=0).to(tl.int32)
                 batch = tl.where(k == i, v, batch)
-                cand = cand & (c != v)
+                key = tl.where(c == v, 0x7FFFFFFFFFFFFFFF, key)
             tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
             tl.debug_barrier()
         else:
