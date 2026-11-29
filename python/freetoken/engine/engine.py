@@ -1823,7 +1823,7 @@ def _refuse_hooks_bypass(cache: OffloadMoeCache, hooks=None) -> None:
         problems.append(f"CPU or locked MoE layers {sorted(cache.cpu_layer_ids)}")
     if cache.locked_hybrid:
         problems.append(f"locked-fetch layers {sorted(cache.locked_hybrid)}")
-    if len(cache.pool_sizes) != 1:
+    if len(cache.pool_sizes) != 1 and not getattr(h, "supports_multi_pool", False):
         problems.append(f"{len(cache.pool_sizes)} MoE slot pools (needs one shared pool)")
     if problems:
         raise ValueError("decode hooks (--expert-predictor, learned/shared eviction, --moe-demand-copy-stripes) "
@@ -1873,20 +1873,20 @@ def _build_decode_hooks(config: EngineConfig) -> DecodeHooks | None:
     so the memory they reserve is charged before the cache is sized.
     """
     if config.expert_predictor is None:
-        if not config.moe_demand_copy_stripes:
+        record, predictor = os.environ.get("FREETOKEN_SPEC_RECORD_DIR"), os.environ.get("FREETOKEN_SPEC_PREDICTOR")
+        if not config.moe_demand_copy_stripes and not record and not predictor:
             return None
         from freetoken.moe.striped_demand import StripedDemandHooks
 
         model = config.model_config
         from freetoken.moe.position_counters import folder_from_env
 
-        record, predictor = os.environ.get("FREETOKEN_SPEC_RECORD_DIR"), os.environ.get("FREETOKEN_SPEC_PREDICTOR")
         if record or predictor:
             if config.decode_rows_per_req < 2:
                 raise ValueError("FREETOKEN_SPEC_RECORD_DIR and FREETOKEN_SPEC_PREDICTOR need speculative decoding")
             from freetoken.moe.spec_routes import SpecRouteHooks
 
-            return SpecRouteHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes,
+            return SpecRouteHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes or 16,
                                   model.num_experts_per_tok, config.decode_rows_per_req, record, predictor)
         return StripedDemandHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes,
                                   log_misses=os.environ.get("FREETOKEN_DEMAND_MISS_LOG") == "1",

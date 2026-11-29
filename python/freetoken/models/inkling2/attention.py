@@ -69,7 +69,7 @@ class Inkling2Attention(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=not batch.is_prefill, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
+            decode=md.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
             dynamic=dyn, head_dim=self.head_dim, epilogue=epilogue, epi_arg=epi_arg,
         )
 
@@ -103,7 +103,7 @@ class Inkling2Attention(BaseOP):
         gate = qs[:, self._gate_off : self._gate_off + self._qo]
         out = torch.empty((T, Hq * D), dtype=xq.dtype, device=xq.device)
         rel = rel.view(T * Hq, self.d_rel)
-        if batch.is_prefill:
+        if batch.is_prefill or not md.is_decode:
             for lo in range(0, T, _BIAS_ROWS):
                 hi = min(T, lo + _BIAS_ROWS)
                 bias = torch.matmul(rel[lo * Hq : hi * Hq], self.rel_proj).view(hi - lo, Hq, self.rel_extent)

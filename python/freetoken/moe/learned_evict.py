@@ -259,14 +259,15 @@ def learned_ensure(cache, layer_id: int, expert_ids: torch.Tensor, rule: Learned
     """Drop-in for ``lru_ensure`` in ``ensure_experts``: same maps, plan and in-place rewrite."""
     query = expert_ids.view(-1)
     k = query.numel()
-    num_cached = cache.id_of_slot.numel()
+    id_of_slot, usage = cache.pool_state(layer_id)
+    num_cached = id_of_slot.numel()
     assert query.dtype == torch.int32 and query.is_contiguous()
-    assert cache.usage.dtype == cache.step.dtype == torch.int64
+    assert usage.dtype == cache.step.dtype == torch.int64
     block_c = max(2, triton.next_power_of_2(num_cached))
     slot_bits = block_c.bit_length() - 1
     stats = cache.lru_stats[layer_id] if cache.collect_stats else None
     _learned_ensure_kernel[(1,)](
-        query, cache.slot_for_id.view(-1), cache.id_of_slot, cache.usage, cache.step,
+        query, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step,
         query, cache.src_indices, cache.evict_slots, cache.num_indices,
         stats if stats is not None else cache.num_indices,
         rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
@@ -390,14 +391,15 @@ def learned_ensure_hybrid(
     query = expert_ids.view(-1)
     w_flat = weights.contiguous().view(-1)
     k = query.numel()
-    num_cached = cache.id_of_slot.numel()
+    id_of_slot, usage = cache.pool_state(layer_id)
+    num_cached = id_of_slot.numel()
     assert query.dtype == torch.int32 and query.is_contiguous()
     gpu_w = torch.empty_like(w_flat)
     cpu_ids = torch.empty_like(query)
     block_c = max(2, triton.next_power_of_2(num_cached))
     slot_bits = block_c.bit_length() - 1
     _learned_ensure_hybrid_kernel[(1,)](
-        query, w_flat, cache.slot_for_id.view(-1), cache.id_of_slot, cache.usage, cache.step,
+        query, w_flat, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step,
         query, gpu_w, cpu_ids, cache.src_indices, cache.evict_slots, cache.num_indices,
         rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
         k, num_cached, layer_id * cache.num_experts, layer_id, int(layer_id >= rule.start_layer),

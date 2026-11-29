@@ -86,6 +86,7 @@ class SpecRouteHooks(StripedDemandHooks):
 
     single_request = False  # verify steps get their own callbacks; before_verify refuses larger batches
     supports_hybrid = True  # _decode_hybrid calls observe(), copy_missing(), and reads keep-guided expert_recency
+    supports_multi_pool = True  # learned_ensure/learned_ensure_hybrid slice per-pool via cache.pool_state(layer_id)
 
     def __init__(self, num_layers: int, num_experts: int, stripes: int, top_k: int, rows: int,
                  record_dir: str | None, predictor_path: str | None, capacity: int = 640):
@@ -349,12 +350,33 @@ class SpecRouteHooks(StripedDemandHooks):
             raise ValueError("spec routes: needs --max-running-requests 1")
         if (cache.num_layers, cache.num_experts) != (self.num_layers, self.num_experts):
             raise ValueError("spec routes: the cache geometry differs from the model config")
-        if self.record_dir is not None and len(cache.pool_sizes) != 1:
-            raise ValueError("spec routes: the recorder needs --moe-cache-scope unified")
         self.cache = cache
+        lo_seq = getattr(cache, "layer_order", None) or getattr(engine.config.model_config, "moe_layer_order", None)
+        self.layer_order = tuple(lo_seq) if lo_seq is not None else tuple(range(self.num_layers))
+        self.num_visits = len(self.layer_order)
+        self._visit = 0
+        # Per-layer offset into cache.usage for multi-pool slot_for_id lookup
+        offs = []
+        pool_starts = []
+        acc = 0
+        for sz in cache.pool_sizes:
+            pool_starts.append(acc)
+            acc += sz
+        for l_idx in range(self.num_layers):
+            p_idx = cache.pool_of_layer[l_idx] if hasattr(cache, "pool_of_layer") else 0
+            offs.append(pool_starts[p_idx])
+        self._pool_usage_offset = torch.tensor(offs, dtype=torch.int64, device=cache.device).view(self.num_layers, 1)
+        if self.record_dir is not None and self.rec is not None and self.rec["ids"].shape[1] != self.num_visits:
+            C, R, K = self.capacity, self.rows, self.top_k
+            dev = cache.device
+            self.rec["ids"] = torch.zeros((C + 1, self.num_visits, R * K), dtype=torch.int16, device=dev)
+            self.rec["hits"] = torch.zeros((C + 1, self.num_visits, R * K), dtype=torch.bool, device=dev)
         self.early_graph, self.early_issued = None, False  # the graph holds the tensors of the old cache
         if self.model is not None:
-            self.pdemand.check_cache(cache)
+            if len(cache.pool_sizes) == 1:
+                self.pdemand.check_cache(cache)
+            else:
+                self.prefetch = False
             cache.learned_evict = self.learned
         if self.stage:
             self._bind_stage(cache)
@@ -371,7 +393,8 @@ class SpecRouteHooks(StripedDemandHooks):
         self.rec = dict(
             row=torch.full((1,), C, dtype=torch.int64, device=dev),
             # one extra row: graph warmup, capture and overflow write there
-            ids=z(C + 1, L, R * K, dtype=torch.int16), hits=z(C + 1, L, R * K, dtype=torch.bool),
+            ids=z(C + 1, getattr(self, "num_visits", L), R * K, dtype=torch.int16),
+            hits=z(C + 1, getattr(self, "num_visits", L), R * K, dtype=torch.bool),
             anchor=z(C, L, E, dtype=torch.float16), input_ids=z(C, R, dtype=torch.int32),
             out=z(C, R, dtype=torch.int32), accepted=z(C, dtype=torch.int16),
             # -1: not resident. Else the count of ensure calls since the last use (one per layer and step).
@@ -436,7 +459,8 @@ class SpecRouteHooks(StripedDemandHooks):
                 rec["input_ids"][r].copy_(batch.input_ids[: self.rows])
                 rec["target_hidden"][r].copy_(self.target_hidden)
                 slot = self.cache.slot_for_id.long()
-                age = (self.cache.step - self.cache.usage[slot.clamp(min=0)]).clamp(0, 32767)
+                global_slot = (slot + self._pool_usage_offset).clamp(min=0, max=self.cache.usage.numel() - 1)
+                age = (self.cache.step - self.cache.usage[global_slot]).clamp(0, 32767)
                 rec["resident_age"][r].copy_(torch.where(slot >= 0, age, -1))
             rec["row"].fill_(min(r, self.capacity))
         if self.model is not None:
@@ -540,8 +564,9 @@ class SpecRouteHooks(StripedDemandHooks):
         record = {
             "schema": SCHEMA, "uid": self.uid, "sequence": self.sequence, "verify_steps": self.rounds,
             "overflow": self.rounds > self.capacity, "demand_copies": misses,
-            "geometry": dict(layers=self.num_layers, experts=self.num_experts, top_k=self.top_k, rows=self.rows,
-                             slots=self.cache.cache_size, hidden_taps=list(self.taps)),
+            "geometry": dict(layers=self.num_layers, visits=self.num_visits, layer_order=list(self.layer_order),
+                             pool_sizes=list(self.cache.pool_sizes), experts=self.num_experts, top_k=self.top_k,
+                             rows=self.rows, slots=self.cache.cache_size, hidden_taps=list(self.taps)),
             **{name: rec[name][:n].cpu() for name in ("ids", "hits", "anchor", "input_ids", "out", "accepted",
                                                          "hidden", "q", "resident_age", "target_hidden") if name in rec},
         }
@@ -729,8 +754,11 @@ class SpecRouteHooks(StripedDemandHooks):
         if layer_id == 0:
             self.events = None
             self.staging = False
+            self._visit = 0
         if topk_ids.shape != (self.rows, self.top_k) or router_logits is None:
             return  # not a verify step of one request
+        visit = self._visit
+        self._visit = (visit + 1) % getattr(self, "num_visits", self.num_layers)
         if self.conf_stop > 0.0:
             keep = self._row_idx < self.active_rows
             topk_ids.copy_(torch.where(keep, topk_ids, topk_ids[:1].expand_as(topk_ids)))
@@ -747,8 +775,8 @@ class SpecRouteHooks(StripedDemandHooks):
         rec = self.rec
         if rec is not None:
             resident = self.cache.slot_for_id[layer_id].index_select(0, ids) >= 0
-            rec["ids"][:, layer_id].index_copy_(0, rec["row"], ids.to(torch.int16).view(1, -1))
-            rec["hits"][:, layer_id].index_copy_(0, rec["row"], resident.view(1, -1))
+            rec["ids"][:, visit].index_copy_(0, rec["row"], ids.to(torch.int16).view(1, -1))
+            rec["hits"][:, visit].index_copy_(0, rec["row"], resident.view(1, -1))
 
     def _prefetch_all(self) -> None:
         """Make the predicted experts of every layer resident and start their copies on the prefetch stream.

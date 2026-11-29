@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -102,7 +103,7 @@ class Inkling2MoE(BaseOP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = torch.mm(x, self.router_weight.t(), out_dtype=torch.float32)
         weights, ids = fused_topk_sigmoid(logits, self.router_bias, self.top_k, renormalize=True, routed_scale=self.route_scale)
-        return self.experts.routed_forward(x, weights, ids)
+        return self.experts.routed_forward(x, weights, ids, router_logits=logits)
 
 
 class Inkling2DecoderLayer(BaseOP):
@@ -148,7 +149,7 @@ class Inkling2DecoderLayer(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=not batch.is_prefill, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
+            decode=md.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
         )
 
     def _attn_inputs(self, x: torch.Tensor, blocks: torch.Tensor, nb: int, msg: Inkling2Message | None):
@@ -207,15 +208,22 @@ class Inkling2Model(BaseOP):
 
     def _run(self, layers: range, x: torch.Tensor, blocks: torch.Tensor, nb: int, pass_idx: int, prev: tuple | None):
         args = self.args
-        split = prev is not None and get_global_ctx().batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
+        ctx = get_global_ctx()
+        tap = ctx.batch.features
+        split = prev is not None and ctx.batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
         for layer in layers:
+            visit = args.visit(layer, pass_idx)
+            if tap is not None and visit in tap.wanted_layers:
+                tap.layer_output(visit, x)
             msg = None if prev is None else Inkling2Message(*prev, self.message_queries[layer - args.loop_start], split)
-            x, nb = self.layers.op_list[layer].forward(x, blocks, nb, msg, args.visit(layer, pass_idx), self._state)
+            x, nb = self.layers.op_list[layer].forward(x, blocks, nb, msg, visit, self._state)
         return x, nb
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         args = self.args
-        batch = get_global_ctx().batch
+        ctx = get_global_ctx()
+        batch = ctx.batch
+        tap = batch.features
         x = embed_input_ids(self._normed_embedding, input_ids, batch)
         # the attention-residual sources: [embedding, prelude out, loop block, loop out]
         blocks = torch.empty((x.shape[0], 4, x.shape[1]), dtype=x.dtype, device=x.device)
@@ -223,15 +231,26 @@ class Inkling2Model(BaseOP):
         pre_x, pre_nb = x, nb
         loop = range(args.loop_start, args.loop_end)
         x, nb = self._run(loop, x, blocks, nb, 0, None)
+        loopcd_alpha = float(os.getenv("FREETOKEN_LOOPCD_ALPHA", "0") or "0")
+        loop_passes = int(os.getenv("FREETOKEN_LOOP_PASSES", "0") or "0") or args.num_passes
+        loop_passes = max(1, min(loop_passes, args.num_passes))
+        x_pass0 = x.clone() if (loopcd_alpha != 0.0 and loop_passes > 1) else None
         prev = None
-        for pass_idx in range(1, args.num_passes):
+        for pass_idx in range(1, loop_passes):
             # every later pass restarts from the prelude and reads the previous pass's message:
             # the blocks it closed after its first one, plus its output
             prev = (blocks[:, pre_nb + 1 : nb].clone(), nb - pre_nb - 1, x)
             x, nb = self._run(loop, pre_x, blocks, pre_nb, pass_idx, prev)
+        if x_pass0 is not None:
+            # LoopCD-Hidden: contrast final loop state against Loop 1 state in hidden space (zero LM-head overhead)
+            x = (x.float() + loopcd_alpha * (x.float() - x_pass0.float())).to(x.dtype)
+            del x_pass0
         del pre_x, prev
         x, nb = self._run(range(args.loop_end, args.num_layers), x, blocks, nb, 0, None)
-        return attn_res(blocks, nb, x, self.final_query, norm_weight=self.norm, norm_eps=args.rms_norm_eps, out_dtype=x.dtype)[0]
+        out = attn_res(blocks, nb, x, self.final_query, norm_weight=self.norm, norm_eps=args.rms_norm_eps, out_dtype=x.dtype)[0]
+        if tap is not None and args.num_visits in tap.wanted_layers:
+            tap.layer_output(args.num_visits, out)
+        return out
 
 
 class _NormedEmbedding:

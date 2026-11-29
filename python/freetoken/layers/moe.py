@@ -115,6 +115,7 @@ class MoELayer(BaseOP):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -211,6 +212,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -226,7 +228,7 @@ class OffloadMoELayer(MoELayer):
         if ctx.batch.is_prefill:
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
-            out = self._decode_routed(hidden_states, topk_weights, topk_ids)
+            out = self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits)
         return self._maybe_all_reduce(out)
 
     def decode_forward(
