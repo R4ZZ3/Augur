@@ -95,6 +95,11 @@ inline void gated_rows(const MoeParams& p, int i0, int i1, float w_in, bf16_t* g
       else if (up < -lim) up = -lim;
       const float glu = gate / (1.0f + std::exp(-gate * alpha));
       g[i] = f32_to_bf16(glu * (up + up_bias));
+    } else if (p.act == ACT_SOFTCAP_SWIGLU) {
+      // Inkling 2: alpha = gate_softcap, lim = up_softcap
+      const float g_act = alpha * std::tanh(gate / alpha) / (1.0f + std::exp(-gate));
+      const float u_act = lim * std::tanh(up / lim);
+      g[i] = f32_to_bf16(g_act * u_act);
     } else {
       g[i] = f32_to_bf16(act_apply(p.act, gate) * up);
     }

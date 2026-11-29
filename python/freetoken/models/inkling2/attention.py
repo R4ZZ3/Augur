@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, extend_attention, q_prep, short_conv
+from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, extend_attention, q_prep, short_conv, verify_decode_attention
 from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated
 from freetoken.utils import nvtx_annotate
 
@@ -103,7 +103,7 @@ class Inkling2Attention(BaseOP):
         gate = qs[:, self._gate_off : self._gate_off + self._qo]
         out = torch.empty((T, Hq * D), dtype=xq.dtype, device=xq.device)
         rel = rel.view(T * Hq, self.d_rel)
-        if batch.is_prefill or not md.is_decode:
+        if batch.is_prefill or (not md.is_decode and md.max_q_len > 16):
             for lo in range(0, T, _BIAS_ROWS):
                 hi = min(T, lo + _BIAS_ROWS)
                 bias = torch.matmul(rel[lo * Hq : hi * Hq], self.rel_proj).view(hi - lo, Hq, self.rel_extent)
@@ -113,6 +113,12 @@ class Inkling2Attention(BaseOP):
                     k_extend=k.view(T, Hkv, D), v_extend=v.view(T, Hkv, D),
                 )
                 del bias  # else the next table is built while this one is still live
+        elif not md.is_decode:
+            bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
+            verify_decode_attention(
+                q, k_cache, v_cache, gate, bias, sinks, md.cu_seqlens_q_gpu, md.indptr, indices, md.prefix_lens,
+                md.max_q_len, self._sm_scale, self.sliding_window, self.rel_extent, out, **quant,
+            )
         else:
             bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
             decode_attention(

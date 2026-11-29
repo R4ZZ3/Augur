@@ -15,6 +15,7 @@ and per-token sink logits. Semantics follow the Hugging Face reference
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -167,13 +168,16 @@ def parse_args(text: Any) -> Inkling2Args:
         if layer_types is None:
             layer_types = ["hybrid" if (i + 1) % 6 == 0 else "hybrid_sliding" for i in range(num_layers)]
         local = [i for i, t in enumerate(layer_types) if t == "hybrid_sliding"]
+    default_passes = int(_get(loop, "num_passes", _get(text, "loop_num_passes", 3)))
+    env_passes = int(os.environ.get("FREETOKEN_LOOP_PASSES", "0") or "0")
+    num_passes = max(1, min(default_passes, env_passes)) if env_passes > 0 else default_passes
     args = Inkling2Args(
         hidden_size=text.hidden_size,
         num_layers=num_layers,
         block_size=_get(text, "n_layers_per_attn_res_block", 6),
         loop_start=_get(loop, "core_start", _get(text, "loop_layer_index_start", 6)),
         loop_end=_get(loop, "core_end", _get(text, "loop_layer_index_end", 18)),
-        num_passes=_get(loop, "num_passes", _get(text, "loop_num_passes", 3)),
+        num_passes=num_passes,
         gate_rank=_get(loop, "gate_rank", _get(text, "loop_gate_rank", 64)),
         swa_layers=frozenset(local),
         num_heads=text.num_attention_heads,

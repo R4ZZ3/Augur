@@ -72,6 +72,7 @@ enum ActKind {
   ACT_GELU_TANH = 2,
   ACT_SWIGLUOAI = 3,
   ACT_SWIGLU_CLAMP = 4,
+  ACT_SOFTCAP_SWIGLU = 5,
 };
 
 inline float act_apply(int act, float x) {

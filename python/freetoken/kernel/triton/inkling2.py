@@ -693,6 +693,176 @@ def decode_attention(
     return out
 
 
+@triton.jit(do_not_specialize=["max_kv_splits", "short_splits"])
+def _verify_decode_attention_stage1(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    bias_ptr,
+    qo_indptr_ptr,
+    kv_indptr_ptr,
+    kv_indices_ptr,
+    prefix_lens_ptr,
+    part_acc_ptr,
+    part_ml_ptr,
+    qk_scale,
+    max_kv_splits,
+    short_splits,
+    stride_qt,
+    stride_qh,
+    stride_ks,
+    stride_kh,
+    stride_vs,
+    stride_vh,
+    stride_kss,
+    stride_vss,
+    stride_bt,
+    stride_bh,
+    GROUP: tl.constexpr,
+    M_PAD: tl.constexpr,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MIN_BLOCK_KV: tl.constexpr,
+    MIN_SPLIT_LEN: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    KV_FMT: tl.constexpr,
+):
+    """Multi-row split-K decode attention stage 1 for speculative verify (q_len <= 16).
+
+    Packs all q_len * GROUP query rows of one (request, kv_head) into a single [M_PAD, D]
+    tile so every K/V cache block is read once and shared across all draft tokens, while
+    splitting the KV range across SMs just like decode_attention.
+    """
+    b = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    split = tl.program_id(2)
+
+    q_start = tl.load(qo_indptr_ptr + b)
+    q_len = tl.load(qo_indptr_ptr + b + 1) - q_start
+    kv_start = tl.load(kv_indptr_ptr + b)
+    kv_len = tl.load(kv_indptr_ptr + b + 1) - kv_start
+    prefix_len = tl.load(prefix_lens_ptr + b)
+
+    if SLIDING_WINDOW > 0:
+        lo = tl.maximum(prefix_len - SLIDING_WINDOW + 1, 0)
+    else:
+        lo = 0
+    lg = _request_split_log2(kv_len - lo, max_kv_splits, short_splits, MIN_SPLIT_LEN, MIN_BLOCK_KV)
+    kv_splits = 1 << lg
+    per = tl.cdiv((kv_len - lo + kv_splits - 1) >> lg, MIN_BLOCK_KV) * MIN_BLOCK_KV
+    s_lo = lo + split * per
+    s_hi = tl.minimum(s_lo + per, kv_len)
+
+    offs_m = tl.arange(0, M_PAD)
+    tok_idx = offs_m // GROUP
+    g_idx = offs_m % GROUP
+    mask_m = tok_idx < q_len
+    q_row = q_start + tl.minimum(tok_idx, tl.maximum(q_len - 1, 0))
+    heads = kv_head * GROUP + g_idx
+    part = (q_row * HQ + heads) * max_kv_splits + split
+
+    if split >= kv_splits or s_lo >= kv_len:
+        tl.store(part_ml_ptr + part * 2, tl.full((M_PAD,), -float("inf"), tl.float32), mask=mask_m)
+        tl.store(part_ml_ptr + part * 2 + 1, tl.zeros((M_PAD,), tl.float32), mask=mask_m)
+        return
+
+    offs_d = tl.arange(0, D)
+    offs_n = tl.arange(0, BLOCK_N)
+    q = tl.load(q_ptr + q_row[:, None] * stride_qt + heads[:, None] * stride_qh + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+    bias_rows = bias_ptr + q_row[:, None] * stride_bt + heads[:, None] * stride_bh
+    q_pos = prefix_len + tok_idx
+
+    m_i = tl.full((M_PAD,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((M_PAD,), dtype=tl.float32)
+    acc = tl.zeros((M_PAD, D), dtype=tl.float32)
+    for start in tl.range(s_lo, s_hi, BLOCK_N):
+        k_pos = start + offs_n
+        mask_n = k_pos < s_hi
+        slots = tl.load(kv_indices_ptr + kv_start + k_pos, mask=mask_n, other=0).to(tl.int64)
+        k = kv_tile(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh + offs_d[:, None], mask_n[None, :], KV_FMT)
+        s = tl.dot(q, k)
+        if KV_FMT != "none":
+            s = s * tl.load(k_scale_ptr + slots * stride_kss + kv_head, mask=mask_n, other=0.0)[None, :]
+        s = s * qk_scale
+        dist = q_pos[:, None] - k_pos[None, :]
+        if SLIDING_WINDOW > 0:
+            vis = (dist >= 0) & (dist < SLIDING_WINDOW) & mask_n[None, :]
+        else:
+            vis = (dist >= 0) & mask_n[None, :]
+        in_ext = vis & (dist < REL_EXTENT)
+        bias = tl.load(bias_rows + dist, mask=mask_m[:, None] & in_ext, other=0.0)
+        s = s + bias.to(tl.float32) * 1.4426950408889634
+        s = tl.where(vis, s, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        alpha = tl.math.exp2(m_i - m_safe)
+        p = tl.math.exp2(s - m_safe[:, None])
+        v = kv_tile(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh + offs_d[None, :], mask_n[:, None], KV_FMT)
+        if KV_FMT == "none":
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        else:
+            scale_v = tl.load(v_scale_ptr + slots * stride_vss + kv_head, mask=mask_n, other=0.0)
+            acc = acc * alpha[:, None] + tl.dot((p * scale_v[None, :]).to(v.dtype), v)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+
+    tl.store(part_acc_ptr + part[:, None] * D + offs_d[None, :], acc, mask=mask_m[:, None])
+    tl.store(part_ml_ptr + part * 2, m_i, mask=mask_m)
+    tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=mask_m)
+
+
+def verify_decode_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    gate: torch.Tensor,
+    bias: torch.Tensor,
+    sinks: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    max_q_len: int,
+    sm_scale: float,
+    sliding_window: int | None,
+    rel_extent: int,
+    out: torch.Tensor,
+    kv_format: KVFormat = NONE,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Multi-row split-K attention for speculative verify (small ``max_q_len``, e.g. 8)."""
+    T, Hq, D = q.shape
+    B = qo_indptr.numel() - 1
+    Hkv = k_cache.shape[1]
+    group = Hq // Hkv
+    m_pad = max(16, triton.next_power_of_2(max_q_len * group))
+    cap, short = _decode_split_caps(B, Hkv, sliding_window, q.device.index)
+    part_acc = torch.empty((T * Hq * cap, D), dtype=torch.float32, device=q.device)
+    part_ml = torch.empty((T * Hq * cap, 2), dtype=torch.float32, device=q.device)
+    k_scale, v_scale, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
+    _verify_decode_attention_stage1[(B, Hkv, cap)](
+        q, k_cache, v_cache, k_scale, v_scale, bias, qo_indptr, kv_indptr, kv_indices, prefix_lens,
+        part_acc, part_ml, sm_scale * _LOG2E, cap, short,
+        q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1),
+        stride_kss, stride_vss, bias.stride(0), bias.stride(1),
+        GROUP=group, M_PAD=m_pad, HQ=Hq, D=D, BLOCK_N=32,
+        MIN_BLOCK_KV=_DECODE_MIN_BLOCK_KV, MIN_SPLIT_LEN=_DECODE_MIN_SPLIT_LEN, SLIDING_WINDOW=sliding_window or 0,
+        REL_EXTENT=rel_extent, KV_FMT=kv_format.name, num_warps=4, num_stages=2,
+    )
+    tile = triton.next_power_of_2(cap)
+    block_dv = max(32, min(D, _DECODE_STAGE2_ELEMS // tile))
+    _decode_attention_stage2[(T, Hq, triton.cdiv(D, block_dv))](
+        part_acc, part_ml, sinks, gate, out, cap, sinks.stride(0), gate.stride(0), out.stride(0),
+        HQ=Hq, D=D, SPLIT_TILE=tile, BLOCK_DV=block_dv, TWO_ROUNDS=cap > short, num_warps=4,
+    )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # query / relative-state preparation
 # ---------------------------------------------------------------------------
@@ -1150,4 +1320,5 @@ __all__ = [
     "gate_inputs",
     "q_prep",
     "short_conv",
+    "verify_decode_attention",
 ]

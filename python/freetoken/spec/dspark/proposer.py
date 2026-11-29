@@ -102,6 +102,8 @@ class DSparkProposer(Proposer):
         self.state_q = None
         self._ctx_kv.clear()
         self._last_feat.clear()
+        if hasattr(self.draft, "_graph_cache"):
+            self.draft._graph_cache.clear()
         super().detach(keep_kv=keep_kv)
 
     def release(self, req: Req) -> None:
@@ -117,7 +119,7 @@ class DSparkProposer(Proposer):
         start = 0 if prev is None else (keep_len if keep_len is not None else prev[1])
         end = start + n
         if prev is None or end > prev[0][0][0].shape[0]:
-            cap = max(2048, ((end + 1023) // 1024) * 1024)
+            cap = max(4096, ((end + 1023) // 1024) * 1024)
             new_bufs = []
             for li, (nk, nv) in enumerate(proj):
                 bk = nk.new_empty((cap, nk.shape[1], nk.shape[2]))
@@ -176,17 +178,16 @@ class DSparkProposer(Proposer):
                 tokens_list.append(torch.zeros((self.k,), dtype=torch.int64, device=self.device))
                 continue
             bufs, clen = ctx_entry
-            ctx_kv = [(bk[:clen], bv[:clen]) for bk, bv in bufs]
             greedy = req.sampling_params.is_greedy
             temp = max(req.sampling_params.temperature, 1e-5)
-            toks, hid, probs = self.draft.draft_one(pending[i], req.cached_len, ctx_kv, last_f, temp, greedy)
+            toks, hid, probs = self.draft.draft_one_slab(pending[i], req.cached_len, bufs, clen, last_f, temp, greedy)
             if os.environ.get("FREETOKEN_DSPARK_DEBUG") == "1" and req.cached_len < 60:
                 logger.info(
                     "DSPARK_DBG pos=%d ctx_len=%d feat_norm=%.2f anchor=%d toks=%s probs=%s",
-                    req.cached_len, ctx_kv[0][0].shape[0], float(last_f.float().norm()),
+                    req.cached_len, clen, float(last_f.float().norm()),
                     int(pending[i].item()), toks.tolist(), [round(float(x), 2) for x in probs.tolist()],
                 )
-            tokens_list.append(toks)
+            tokens_list.append(toks.clone() if bs > 1 else toks)
             if self.state_hidden is not None and i < self.state_hidden.shape[0]:
                 self.state_hidden[i].copy_(hid)
                 self.state_q[i, :, 0].copy_(probs)
