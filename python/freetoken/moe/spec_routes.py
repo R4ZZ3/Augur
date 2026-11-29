@@ -147,8 +147,17 @@ class SpecRouteHooks(StripedDemandHooks):
         got = {name: config[name] for name in expected}
         if got != expected:
             raise ValueError(f"{self.predictor_path}: trained for {got}, the engine runs {expected}")
-        self.model = {name: value.to(dev) for name, value in saved["state"].items()}
         self.model_arch = str(config.get("arch", "legacy"))
+        skip_now = (
+            self.model_arch == "sep_v10"
+            and os.environ.get("FREETOKEN_SPEC_PREFETCH", "1") == "0"
+            and os.environ.get("FREETOKEN_SPEC_STAGE", "0") != "1"
+        )
+        self.model = {
+            name: value.to(dev)
+            for name, value in saved["state"].items()
+            if not (skip_now and name.startswith("now."))
+        }
         self.model_num_heads = int(config.get("num_heads", 4))
         inputs = tuple(config.get("inputs", PER_STEP_INPUTS))
         if inputs[:3] != PER_STEP_INPUTS or inputs[3:] not in ((), ("token",)):
@@ -377,7 +386,15 @@ class SpecRouteHooks(StripedDemandHooks):
                 self.pdemand.check_cache(cache)
             else:
                 self.prefetch = False
+                # Free unused NowNet weights on multi-pool models where prefetch is disabled
+                if self.model_arch == "sep_v10" and not self.stage:
+                    for k in [k for k in self.model if k.startswith("now.")]:
+                        del self.model[k]
             cache.learned_evict = self.learned
+            if self.learned is not None:
+                self.learned.hybrid_3way = self.hybrid_3way
+                self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
+                self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
         if self.stage:
             self._bind_stage(cache)
         if self.record_dir is not None and self.rec is None:
@@ -585,36 +602,43 @@ class SpecRouteHooks(StripedDemandHooks):
         m, L, E = self.model, self.num_layers, self.num_experts
         qf = q.float()
         top1 = torch.cat([qf.new_ones(1), qf.amax(-1)])
-        entropy = torch.cat([qf.new_zeros(1), -(qf * qf.clamp_min(1e-9).log()).sum(-1) / math.log(q.shape[-1])])
+        if q.shape[-1] > 1:
+            entropy = torch.cat([qf.new_zeros(1), -(qf * qf.clamp_min(1e-9).log()).sum(-1) / math.log(q.shape[-1])])
+        else:
+            # DSpark stores top-1 prob in [k, 1]; avoid log(1)==0 NaN and match training cum_p scalar
+            entropy = torch.cumprod(top1, dim=0)
         scalars = torch.stack([self.row_is_first, top1, entropy, self.row_position], dim=1)
         features = round_features(self.ema, self.last, self.anchor)
         share = None
         if self.token_share is not None:
             share = (self._token_share(tokens) if lines is None else lines).view(-1, L, E)
         if self.model_arch == "sep_v10":
-            dtype = m["now.inp.weight"].dtype
-            nx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["now.norm.weight"].float(), m["now.norm.bias"].float())
-            nx = torch.cat([nx, scalars], dim=1).to(dtype)
-            nh = torch.nn.functional.gelu(torch.nn.functional.linear(nx, m["now.inp.weight"], m["now.inp.bias"]))
-            nh = nh + torch.nn.functional.gelu(torch.nn.functional.linear(nh, m["now.mid.weight"], m["now.mid.bias"]))
-            H = self.model_num_heads
-            R, W = nh.shape
-            D = W // H
-            an = torch.nn.functional.layer_norm(nh.float(), (W,), m["now.attn_norm.weight"].float(), m["now.attn_norm.bias"].float()).to(dtype)
-            qkv = torch.nn.functional.linear(an, m["now.attn_qkv.weight"], m["now.attn_qkv.bias"]).view(R, 3, H, D)
-            aq, ak, av = qkv[:, 0].transpose(0, 1), qkv[:, 1].transpose(0, 1), qkv[:, 2].transpose(0, 1)
-            att = torch.softmax(torch.matmul(aq, ak.transpose(-2, -1)) * (D ** -0.5), dim=-1)
-            aout = torch.matmul(att, av).transpose(0, 1).contiguous().view(R, W)
-            nh = nh + m["now.attn_scale"].to(dtype) * torch.nn.functional.linear(aout, m["now.attn_out.weight"], m["now.attn_out.bias"])
-            n_sc = m["now.scale"].float().unsqueeze(0) + torch.nn.functional.linear(nh, m["now.gate.weight"], m["now.gate.bias"]).float().view(R, 4, L, 1)
-            now = torch.nn.functional.linear(nh, m["now.head.weight"], m["now.head.bias"]).float().view(R, L, E)
-            now = now + (n_sc[:, :3] * features.unsqueeze(0)).sum(1)
-            if share is not None:
-                now = now + n_sc[:, 3] * share
-            if self.conf_stop > 0.0:
-                rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
-                now = torch.where(rmask, now, now.new_full((), float("-inf")))
-            now = now.amax(0)
+            dtype = m["fut.inp.weight"].dtype if "fut.inp.weight" in m else m["now.inp.weight"].dtype
+            R = hidden.shape[0]
+            now = None
+            if (self.prefetch or self.stage) and "now.inp.weight" in m:
+                nx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["now.norm.weight"].float(), m["now.norm.bias"].float())
+                nx = torch.cat([nx, scalars], dim=1).to(dtype)
+                nh = torch.nn.functional.gelu(torch.nn.functional.linear(nx, m["now.inp.weight"], m["now.inp.bias"]))
+                nh = nh + torch.nn.functional.gelu(torch.nn.functional.linear(nh, m["now.mid.weight"], m["now.mid.bias"]))
+                H = self.model_num_heads
+                W = nh.shape[1]
+                D = W // H
+                an = torch.nn.functional.layer_norm(nh.float(), (W,), m["now.attn_norm.weight"].float(), m["now.attn_norm.bias"].float()).to(dtype)
+                qkv = torch.nn.functional.linear(an, m["now.attn_qkv.weight"], m["now.attn_qkv.bias"]).view(R, 3, H, D)
+                aq, ak, av = qkv[:, 0].transpose(0, 1), qkv[:, 1].transpose(0, 1), qkv[:, 2].transpose(0, 1)
+                att = torch.softmax(torch.matmul(aq, ak.transpose(-2, -1)) * (D ** -0.5), dim=-1)
+                aout = torch.matmul(att, av).transpose(0, 1).contiguous().view(R, W)
+                nh = nh + m["now.attn_scale"].to(dtype) * torch.nn.functional.linear(aout, m["now.attn_out.weight"], m["now.attn_out.bias"])
+                n_sc = m["now.scale"].float().unsqueeze(0) + torch.nn.functional.linear(nh, m["now.gate.weight"], m["now.gate.bias"]).float().view(R, 4, L, 1)
+                now = torch.nn.functional.linear(nh, m["now.head.weight"], m["now.head.bias"]).float().view(R, L, E)
+                now = now + (n_sc[:, :3] * features.unsqueeze(0)).sum(1)
+                if share is not None:
+                    now = now + n_sc[:, 3] * share
+                if self.conf_stop > 0.0:
+                    rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
+                    now = torch.where(rmask, now, now.new_full((), float("-inf")))
+                now = now.amax(0)
             if self.learned is not None:
                 fx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["fut.norm.weight"].float(), m["fut.norm.bias"].float())
                 fx = torch.cat([fx, scalars], dim=1).to(dtype)
