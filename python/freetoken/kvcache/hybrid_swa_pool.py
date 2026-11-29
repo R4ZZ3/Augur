@@ -579,8 +579,9 @@ def _state_row_bytes(config, spec: WindowStateSpec) -> int:
 
 def _state_num_rows(config, spec: WindowStateSpec, num_swa_tokens: int) -> int:
     """Radix: the running requests' floor + as many cached resume points as the window pool holds (+1 sentinel)."""
-    floor = _state_per_req_floor(config, spec) * config.max_running_req
-    return floor + math.ceil(_state_window_share(config, spec) * (num_swa_tokens - 1)) + 1
+    floor = _state_per_req_floor(config, spec) * max(config.max_running_req, 1)
+    # Keep extra headroom so multi-turn radix splits & locked prefixes never exhaust tiny conv-state tiers.
+    return 2 * floor + max(128, math.ceil(_state_window_share(config, spec) * (num_swa_tokens - 1))) + 1
 
 
 def _naive_state_num_rows(config, spec: WindowStateSpec) -> int:
