@@ -48,6 +48,38 @@ def _deinterleave(w13: torch.Tensor) -> torch.Tensor:
     return torch.cat([w13[:, 0::2], w13[:, 1::2]], dim=1)
 
 
+def _load_attention_lora(device: torch.device) -> dict[tuple[int, str], torch.Tensor]:
+    """Optional attention-only PEFT LoRA merge (FREETOKEN_ATTENTION_LORA=/path/to/adapter_dir).
+
+    Merges W += (lora_alpha / r) * (B @ A) into bf16 q/k/v/o projections at load time
+    with zero runtime overhead and untouched NVFP4/MXFP8 MoE experts.
+    """
+    import json
+    import os
+    from pathlib import Path
+    from safetensors import safe_open
+
+    lora_dir = os.environ.get("FREETOKEN_ATTENTION_LORA", "").strip()
+    if not lora_dir:
+        return {}
+    p = Path(lora_dir)
+    cfg = json.loads((p / "adapter_config.json").read_text(encoding="utf-8"))
+    scale = float(cfg["lora_alpha"]) / float(cfg["r"])
+    deltas: dict[tuple[int, str], torch.Tensor] = {}
+    pat = re.compile(r".*layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)(?:\.linear)?\.lora_(A|B)\.weight$")
+    pairs: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+    with safe_open(str(p / "adapter_model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            m = pat.match(k)
+            if m:
+                pairs.setdefault((int(m.group(1)), m.group(2)), {})[m.group(3)] = f.get_tensor(k).float()
+    for key, ab in pairs.items():
+        if "A" in ab and "B" in ab:
+            deltas[key] = (scale * (ab["B"] @ ab["A"])).to(device=device)
+    print(f"[inkling2] Merged attention LoRA from {lora_dir} (scale={scale}, {len(deltas)} projections)", flush=True)
+    return deltas
+
+
 def iter_weights(
     model_path: str,
     device: torch.device,
@@ -61,6 +93,7 @@ def iter_weights(
     if get_tp_info().size > 1:
         raise NotImplementedError("inkling2 weight loading supports TP=1 only")
     args = _args(model_path)
+    lora_deltas = _load_attention_lora(device)
     reader = ShardReader(model_path, device)
     get = reader.get_tensor
     try:
@@ -72,7 +105,7 @@ def iter_weights(
                 continue
             m = _LAYER.fullmatch(name)
             if m is not None:
-                yield from _layer_tensor(int(m.group(1)), m.group(2), name, get, args)
+                yield from _layer_tensor(int(m.group(1)), m.group(2), name, get, args, lora_deltas)
                 continue
             leaf = name[len(_LLM):]
             if leaf == "embed.weight":
@@ -103,18 +136,28 @@ def iter_weights(
         reader.close()
 
 
-def _layer_tensor(layer: int, leaf: str, name: str, get, args: Inkling2Args) -> Iterator[tuple[str, torch.Tensor]]:
+def _layer_tensor(
+    layer: int, leaf: str, name: str, get, args: Inkling2Args,
+    lora_deltas: dict[tuple[int, str], torch.Tensor] | None = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
     p = f"model.layers.{layer}."
     base = name[: -len(leaf)]
     swa = args.is_swa(layer)
+    ld = lora_deltas or {}
     if leaf.startswith("mlp.experts."):
         return
     if leaf == "attn.wq_du.weight":
-        parts = [get(base + f"attn.{n}.weight") for n in ("wq_du", "wr_du", "gate_attn", "attn_sink_proj")]
+        wq = get(base + "attn.wq_du.weight")
+        if (layer, "q_proj") in ld:
+            wq = (wq.float() + ld[(layer, "q_proj")]).to(wq.dtype)
+        parts = [wq] + [get(base + f"attn.{n}.weight") for n in ("wr_du", "gate_attn", "attn_sink_proj")]
         yield p + "self_attn.q_side.weight", torch.cat(parts, dim=0)
     elif leaf in ("attn.wk_dv.weight", "attn.wv_dv.weight"):
         kind = leaf[len("attn.w")]
-        parts = [get(name)] + ([] if swa else [get(base + f"attn.{kind}_sconv.weight_proj")])
+        w = get(name)
+        if (layer, f"{kind}_proj") in ld:
+            w = (w.float() + ld[(layer, f"{kind}_proj")]).to(w.dtype)
+        parts = [w] + ([] if swa else [get(base + f"attn.{kind}_sconv.weight_proj")])
         yield p + f"self_attn.{kind}_side.weight", torch.cat(parts, dim=0)
     elif leaf in ("attn.k_sconv.weight", "attn.v_sconv.weight"):
         yield p + f"self_attn.{leaf[5]}_conv", _lag_taps(get(name))
@@ -122,7 +165,10 @@ def _layer_tensor(layer: int, leaf: str, name: str, get, args: Inkling2Args) -> 
         # the per-token convolution's static taps are already indexed by backward lag
         yield p + f"self_attn.{leaf[5]}_conv", get(name).t().float().contiguous()
     elif leaf == "attn.wo_ud.weight":
-        yield p + "self_attn.o_proj.weight", get(name)
+        wo = get(name)
+        if (layer, "o_proj") in ld:
+            wo = (wo.float() + ld[(layer, "o_proj")]).to(wo.dtype)
+        yield p + "self_attn.o_proj.weight", wo
     elif leaf == "attn.q_l2_clip.scale":
         yield p + "self_attn.q_scale", get(name)
     elif leaf == "attn.rel_l2_clip.scale":
