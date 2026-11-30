@@ -64,11 +64,60 @@ def test_two_pool_learned_ensure_isolation():
     assert ((p0_ids >= 0) & (p0_ids // E >= 20)).sum().item() == 0
     assert ((p1_ids >= 0) & (p1_ids // E < 20)).sum().item() == 0
 
-    # Also verify 3-way learned_ensure_hybrid on both pools
+    # Also verify 3-way learned_ensure_hybrid on both pools with O(1) victim queue
+    cache.pool_of_layer = [0 if i < 20 else 1 for i in range(L)]
+    rule.bind_cache(cache, queue_size=32)
+    rule.refresh_victims(cache)
     ids0_h = torch.arange(16, 32, dtype=torch.int32, device=dev).view(2, 8)
     w0 = torch.full((2, 8), 0.125, dtype=torch.float32, device=dev)
-    gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(cache, 5, ids0_h, w0, rule, cpu_cap=2, cpu_thresh=0.5)
+    gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(cache, 5, ids0_h, w0, rule, max_fetch=2)
     assert gpu_slots.max().item() < 64
     ids1_h = torch.arange(16, 32, dtype=torch.int32, device=dev).view(2, 8)
-    gpu_slots1, gpu_w1, cpu_ids1 = learned_ensure_hybrid(cache, 22, ids1_h, w0, rule, cpu_cap=2, cpu_thresh=0.5)
+    gpu_slots1, gpu_w1, cpu_ids1 = learned_ensure_hybrid(cache, 22, ids1_h, w0, rule, max_fetch=2)
     assert gpu_slots1.max().item() < 32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton learned_ensure_hybrid")
+def test_score_gated_admission_and_victim_queue():
+    dev = torch.device("cuda")
+    L, E = 4, 32
+    cache = _FakeTwoPoolCache(L, E, pool0_layers=2, pool0_slots=8, pool1_slots=4, device=dev)
+    cache.pool_of_layer = [0, 0, 1, 1]
+    keep = torch.full((L, E), 0.80, dtype=torch.float32, device=dev)
+    # Cold miss expert 10 (keep=0.05), hot miss expert 11 (keep=0.95), coldest resident expert 3 (keep=0.50)
+    keep[0, 3] = 0.50
+    keep[0, 10] = 0.05
+    keep[0, 11] = 0.95
+    rule = LearnedEvict(
+        keep=keep,
+        valid=torch.ones(1, dtype=torch.int32, device=dev),
+        target_of_layer=torch.arange(L, dtype=torch.int32, device=dev),
+        start_layer=0,
+        counters=torch.zeros(3, dtype=torch.int64, device=dev),
+        global_rule=True,
+        admit_gate=True,
+        use_victim_queue=True,
+    )
+    rule.bind_cache(cache, queue_size=8)
+
+    # Fill all 8 slots of Pool 0 with experts 0..7
+    init_ids = torch.arange(8, dtype=torch.int32, device=dev).view(1, 8)
+    learned_ensure(cache, 0, init_ids, rule)
+    rule.refresh_victims(cache)
+
+    # 1. Cold miss (expert 10, keep=0.05 < coldest resident 0.50) -> MUST be rejected (0 copies, routed to CPU)
+    q_cold = torch.tensor([[0, 10]], dtype=torch.int32, device=dev)
+    w_cold = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev)
+    _, gpu_w, cpu_ids = learned_ensure_hybrid(cache, 0, q_cold, w_cold, rule, max_fetch=2)
+    assert cache.num_indices.item() == 0, f"Cold miss should not trigger PCIe copy, got {cache.num_indices.item()}"
+    assert cpu_ids[0, 1].item() == 10 and gpu_w[0, 1].item() == 0.0
+    assert cache.slot_for_id[0, 3].item() >= 0, "Hot resident expert 3 must not be evicted for cold miss"
+
+    # 2. Hot miss (expert 11, keep=0.95 > coldest resident 0.50) -> MUST be admitted and evict expert 3!
+    q_hot = torch.tensor([[0, 11]], dtype=torch.int32, device=dev)
+    w_hot = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev)
+    _, gpu_w2, cpu_ids2 = learned_ensure_hybrid(cache, 0, q_hot, w_hot, rule, max_fetch=2)
+    assert cache.num_indices.item() == 1, f"Hot miss should trigger 1 PCIe copy, got {cache.num_indices.item()}"
+    assert cpu_ids2[0, 1].item() == -1 and gpu_w2[0, 1].item() == 0.5
+    assert cache.slot_for_id[0, 11].item() >= 0
+    assert cache.slot_for_id[0, 3].item() == -1, "Coldest resident expert 3 should have been evicted"

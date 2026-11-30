@@ -274,6 +274,9 @@ class SpecRouteHooks(StripedDemandHooks):
                 target_of_layer=torch.arange(L, dtype=torch.int32, device=dev), start_layer=0,
                 counters=z(3, dtype=torch.int64),
                 global_rule=os.environ.get("FREETOKEN_SPEC_EVICT_GLOBAL", "1") == "1",
+                admit_gate=os.environ.get("FREETOKEN_SPEC_ADMIT_GATE", "1") == "1",
+                admit_margin=float(os.environ.get("FREETOKEN_SPEC_ADMIT_MARGIN", "0.0")),
+                use_victim_queue=os.environ.get("FREETOKEN_SPEC_VICTIM_QUEUE", "1") == "1",
             )
         logger.info("spec routes: predictor %s, prefetch %s (p >= %.2f, at most %d per layer), learned eviction %s",
                     self.predictor_path, self.prefetch, self.threshold, M, self.evict)
@@ -395,6 +398,7 @@ class SpecRouteHooks(StripedDemandHooks):
                 self.learned.hybrid_3way = self.hybrid_3way
                 self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
                 self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
+                self.learned.bind_cache(cache)
         if self.stage:
             self._bind_stage(cache)
         if self.record_dir is not None and self.rec is None:
@@ -657,8 +661,10 @@ class SpecRouteHooks(StripedDemandHooks):
                 keep = torch.sigmoid(future)
                 self.learned.keep.copy_(keep)
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
-                if self.cache is not None and getattr(self.cache, "decode_target", None) == "hybrid":
-                    self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
+                if self.cache is not None:
+                    self.learned.refresh_victims(self.cache)
+                    if getattr(self.cache, "decode_target", None) == "hybrid":
+                        self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
         else:
             dtype = m["inp.weight"].dtype
             x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["norm.weight"].float(), m["norm.bias"].float())
