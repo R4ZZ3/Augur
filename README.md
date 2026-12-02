@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="assets/augur-banner.png" alt="Augur: Predictive Hybrid MoE Inference" width="100%" />
+</div>
+
 # Augur
 
 **Trace-trained expert caching and speculation control for consumer GPUs.**
@@ -167,7 +171,13 @@ python -m freetoken.cli serve \
 
 ### Train on Your Own Traces
 
-Every coding setup activates a slightly different set of experts. Use [`tools/predictor_cli.py`](tools/predictor_cli.py) to log routing traces passively during normal sessions, fine-tune a small predictor in under a minute on one consumer GPU, and benchmark it against Plain LRU before enabling it.
+Every coding setup activates a slightly different set of experts. Use [`tools/predictor_cli.py`](tools/predictor_cli.py) to inspect which policies and trace types are supported for each model, generate a VRAM-matched server config with passive trace collection, fine-tune in under a minute, and benchmark against Plain LRU before enabling:
+
+```bash
+python tools/predictor_cli.py models
+python tools/predictor_cli.py traces --model inkling2
+python tools/predictor_cli.py serve-config --model inkling2 --vram 16 --collect routing,accept
+```
 
 ---
 
