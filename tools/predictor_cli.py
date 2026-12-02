@@ -157,7 +157,92 @@ def sync_traces(traces_dir: Path, out_dir: Path, max_gb: float = 5.0, eval_fract
     return summary
 
 
+def _import_registry():
+    py_dir = str(ROOT / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    from freetoken.moe import model_registry
+    return model_registry
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    reg = _import_registry()
+    if args.json:
+        print(json.dumps({k: v.to_dict() for k, v in reg.MODEL_SPECS.items()}, indent=2))
+        return 0
+    for key, spec in reg.MODEL_SPECS.items():
+        ready = ", ".join(t.name for t in spec.traces if t.status == "ready")
+        planned = ", ".join(t.name for t in spec.traces if t.status != "ready")
+        tiers = "/".join(f"{g}GB" for g in sorted(spec.vram_tiers))
+        print(f"[{key}] {spec.hf_id} ({spec.weight_gb:.1f} GB)")
+        print(f"  Arch      : {spec.arch}")
+        print(f"  Drafter   : {spec.drafter}")
+        print(f"  VRAM tiers: {tiers}")
+        print(f"  Traces    : ready=[{ready}]" + (f" | planned=[{planned}]" if planned else ""))
+        for pk, pv in spec.policy_summary.items():
+            print(f"    - {pk}: {pv}")
+        print()
+    return 0
+
+
+def cmd_traces(args: argparse.Namespace) -> int:
+    reg = _import_registry()
+    spec = reg.resolve_model_spec(args.model)
+    if args.json:
+        print(json.dumps({"model": spec.key, "hf_id": spec.hf_id, "traces": [t.__dict__ for t in spec.traces]}, indent=2))
+        return 0
+    print(f"Allowed trace collection types for [{spec.key}] ({spec.hf_id}):\n")
+    for t in spec.traces:
+        print(f"  - {t.name:<14} [{t.status.upper():<7}]  cost: {t.disk_cost}")
+        print(f"      env   : {t.env_flag}")
+        print(f"      trains: {t.trains}")
+        print(f"      notes : {t.notes}")
+    return 0
+
+
 def cmd_serve_config(args: argparse.Namespace) -> int:
+    if getattr(args, "model", ""):
+        reg = _import_registry()
+        spec = reg.resolve_model_spec(args.model)
+        tier = reg.select_vram_tier(spec, args.vram)
+        env = dict(spec.default_env)
+        warnings: list[str] = []
+        collect_list = [c.strip() for c in args.collect.split(",") if c.strip()] if args.collect else []
+        if collect_list:
+            selected, warnings = reg.validate_trace_selection(spec, collect_list)
+            rec_dir = args.record_dir or str(Path(args.state_dir) / f"traces_{spec.key}")
+            if any(t.name in ("routing", "accept") for t in selected):
+                env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(rec_dir) / "requests")
+        elif args.record_dir:
+            env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(args.record_dir) / "requests")
+        flags = [
+            "--model", spec.hf_id,
+            "--host", "127.0.0.1", "--port", str(args.port),
+            "--memory-ratio", str(tier.memory_ratio),
+            "--num-pages", str(tier.num_pages),
+            "--max-seq-len-override", str(tier.context_tokens),
+            *spec.default_cli_flags,
+            *tier.extra_cli_flags,
+        ]
+        out = {
+            "model": spec.key,
+            "hf_id": spec.hf_id,
+            "vram_tier_gb": tier.vram_gb,
+            "tier_note": tier.note,
+            "policies": spec.policy_summary,
+            "collect_traces": collect_list,
+            "warnings": warnings,
+            "env": env,
+            "server_flags": " ".join(flags),
+            "openai_client_config": {
+                "baseURL": f"http://127.0.0.1:{args.port}/v1",
+                "apiKey": "local-augur",
+                "model": spec.hf_id,
+            },
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
     state = load_state(Path(args.state_dir))
     prof = PROFILES[args.profile]
     env = {
@@ -341,7 +426,19 @@ def main() -> int:
     p.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    ps = sub.add_parser("serve-config", help="Print server & OpenAI client config for a harness profile")
+    pm = sub.add_parser("models", help="List supported models, verified per-model policies, and VRAM tiers")
+    pm.add_argument("--json", action="store_true")
+    pm.set_defaults(func=cmd_models)
+
+    ptr = sub.add_parser("traces", help="Show allowed trace collection types for a model")
+    ptr.add_argument("--model", required=True, help="Model key or HF id (e.g. inkling2, qwen36)")
+    ptr.add_argument("--json", action="store_true")
+    ptr.set_defaults(func=cmd_traces)
+
+    ps = sub.add_parser("serve-config", help="Print server & OpenAI client config for a model/VRAM tier or harness profile")
+    ps.add_argument("--model", default="", help="Model key or HF id (e.g. inkling2, qwen36)")
+    ps.add_argument("--vram", type=int, default=16, help="NVIDIA GPU VRAM in GB (8, 12, 16, 24, 32)")
+    ps.add_argument("--collect", default="", help="Comma-separated trace types to enable (see `traces --model <name>`)")
     ps.add_argument("--profile", choices=sorted(PROFILES), default="auto")
     ps.add_argument("--port", type=int, default=8000)
     ps.add_argument("--record-dir", default="")

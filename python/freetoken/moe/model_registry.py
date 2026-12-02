@@ -1,0 +1,248 @@
+"""Per-model Augur policy, VRAM tier, and trace-collection manifest.
+
+Centralizes which learned policies (eviction, prefetch, admission gating,
+SpecDec++ pruning) and which trace-collection pipelines are supported for each
+MoE model family, so both users and coding agents can inspect allowed options
+without guessing flags.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class TraceSpec:
+    name: str
+    status: str  # "ready" | "planned"
+    env_flag: str
+    disk_cost: str
+    trains: str
+    notes: str
+
+
+@dataclass(frozen=True)
+class VramTierSpec:
+    vram_gb: int
+    context_tokens: int
+    num_pages: int
+    memory_ratio: float
+    extra_cli_flags: tuple[str, ...] = ()
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    hf_id: str
+    arch: str
+    weight_gb: float
+    drafter: str
+    tool_call_parser: str
+    default_env: dict[str, str]
+    default_cli_flags: tuple[str, ...]
+    policy_summary: dict[str, str]
+    vram_tiers: dict[int, VramTierSpec]
+    traces: tuple[TraceSpec, ...]
+    notes: str = ""
+
+    def allowed_trace_names(self, include_planned: bool = False) -> list[str]:
+        return [t.name for t in self.traces if include_planned or t.status == "ready"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+MODEL_SPECS: dict[str, ModelSpec] = {
+    "inkling2": ModelSpec(
+        key="inkling2",
+        hf_id="thinkingmachines/Inkling-2-Mini",
+        arch="inkling2_loop (26.4B / 3.4B active, 24 physical -> 48 looped visits, 3,072 experts)",
+        weight_gb=20.2,
+        drafter="dspark (bundled 606 MiB; optional dflash2 944 MiB)",
+        tool_call_parser="inkling2",
+        default_env={
+            "FREETOKEN_DSPARK_CUDAGRAPH": "1",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.25",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "2",
+        },
+        default_cli_flags=(
+            "--text-model-only",
+            "--cache-type", "radix",
+            "--kv-cache-dtype", "fp8_per_token_head",
+            "--expert-load", "bounded",
+            "--pretouch-host-banks",
+            "--moe-strategy", "hybrid",
+            "--moe-hybrid-max-fetch", "2",
+            "--moe-cache-scope", "unified",
+            "--moe-cache-auto",
+            "--embed-weights", "host",
+            "--speculative-algorithm", "dspark",
+            "--speculative-num-steps", "7",
+            "--max-running-requests", "1",
+            "--cuda-graph-max-bs", "1",
+            "--tool-call-parser", "inkling2",
+        ),
+        policy_summary={
+            "eviction": "on (learned global eviction + O(1) pre-ranked victim queue)",
+            "admission_gate": "on (cold misses stay on CPU hybrid lane, 0 PCIe stall)",
+            "specdec_pruning": "on (310 KB conditional acceptance head, tau=0.25, 100% lossless)",
+            "prefetch": "off (measured -3.5% under hybrid due to PCIe bus contention on tiny NVFP4 experts)",
+            "attention_lora": "optional (FREETOKEN_ATTENTION_LORA=<dir> zero-overhead bf16 merge at load)",
+        },
+        vram_tiers={
+            8: VramTierSpec(8, 16384, 16384, 0.84, note="Requires >=32 GB host RAM; highest relative gain from learned eviction + SpecDec++."),
+            12: VramTierSpec(12, 24448, 24284, 0.86, note="Validated at 1,100-slot 64k controlled tier (+15.0% OpenCode / +21.9% Pi LoRA vs LRU)."),
+            16: VramTierSpec(16, 65536, 65536, 0.88, note="Full 16 GB sweet spot (1,606 slots at 64k, 1,820 slots at 24k; 1.47x-2.02x vs Strata SQ-20)."),
+            24: VramTierSpec(24, 65536, 65536, 0.88, note="Mostly fits in 24 GB VRAM already; MoE offloading delta is small here (benchmark qwen36 instead)."),
+        },
+        traces=(
+            TraceSpec(
+                name="routing",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="~2-4 KB / verify step",
+                trains="Cache eviction & admission predictor (~12 MB, ~30s fine-tune on 1 GPU)",
+                notes="Passive, disk-capped, zero impact on output tokens.",
+            ),
+            TraceSpec(
+                name="accept",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="Included in routing trace shard",
+                trains="310 KB lossless SpecDec++ conditional acceptance head (~10s train)",
+                notes="Prunes rejected draft tail rows before MoE verification (saves ~40% of wasted misses).",
+            ),
+            TraceSpec(
+                name="draft_vocab",
+                status="planned",
+                env_flag="FREETOKEN_DSPARK_VOCAB_HIST=<path>",
+                disk_cost="<1 MB total histogram",
+                trains="Per-user top-V vocab_map for DSpark LM-head pruning (zero training)",
+                notes="Useful on large 5M+ token corpora or 24 GB resident cards; small impact (~3-4% ceiling) on 16 GB offloaded.",
+            ),
+            TraceSpec(
+                name="dspark_adapt",
+                status="planned",
+                env_flag="FREETOKEN_DSPARK_RECORD_DIR=<dir>",
+                disk_cost="~18 KB / verify step (4 tap hidden vectors + next-7 target tokens)",
+                trains="Lightweight DSpark LoRA / Markov-gate adaptation (~2-5 min on 1 GPU)",
+                notes="Highest payoff when using a LoRA-adapted target (e.g. pi-adapted) or heavy single-language/repo specialization.",
+            ),
+        ),
+        notes="100% lossless output. Bundled DSpark (606 MiB) beats DFlash2 (944 MiB) on 16 GB due to ~120 extra MoE cache slots.",
+    ),
+    "qwen36": ModelSpec(
+        key="qwen36",
+        hf_id="Qwen/Qwen3.6-35B-A3B-FP8",
+        arch="qwen3_5_moe (35B / 3B active, GDN + QSA hybrid, FP8)",
+        weight_gb=35.0,
+        drafter="dflash2 (k=7)",
+        tool_call_parser="qwen3_coder",
+        default_env={
+            "FREETOKEN_SPEC_PREFETCH": "1",
+            "FREETOKEN_SPEC_PREFETCH_THRESHOLD": "0.65",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.55",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_HYBRID_CPU_CAP": "2",
+            "FREETOKEN_SPEC_HYBRID_CPU_THRESH": "0.30",
+        },
+        default_cli_flags=(
+            "--cache-type", "radix",
+            "--memory-ratio", "0.88",
+            "--moe-cache-scope", "unified",
+            "--moe-cache-auto",
+            "--speculative-algorithm", "dflash2",
+            "--speculative-num-steps", "7",
+            "--max-running-requests", "1",
+            "--cuda-graph-max-bs", "1",
+        ),
+        policy_summary={
+            "eviction": "on (learned v13 global eviction)",
+            "prefetch": "on (paced prefetch at threshold=0.65; wins on large FP8 experts)",
+            "hybrid_3way": "on for short/general (cap=2, t=0.30); optional for long agent loops",
+            "conf_stop": "0.55",
+        },
+        vram_tiers={
+            16: VramTierSpec(16, 24448, 24284, 0.88, note="91.1 tok/s unseen Tier 1, 73.3-74.4 tok/s OpenCode/Pi (+28% dec / +49% E2E vs Strata 4-bit)."),
+            24: VramTierSpec(24, 65536, 65536, 0.88, note="Recommended benchmark model for 24 GB cards (RTX 3090 / 4090) since 35 GB FP8 still offloads."),
+            32: VramTierSpec(32, 131072, 131072, 0.88, note="Long-context (64k-128k) offloading on 32 GB+ cards."),
+        },
+        traces=(
+            TraceSpec(
+                name="routing",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="~3-6 KB / verify step",
+                trains="v13 eviction & paced prefetch route predictor (~1-2 min fine-tune)",
+                notes="Use tools/predictor_cli.py sync-traces -> tune -> bench --promote.",
+            ),
+            TraceSpec(
+                name="accept",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="Included in routing trace shard",
+                trains="Confidence-stop calibration for DFlash 2 verify blocks",
+                notes="Logged automatically alongside routing shards.",
+            ),
+            TraceSpec(
+                name="draft_vocab",
+                status="planned",
+                env_flag="FREETOKEN_DFLASH_VOCAB_HIST=<path>",
+                disk_cost="<1 MB total histogram",
+                trains="Per-user top-V vocab_map for DFlash 2 LM-head pruning",
+                notes="Zero training; lossless target verification.",
+            ),
+        ),
+        notes="Pretrained v13 checkpoints available at hf.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor.",
+    ),
+}
+
+
+def resolve_model_spec(model_key_or_id: str) -> ModelSpec:
+    norm = model_key_or_id.strip().lower()
+    if norm in MODEL_SPECS:
+        return MODEL_SPECS[norm]
+    for spec in MODEL_SPECS.values():
+        if norm == spec.hf_id.lower() or norm in spec.hf_id.lower():
+            return spec
+    valid = ", ".join(sorted(MODEL_SPECS))
+    raise KeyError(f"Unknown model {model_key_or_id!r}. Supported models: {valid}")
+
+
+def select_vram_tier(spec: ModelSpec, vram_gb: int) -> VramTierSpec:
+    tiers = sorted(spec.vram_tiers)
+    chosen = tiers[0]
+    for t in tiers:
+        if vram_gb >= t:
+            chosen = t
+    return spec.vram_tiers[chosen]
+
+
+def validate_trace_selection(spec: ModelSpec, requested: list[str]) -> tuple[list[TraceSpec], list[str]]:
+    by_name = {t.name: t for t in spec.traces}
+    selected: list[TraceSpec] = []
+    warnings: list[str] = []
+    for name in requested:
+        key = name.strip().lower()
+        if not key:
+            continue
+        if key not in by_name:
+            allowed = ", ".join(t.name for t in spec.traces)
+            raise ValueError(f"Trace type {name!r} is not supported for {spec.key}. Allowed: {allowed}")
+        ts = by_name[key]
+        if ts.status != "ready":
+            warnings.append(f"Trace {ts.name!r} is currently '{ts.status}' for {spec.key}: {ts.notes}")
+        selected.append(ts)
+    return selected, warnings
