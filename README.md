@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="assets/augur-banner.png" alt="Augur: Predictive Hybrid MoE Inference" width="100%" />
+</div>
+
 # Augur
 
 **Trace-trained expert caching and speculation control for consumer GPUs.**
