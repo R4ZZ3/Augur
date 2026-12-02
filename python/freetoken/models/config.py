@@ -130,6 +130,9 @@ class KVCacheGroupSpec:
     # Attention-type taxonomy value for this group; drives the backend capability
     # matrix and (with the pool factory) selects the KV pool family.
     attn_type: AttnType = AttnType.FULL
+    # (layer, source) pairs: layers of this group that read the source's slab and own none.
+    # They are not in ``layer_ids``, so neither the pool nor the cost model gives them a slab.
+    shared_layers: Tuple[Tuple[int, int], ...] = ()
 
     @property
     def num_layers(self) -> int:
@@ -282,6 +285,20 @@ class SlotStateSpec:
 
 
 @dataclass(frozen=True)
+class WindowStateSpec:
+    """Per-token rows a resume needs for the last ``window`` tokens, kept beside the sliding-window KV.
+
+    Allocated as ``[len(layer_ids), num_rows, *shape]``; a token's row is reached from its full KV slot like its SWA KV, and the SWA radix tree keeps it as one more, shorter window. The owner writes a row per token it computes and reads the rows of the ``window`` tokens before it. ``shape`` is per token and TP-replicated.
+    """
+
+    name: str
+    shape: Tuple[int, ...]
+    layer_ids: Tuple[int, ...]
+    window: int
+    dtype: Any | None = None  # a torch dtype; None -> the pool's compute dtype
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     num_layers: int
     num_qo_heads: int
@@ -376,16 +393,36 @@ class ModelConfig:
     # n-gram embedding geometry and the QSA indexer scoring geometry the model module
     # needs. Opaque to model-agnostic engine code; None for every other model.
     qwen4_args: Any | None = None
+    # Gemma-4 E2B / E4B payload (Gemma4EArgs): per-layer input embeddings and KV-shared
+    # layers. Opaque to model-agnostic engine code; None for every other model.
+    gemma4_e_args: Any | None = None
+    inkling2_args: Any | None = None
+    # KV layers the attention groups index, when looped decoder layers attend once per visit
+    # with their own KV (Inkling 2 Mini: 48 over 24 decoder layers); 0 means num_layers.
+    num_kv_layers: int = 0
+    # The MoE layer of each MoE call in one forward, when it is not each layer once in order (a looped model
+    # runs some layers several times); () -> ascending. The offload prefill stages experts in this order.
+    moe_layer_order: Tuple[int, ...] = ()
     # Generic execution-path capability flags (set by a model's parse_config) so the engine and
     # factories stay model-agnostic instead of branching on dsv4_args:
     single_stream_only: bool = False  # model runs one sequence at a time -> force bs=1
+    # (layer, source) pairs: the layer attends over the KV the source layer stored and stores none
+    kv_shared_layers: Tuple[Tuple[int, int], ...] = ()
     # Extra per-request tensors riding the LinearStatePool slots (see SlotStateSpec);
     # () for models without any. Requires a linear-attention group to ride on.
     slot_states: Tuple[SlotStateSpec, ...] = ()
+    # Per-token rows kept beside the sliding-window KV (see WindowStateSpec); requires an SWA group.
+    window_states: Tuple[WindowStateSpec, ...] = ()
+    # EngineConfig.swa_full_tokens_ratio when the caller leaves it unset; None -> 0.2.
+    swa_full_tokens_ratio: float | None = None
 
     @property
     def is_moe(self) -> bool:
         return "moe" in self.model_type or self.moe_enabled
+
+    @property
+    def kv_layer_count(self) -> int:
+        return self.num_kv_layers or self.num_layers
 
     @property
     def num_moe_layers(self) -> int:
@@ -495,13 +532,21 @@ class ModelConfig:
                 ),
             )
 
+        sources = dict(self.kv_shared_layers)
+
+        def split(group) -> dict:
+            return dict(
+                layer_ids=tuple(i for i in group.layer_ids if i not in sources),
+                shared_layers=tuple((i, sources[i]) for i in group.layer_ids if i in sources),
+            )
+
         specs: list[KVCacheGroupSpec] = []
         for group in self.attention_groups:
             if isinstance(group, FullAttentionGroupConfig):
                 specs.append(
                     KVCacheGroupSpec(
                         name=group.name,
-                        layer_ids=group.layer_ids,
+                        **split(group),
                         num_kv_heads=group.num_kv_heads,
                         head_dim=group.head_dim,
                         sliding_window=None,
@@ -516,7 +561,7 @@ class ModelConfig:
                 specs.append(
                     KVCacheGroupSpec(
                         name=group.name,
-                        layer_ids=group.layer_ids,
+                        **split(group),
                         num_kv_heads=group.num_kv_heads,
                         head_dim=group.head_dim,
                         sliding_window=group.sliding_window,

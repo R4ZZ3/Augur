@@ -98,6 +98,15 @@ def ensure_experts_hybrid(
     ``clamp`` gives CPU routes slot 0 instead of -1 for GEMM kernels that read every slot.
     ``fetch_cap`` bounds the fetch count after ``max_fetch`` / ``fetch_fraction`` (a fixed-size staging buffer)."""
     assert expert_ids.is_cuda, "the hybrid ensure kernel runs on the GPU"
+    rule = cache.learned_evict
+    if rule is not None and getattr(rule, "hybrid_3way", False):
+        from freetoken.moe.learned_evict import learned_ensure_hybrid
+
+        gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(
+            cache, layer_id, expert_ids, weights, rule,
+            max_fetch=min(max_fetch, cache.num_experts if fetch_cap is None else fetch_cap),
+        )
+        return HybridRoutes(gpu_slots, gpu_w, cpu_ids)
     # Q16 fixed point: the kernel caps in integers.
     frac_q16 = min(1 << 16, max(0, round(fetch_fraction * (1 << 16))))
     weights = weights.contiguous()

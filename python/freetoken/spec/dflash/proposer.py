@@ -12,6 +12,7 @@ import torch
 from freetoken.attention.linear import gdn_slot
 from freetoken.engine.sample import make_device_tensor
 from freetoken.kernel.triton.dflash import ring_attention_workspace
+from freetoken.models.gguf.reader import is_gguf_path
 from freetoken.spec.dflash.window import DFlashWindow
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import cached_load_hf_config, init_logger
@@ -87,30 +88,40 @@ class DFlashProposer(Proposer):
         return k, k
 
     @classmethod
+    def target_may_be_windowed(cls, config) -> bool:
+        return True
+
+    @classmethod
     def adjust_config(cls, config, override) -> None:
         super().adjust_config(config, override)
+        if config.speculative_token_map:
+            raise ValueError("--speculative-token-map only works with --speculative-algorithm mtp")
         module, name = _draft_entry(config)
         path = config.speculative_draft_model_path
         if not path:
             raise ValueError("--speculative-algorithm dflash needs --speculative-draft-model-path: a DFlash 2 draft checkpoint")
         check_draft_path(path)
-        archs = list(getattr(cached_load_hf_config(path), "architectures", None) or [])
-        if archs[:1] != [name]:
-            raise ValueError(f"{path}: expected a {name} checkpoint, got architectures {archs}")
+        if not is_gguf_path(path):
+            archs = list(getattr(cached_load_hf_config(path), "architectures", None) or [])
+            if archs[:1] != [name]:
+                raise ValueError(f"{path}: expected a {name} checkpoint, got architectures {archs}")
         draft, target, arch = cls._draft_config(config), config.model_config, config.hf_config.architectures[0]
-        if draft.num_target_layers != target.num_layers or max(draft.target_layer_ids) >= target.num_layers:
-            raise ValueError(
-                f"{path} reads layers {list(draft.target_layer_ids)} of a {draft.num_target_layers}-layer target, but {arch} has {target.num_layers} layers"
-            )
-        if (draft.hidden_size, draft.vocab_size) != (target.hidden_size, target.vocab_size) or draft.mask_token_id >= target.vocab_size:
+        ink = getattr(target, "inkling2_args", None)
+        target_depth = ink.num_visits if ink is not None else target.num_layers
+        max_tap = target_depth if ink is not None else target_depth - 1
+        if max(draft.target_layer_ids) > max_tap:
+            raise ValueError(f"{path} reads target layers {list(draft.target_layer_ids)}, but {arch} max tap is {max_tap}")
+        if draft.num_target_layers is not None and draft.num_target_layers != target_depth:
+            raise ValueError(f"{path} is a draft for a {draft.num_target_layers}-layer target, but {arch} has {target_depth} visits")
+        if draft.hidden_size != target.hidden_size or draft.vocab_size < target.vocab_size or draft.mask_token_id >= draft.vocab_size:
             raise ValueError(
                 f"{path} (hidden {draft.hidden_size}, vocab {draft.vocab_size}, mask token {draft.mask_token_id}) does not fit "
                 f"{arch} (hidden {target.hidden_size}, vocab {target.vocab_size})"
             )
-        if target.linear_attention_group() is None and config.cache_type != "naive":
+        if target.linear_attention_group() is None and config.cache_type not in ("naive", "swa_radix", "radix"):
             raise ValueError(
-                "DFlash keeps its context window on the target's GDN slots, which a prefix-cache hit restores; "
-                f"{arch} has no linear-attention layers, so run it with --cache-type naive"
+                "DFlash keeps its context window on GDN slots or swa_radix host mirror; "
+                f"{arch} cannot use --cache-type {config.cache_type}"
             )
 
     @classmethod
@@ -118,7 +129,10 @@ class DFlashProposer(Proposer):
         from freetoken.models.register import _load_attr
 
         module, _ = _draft_entry(config)
-        return _load_attr(module, "parse_config")(cached_load_hf_config(config.speculative_draft_model_path))
+        path = config.speculative_draft_model_path
+        if is_gguf_path(path):
+            return _load_attr(module, "parse_gguf_config")(path)
+        return _load_attr(module, "parse_config")(cached_load_hf_config(path))
 
     @classmethod
     def budget(cls, config) -> tuple[int, int]:
@@ -159,9 +173,10 @@ class DFlashProposer(Proposer):
         self.state_hidden = self.state_q = None
         self._graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         self._inject_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        params = sum(t.numel() for t in self.draft.state_dict().values())
+        state = self.draft.state_dict()
+        size = sum(t.nbytes for t in state.values()) / 2**20
         logger.info_rank0(
-            f"speculative decoding: DFlash 2 draft {path} resident ({params / 1e6:.0f}M params, {c.num_layers} layers, "
+            f"speculative decoding: DFlash 2 draft {path} resident ({size:.0f} MiB, {c.num_layers} layers, "
             f"window {c.window}, block {self.block}, top-{c.selector_top_k} selector, features of target layers {list(self.taps)})"
         )
 
@@ -170,17 +185,29 @@ class DFlashProposer(Proposer):
     def attach(self, ctx: DraftContext) -> None:
         super().attach(ctx)
         mr = self.config.max_running_req
+        self.page_table = ctx.page_table
         self.dflash_ring = self.draft.make_dflash_ring(mr + 1, self.block, self.ring_len, ctx.page_table.shape[1], ctx.device)
         self.window = DFlashWindow(ctx.slot_states, self.ring_len, self.hidden) if DFlashWindow.NAME in ctx.slot_states else None
         self.aux_buf = torch.zeros(mr * self.block, len(self.taps) * self.hidden, dtype=self.dtype, device=ctx.device)
         self.state_hidden = torch.zeros(mr, self.block, self.hidden, dtype=self.dtype, device=ctx.device)
         self.state_q = torch.zeros(mr, self.k, self.draft_config.selector_top_k, dtype=torch.float32, device=ctx.device)
+        if self.window is None and self.config.cache_type != "naive":
+            self._paged_ctx_host = torch.empty((ctx.num_pages + 2, self.hidden), dtype=self.dtype, pin_memory=True)
+            logger.info_rank0(
+                f"DFlash2 swa_radix prefix cache: {ctx.num_pages} slots in pinned host RAM "
+                f"({self._paged_ctx_host.nbytes / (1 << 20):.0f} MiB, 0 MiB VRAM)"
+            )
+        else:
+            self._paged_ctx_host = None
 
     def detach(self, *, keep_kv: bool) -> None:
         # the ring is keyed by table row and position, not by KV slot, and a rebuild finds no request running
         self._graphs, self._inject_graphs = {}, {}
         self.dflash_ring = self.window = self.aux_buf = None
         self.state_hidden = self.state_q = None
+        self.page_table = None
+        if not keep_kv:
+            self._paged_ctx_host = None
         self._seen.clear()
         super().detach(keep_kv=keep_kv)
 
@@ -312,13 +339,22 @@ class DFlashProposer(Proposer):
         graph = self._inject_graphs.get(padded)
         if graph is None:
             self._inject(self.aux_buf[:n], batch.positions[:n], rows, slots)
-            return
-        g_pos, g_rows, g_slots = self._inject_in
-        g_pos[:n].copy_(batch.positions[:n])
-        g_rows[:n].copy_(rows)
-        if slots is not None:
-            g_slots[:n].copy_(slots)
-        graph.replay()
+        else:
+            g_pos, g_rows, g_slots = self._inject_in
+            g_pos[:n].copy_(batch.positions[:n])
+            g_rows[:n].copy_(rows)
+            if slots is not None:
+                g_slots[:n].copy_(slots)
+            graph.replay()
+        if getattr(self, "_paged_ctx_host", None) is not None and self.page_table is not None:
+            emitted_cpu = emitted.tolist()
+            for i, req in enumerate(batch.reqs):
+                n_keep = int(emitted_cpu[i]) + 1
+                lo = i * block
+                ctx_i = self.draft.context_rows(self.aux_buf[lo : lo + n_keep])
+                start = req.cached_len
+                slots_cpu = self.page_table[req.table_idx, start : start + n_keep].to("cpu", dtype=torch.int64)
+                self._paged_ctx_host[slots_cpu] = ctx_i.to("cpu")
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """The chunk's context rows into the ring and the window; a prefix hit's first chunk first rebuilds the ring from the restored window, and a tracked request's window is copied to its snapshot slot."""
@@ -330,22 +366,39 @@ class DFlashProposer(Proposer):
             )
         ctx = self.draft.context_rows(sink.aux)
         window, W = self.window, self.draft_config.window
+        paged = getattr(self, "_paged_ctx_host", None)
         pos, rows, slots, restore = [], [], [], []
+        off = 0
         for req, (s, e, m) in zip(batch.reqs, sink.spans):
             row, first = req.table_idx, self._seen.get(req.table_idx) != req.uid
             self._seen[row] = req.uid
             # a first chunk past position 0 continues a restored snapshot; the prompt's own rows cover the first block's window only when at least W-1 of them follow
-            if first and s > 0 and window is not None and req.prompt_len - s < W - 1:
-                restore.append((gdn_slot(req), max(0, s - W + 1), s, row))
+            if first and s > 0 and req.prompt_len - s < W - 1:
+                if window is not None:
+                    restore.append(("win", gdn_slot(req), max(0, s - W + 1), s, row))
+                elif paged is not None and self.page_table is not None:
+                    restore.append(("paged", row, max(0, s - W + 1), s, row))
             pos.extend(range(e - m, e))
             rows.extend([row] * m)
-            slots.extend([gdn_slot(req)] * m)
+            if window is not None:
+                slots.extend([gdn_slot(req)] * m)
+            if paged is not None and self.page_table is not None and m > 0:
+                slots_cpu = self.page_table[row, e - m : e].to("cpu", dtype=torch.int64)
+                paged[slots_cpu] = ctx[off : off + m].to("cpu")
+            off += m
         if restore:
             # before this chunk's rows: with a long chunk they take the same ring slots
+            parts = []
+            for kind, key, lo, hi, row in restore:
+                if kind == "win":
+                    parts.append(window.read(key, lo, hi - lo))
+                else:
+                    slots_cpu = self.page_table[key, lo:hi].to("cpu", dtype=torch.int64)
+                    parts.append(paged[slots_cpu].to(self.device, non_blocking=True))
             self.draft.store_context(
-                torch.cat([window.read(slot, lo, hi - lo) for slot, lo, hi, _ in restore]),
-                make_device_tensor([p for _, lo, hi, _ in restore for p in range(lo, hi)], torch.int32, self.device),
-                make_device_tensor([row for _, lo, hi, row in restore for _ in range(lo, hi)], torch.int64, self.device),
+                torch.cat(parts),
+                make_device_tensor([p for _, _, lo, hi, _ in restore for p in range(lo, hi)], torch.int32, self.device),
+                make_device_tensor([row for _, _, lo, hi, row in restore for _ in range(lo, hi)], torch.int64, self.device),
                 self.dflash_ring,
             )
         positions = make_device_tensor(pos, torch.int32, self.device)

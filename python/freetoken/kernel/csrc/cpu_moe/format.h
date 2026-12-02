@@ -20,9 +20,10 @@ namespace freetoken::cpu_moe {
 // One worker per *physical* core, pinned, is the sweet spot; SMT oversubscription
 // thrashes the spin-barrier. Deferred (not worth it here / for this workload):
 //   - AMX-bf16: a GEMM tile engine; decode is M=1 GEMV so tiles sit idle. It would
-//     only pay off in a grouped/batched (dedup) path.
-//   - expert dedup for bs>1: read each distinct expert once and GEMM its tokens.
-//     Helps locality+bytes when bs is large; decode batches here are tiny (<=4).
+//     only pay off in a grouped/batched (multi-token) path.
+//   - multi-token kernels for bs>1: the executor groups a step's routes by expert, so a
+//     shared expert's block comes from DRAM once, but each token still decodes it. Decoding
+//     once for several tokens only pays off where decode, not bandwidth, bounds the GEMV.
 //   - NUMA: a single node is assumed. Multi-socket machines would split each
 //     expert's K dimension per node (banks are already per-row contiguous).
 constexpr int kRowBlock = 32;
@@ -94,6 +95,11 @@ inline void gated_rows(const MoeParams& p, int i0, int i1, float w_in, bf16_t* g
       else if (up < -lim) up = -lim;
       const float glu = gate / (1.0f + std::exp(-gate * alpha));
       g[i] = f32_to_bf16(glu * (up + up_bias));
+    } else if (p.act == ACT_SOFTCAP_SWIGLU) {
+      // Inkling 2: alpha = gate_softcap, lim = up_softcap
+      const float g_act = alpha * std::tanh(gate / alpha) / (1.0f + std::exp(-gate));
+      const float u_act = lim * std::tanh(up / lim);
+      g[i] = f32_to_bf16(g_act * u_act);
     } else {
       g[i] = f32_to_bf16(act_apply(p.act, gate) * up);
     }

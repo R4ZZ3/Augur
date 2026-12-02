@@ -25,11 +25,13 @@ class DFlashDraftConfig:
     selector_rank: int
     conv_kernel_size: int
     conv_group_size: int
-    num_target_layers: int
+    # the target's depth; None when the checkpoint (a GGUF) does not record it
+    num_target_layers: int | None
+    final_logit_softcapping: float = 0.0
 
 
-def parse_config(hf_config: Any) -> DFlashDraftConfig:
-    """The draft's ``config.json``; only the DFlash 2 shape (non-causal, all sliding, conv + selector, default rope) is served."""
+def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlashDraftConfig:
+    """The draft's ``config.json``; only the DFlash 2 shape (non-causal, all sliding, conv + selector, default rope) is served. ``allow_unknown_depth`` is for GGUF metadata, which does not record the target depth."""
     archs = list(getattr(hf_config, "architectures", None) or [])
     if archs != ["DFlash2DraftModel"]:
         raise ValueError(f"expected a DFlash2DraftModel checkpoint, got architectures {archs}")
@@ -58,10 +60,11 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
     if (int(rope_dim), float(factor), neox) != (head_dim, 1.0, True):
         raise ValueError(f"DFlash drafts need full NeoX rotary, got rope_dim {rope_dim}, partial_rotary_factor {factor}, neox style {neox}")
     # the draft forward does not apply these; ignoring them would only show up as lower acceptance
-    identity = {"output_multiplier": (None, 1.0), "final_logit_softcapping": (None, 0.0), "attention_value_scale": (None, 1.0)}
+    identity = {"output_multiplier": (None, 1.0), "attention_value_scale": (None, 1.0)}
     scaled = {key: dc[key] for key, values in identity.items() if dc.get(key) not in values}
     if scaled:
         raise ValueError(f"DFlash drafts with {scaled} in dflash_config are not supported")
+    softcap = float(dc.get("final_logit_softcapping") or 0.0)
     # tl.arange in the draft kernels needs powers of two
     sizes = {"selector_top_k": int(dc["selector_top_k"]), "selector_rank": int(dc["selector_rank"]), "head_dim": head_dim}
     odd = {key: v for key, v in sizes.items() if v < 1 or v & (v - 1)}
@@ -74,6 +77,12 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
     # each tap fills its own column block of the feature buffer
     if not taps or len(set(taps)) != len(taps) or min(taps) < 0:
         raise ValueError(f"target_layer_ids {list(taps)} must be non-empty, distinct and >= 0")
+    if not hasattr(hf_config, "num_target_layers"):
+        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
+    raw_depth = hf_config.num_target_layers
+    if raw_depth is None and not allow_unknown_depth:
+        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
+    num_target_layers = None if raw_depth is None else int(raw_depth)
     return DFlashDraftConfig(
         hidden_size=hidden,
         num_layers=int(hf_config.num_hidden_layers),
@@ -93,5 +102,6 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
         selector_rank=sizes["selector_rank"],
         conv_kernel_size=int(dc["conv_kernel_size"]),
         conv_group_size=group,
-        num_target_layers=int(hf_config.num_target_layers),
+        num_target_layers=num_target_layers,
+        final_logit_softcapping=softcap,
     )

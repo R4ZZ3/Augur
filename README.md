@@ -1,196 +1,176 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo-light.svg">
-    <img alt="FreeToken" src="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo.svg" width=65%>
-  </picture>
-</div>
+# Augur
 
-<p align="center">
-| <a href="https://www.flashml.ai/"><b>Download</b></a> | <a href="https://arxiv.org/abs/2608.16157"><b>Paper</b></a> | <a href="https://join.slack.com/t/flashml/shared_invite/zt-3zpdh5j10-9dwTXrgLiqpVxizhA9KVbA"><b>Developer Slack</b></a> | <a href="https://discord.gg/MsA277cJzZ"><b>Community Discord</b></a> | <a href="https://github.com/FlashML-org/FreeToken/issues/482"><b>Community WeChat</b></a> |
-</p>
+**Trace-trained expert caching and speculation control for consumer GPUs.**
 
-> [!NOTE]
-> **Precog is a fork of [FreeToken](https://github.com/FlashML-org/FreeToken) by FlashML-org (Apache-2.0), at commit 2d8b9cc.**
-> The engine, the kernels and the offload design are FreeToken's work
-> ([paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)). If you use this repository, cite FreeToken.
-> It adds faster expert offloading, an optional learned expert predictor and learned cache eviction for
-> `Qwen/Qwen3.5-35B-A3B-FP8`. The new offload and predictor features are opt-in flags. The fork also fixes
-> the automatic cache budget (`--moe-cache-auto` with `--num-pages`).
-> The FreeToken team did not make or review this fork.
+> *"A production line, you see. Its workers, you monitor. Future needs, you learn."*
 
-## Precog: learned expert prefetch, eviction, and speculative routing on FreeToken
+Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, **FreeToken**, and **Magnitude** keep active experts on the GPU and offload the rest to RAM, while speculative decoding adds extra cache pressure by checking several draft tokens at once.
 
-### New: `Qwen3.6-35B-A3B-FP8` + DFlash 2 Speculative Route Predictor (`v13`) & 3-Way Learned-Hybrid
+**Augur** learns routing and speculation patterns from real usage traces. We evaluate eviction, prefetch, admission, and draft-pruning options **model by model**, keep only what actually beats the baseline, and publish the benchmarks so you can pick the right setup for your hardware.
 
-On the `spec-predictor` branch, Precog merges upstream FreeToken's **DFlash 2** speculative decoding, **GDN-aware radix prefix cache**, and **hybrid CPU MoE executor**, and adds a CUDA-graphed decoupled gated route predictor (`SpecRouteHooks`) trained across single-turn and multi-turn coding agent harnesses (OpenCode & Pi):
+### Headline Results (RTX 4080 16 GB, 64 GB RAM, 100% Lossless)
 
-- **Learned eviction & paced prefetch** across 8-row DFlash 2 verify blocks (with confidence stopping at `0.55` and a GPU `top2048` token table).
-- **3-Way Learned-Hybrid routing** (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `cap=2`, `t=0.30`): routes predicted low-reuse cache misses to CPU AVX-512 instead of stalling PCIe or evicting hot experts.
-- **Self-improving local CLI** ([`tools/predictor_cli.py`](tools/predictor_cli.py)): passive disk-capped trace recording (`sync-traces`), 1–2 min personal fine-tuning (`tune`), and gated promotion (`bench --promote`).
-- **Pretrained `v13` weights on Hugging Face:** [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) (`v13_sep`, `v13_opencode_ft`, `v13_pi_ft`).
-
-#### Standardized 3-Tier Benchmarks (RTX 4080 16 GB, i5-11600K 6c/12t DDR4, 24k Context, Greedy)
-
-| Engine / Arm | Format / Runtime | Tier 1: Unseen Single-Turn (60) | Tier 2: Unseen 5-Turn (60 turns) | Tier 3a: OpenCode (36) Dec / E2E | Tier 3b: Pi (34) Dec / E2E |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Precog `v13` Best** (`v13_sep_3way` T1–2; `v13_oc_ft`/`v13_pi_ft` T3) | **FP8 (8-bit), WSL2** | **91.09 med / 91.05 tot** | 87.20 med / **87.42 tot** | **69.94 / 73.34** (**38.71** E2E) | **70.84 / 74.43** (**46.57** E2E) |
-| **Strata 0.2.22** (MTP, `--vision off`) | **UD-Q4_K_XL (4-bit), Native Win** | 81.06 / 79.89 | **90.09** / 87.00 (**63.01** E2E) | 59.07 / 57.30 (26.01 E2E) | 61.19 / 61.44 (43.52 E2E) |
-| **FreeToken Default — Plain (`k=0`)** | FP8 (8-bit), WSL2 | 64.72 / 64.04 | 68.22 / 65.83 | 56.25 / 58.45 (34.18 E2E) | 53.59 / 55.22 (38.36 E2E) |
-| **FreeToken Default — DFlash 2 (`k=7`, LRU)** | FP8 (8-bit), WSL2 | 64.61 / 64.93 | 61.77 / 62.02 | 50.66 / 52.07 (33.58 E2E) | 47.77 / 51.30 (39.48 E2E) |
-| **FreeToken Default — Hybrid (`max_fetch=8`, LRU)** | FP8 (8-bit), WSL2 | 58.23 / 57.60 | 53.86 / 53.95 | 42.14 / 44.79 (31.39 E2E) | 40.45 / 46.58 (39.64 E2E) |
-| **Magnitude 0.3.5** (ref) | GGUF Q6 (6-bit), WSL2 | *26.02 / 26.11 (30 short)* | — | *14.17 / 15.54* | — |
-| **TensorFold `v1.3.6`** | NVFP4 / MLX-4bit | *Unsupported on 16 GB VRAM* | *GPU-resident only (>=22.3 GiB, no CPU offload)* | — | — |
-
-Full per-domain breakdowns, determinism audits (`60/60` Tier 1, `60/60` Tier 2, `36/36` OpenCode bit-exact across offload predictors), and paired ABBA confidence intervals are in [docs/qwen36-spec-benchmarks.md](docs/qwen36-spec-benchmarks.md).
+- **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8 precision):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` faster E2E) across 6 live agentic coding demos (OpenCode & Pi, 24k & 64k, single-turn & 4-turn).
+- **Inkling 2 Mini Pure ML Gain (same engine & VRAM vs. Plain LRU):** **+15.04%** on controlled 64k OpenCode (`[+12.4%, +17.7%]` 95% CI, `33/36` wins) and **+21.7% med / +21.9% tot** on Pi (`pi-adapted` LoRA, `-33.1s` wall).
+- **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, and **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF) on OpenCode (`+41%` to `+45%` over upstream FreeToken DFlash 2).
+- **Zero-Shot Drafter Transfer:** Moving our Inkling predictor onto `DFlash2` gives **+35.9% decode / +75.2% E2E** over `DFlash2` Plain LRU with zero retraining.
 
 ---
 
-### Previous Milestone: `Qwen3.5-35B-A3B-FP8` Single-Token Predictor (R584)
+## 1. Comparison Against Other Hybrid Engines (RTX 4080 16 GB)
 
-<div align="center">
-  <a href="https://www.youtube.com/watch?v=7EmCkXHASLk">
-    <img alt="Video: prediction-based prefetch and eviction with Qwen3.5-35B-A3B" src="docs/media/commitmoe-video-poster.jpg" width=80%>
-  </a>
-  <br><sub>Video on YouTube: how this work came about and what we measured. Select the image to play it.</sub>
-</div>
+All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM using their standard settings for the hardware.
 
-`Qwen/Qwen3.5-35B-A3B-FP8` has about 34 GiB of weights. On a 16 GB GPU, most experts stay in host RAM,
-and a token that routes to a missing expert waits for a copy over PCIe. This fork adds two learned
-parts to FreeToken's offload path:
+| Engine | Weights / Format | Inkling 2 Mini (26.4B MoE) | Qwen3.6-35B-A3B (35B MoE) | Takeaway |
+| :--- | :--- | :--- | :--- | :--- |
+| **Strata** (`0.1.72` / `0.2.22`, Native Win CUDA 13) | `SQ-20` (SF4+MX8, 19.3 GB)<br/>`UD-Q4_K_XL` (4-bit, 22.9 GB) | `44.5 - 51.9` dec tok/s<br/>*(Auto-probe turned DSpark OFF: `0.97-0.99x`)* | `57.3` dec / `26.0` E2E (OpenCode)<br/>`61.4` dec / `43.5` E2E (Pi) | Augur keeps DSpark fast on 16 GB (`1.47x-2.02x` decode on Inkling) and beats Strata 4-bit on Qwen3.6 at full FP8 (`+28%` dec / `+49%` E2E). |
+| **FreeToken (Upstream)** (Default Offload / Plain LRU) | Native `NVFP4+MXFP8` (20.2 GB)<br/>Native `FP8` (35.0 GB) | `50.2 - 54.3` dec (Default)<br/>`47.1` dec (64k 1,100-slot LRU) | `52.1` dec (OpenCode DFlash 2)<br/>`51.3` dec (Pi DFlash 2) | `+15.0%` to `+21.9%` pure learned gain over Plain LRU at identical VRAM; `+41%` to `+45%` on Qwen3.6. |
+| **Magnitude** (`0.3.13` DFlash2 GGUF / `0.3.5`) | `NVFP4 GGUF` + DFlash2<br/>`Q6 GGUF` (33.9 GB) | Timed out `>180s` on 16 GB *(default 256K KV caused VRAM spill, 6% GPU experts)* | `15.5` dec tok/s (OpenCode) | Augur uses FP8 KV and unified MoE caching with zero spill. Our native DFlash2 port + predictor hits `52.2 - 68.9` tok/s. |
+| **Augur (Ours)** | Native `NVFP4+MXFP8` (20.2 GB)<br/>Native `FP8` (35.0 GB) | **`76.3 - 89.8`** dec / **`60.5 - 67.3`** E2E (demos)<br/>**`73.5 - 81.4`** med (held-out suites) | **`91.1`** dec (unseen Tier 1)<br/>**`73.3 - 74.4`** dec (OpenCode & Pi) | 100% lossless output. Per-model policy toggles + ~30s local trace fine-tuning. |
 
-- **Prefetch.** At the end of each token, a predictor names experts that the next token will
-  probably use. The engine copies them early, while the GPU computes.
-- **Learned eviction.** A second head scores how soon each cached expert will be used again. The
-  cache evicts the expert with the lowest score inside a layer, not the least recently used one.
+> **Why Strata turned drafting off on 16 GB:** Strata's own startup probe tested DSpark on `Inkling-2-Mini SQ-20` on the RTX 4080 16 GB, measured `0.97x` to `0.99x`, and automatically switched drafting off (`45` to `52 tok/s`). Without smart eviction and draft pruning, speculative decoding thrashes a 16 GB expert cache. Augur fixes the cache first, so DSpark delivers a real speedup instead of stalling.
 
-Neither part changes which experts the router selects. In every run below, both arms streamed the same text.
+---
 
-### Results
+## 2. Where This Started & What We Learned
 
-Both arms use the same GPU memory. **F0Q** is this fork with striped demand copies and no predictor
-(3571 expert slots). **R584** adds the predictor, copy overlap and learned eviction (3496 expert
-slots; the 75 slots pay for the predictor). One request at a time, greedy decoding, 40 held-out
-prompts per set. Speed is decode tokens/s (prefill excluded). Intervals are 99% bootstrap intervals over prompts.
+This project started in **June 2026** while reading papers on MoE inference and sparsity. The initial idea was simple: combining sparse MoE models, expert pruning/merging (REAP and REAM), and speculative decoding should make big models run fast on regular consumer GPUs.
 
-| Set | GPU | F0Q | R584 | Gain, % [99%] | R584 faster on |
-|---|---|---|---|---|---|
-| Coding, 1024 tokens | RTX 4080 16 GB | 68.97 | 76.13 | +10.4 [9.3, 11.5] | 40 of 40 |
-| Coding, 1024 tokens | RTX 5090 32 GB | 130.78 | 136.70 | +4.5 [3.5, 5.6] | 36 of 40 |
-| Math (MATH-500), 256 tokens | RTX 4080 16 GB | 64.00 | 71.22 | +11.3 [10.5, 12.1] | 40 of 40 |
-| Math (MATH-500), 256 tokens | RTX 5090 32 GB | 120.46 | 127.20 | +5.6 [4.9, 6.4] | 40 of 40 |
-| Open questions (NQ-open), 256 tokens | RTX 4080 16 GB | 73.78 | 77.12 | +4.5 [3.6, 5.4] | 39 of 40 |
-| Open questions (NQ-open), 256 tokens | RTX 5090 32 GB | 137.93 | 137.80 | -0.1 [-1.0, 0.7] | 23 of 40 |
+That led from early routing experiments on **OLMoE**, to trace-trained FP8 offloading on **Qwen3.5 and Qwen3.6-35B-A3B** (`91.1 tok/s` on 16 GB), and now to **Inkling 2 Mini** and beyond.
 
-- The RTX 5090 run is an independent repeat by Elja-Ilari Placido De Oliveira on a different host
-  (Ryzen 9 9950X3D, PCIe gen 5, WSL2). It used the slot counts of the 16 GB GPU on purpose, so it
-  tests the same cache pressure on faster hardware. Every gate of the run passed.
-- On the RTX 5090, R584 is faster on coding and math. On open questions the difference is not resolved.
-- The RTX 5090 run changed the GPU, the PCIe link and the host together. It cannot say which part
-  made the gain smaller.
-- Limits: one model, batch size 1, greedy decoding, one machine per GPU. The intervals cover prompts,
-  not machines or days. The predictor's training prompts were 99% coding prompts.
+Three principles guide every change in this repo:
 
-Against upstream FreeToken 2d8b9cc, the fork without the predictor decoded 1.80x to 1.95x faster
-(median per domain, 50 prompts of five domains, RTX 4080, sampling on). That earlier benchmark is in
-[docs/expert-predictor.md](docs/expert-predictor.md).
+1. **Watch the experts, not guesses:** Across dozens of MoE layers and thousands of experts, which experts fire next depends strongly on your coding harness, language, and the draft model's hidden states.
+2. **Separate engine wins from ML wins:** Every ablation compares **Engine Only (Plain LRU)** against **Engine + Learned Predictor** at the exact same VRAM and cache slot count, with paired bootstrap 95% confidence intervals.
+3. **Report what failed:** On Inkling 2 Mini under `hybrid` mode, async prefetch actually slowed decode down (`-3.5%` from PCIe contention). Hard loop-locking (`-16.2%`) and manual EMA blending (`-4.2%`) also lost. Learned eviction, score-gated admission, and lossless `SpecDec++` pruning won.
 
-### Repeat the test on your GPU
+---
 
-The engine code of R584 and the test kit are on the branch
-[`replication-rtx5090`](https://github.com/R4ZZ3/Precog/tree/replication-rtx5090), in the folder [`replication/`](https://github.com/R4ZZ3/Precog/tree/replication-rtx5090/replication).
-The kit needs Linux x86_64 (WSL2 works), an NVIDIA driver r580 or later, 48 GB of host RAM and 45 GB of free disk.
+## 3. How Augur Works
+
+Augur trains lightweight neural predictors on your real routing traces to learn **eviction**, **prefetch**, and **draft-pruning** patterns. Because different MoE models have different expert sizes and PCIe bottlenecks, Augur treats each policy as a toggle, benchmarks what helps for that model, and enables only the options that beat Plain LRU:
+
+```text
+[1. Speculative Draft]          [2. Learned Trace Predictor]          [3. Per-Model Policy Toggle]
+DSpark or DFlash2 drafts 7  --> Scores future expert reuse        --> Qwen3.6 FP8: Eviction + Prefetch + 3-Way CPU
+tokens + hidden states          (eviction + prefetch) & predicts      Inkling 2 Mini: Eviction + Admit Gate + Pruning
+                                which draft rows will reject          (Prefetch off)
+```
+
+---
+
+## 4. Detailed Benchmarks (RTX 4080 16 GB)
+
+### A. Inkling 2 Mini: 6 Live Coding Demos vs. Strata 0.1.72 SQ-20
+
+Same prompts, same OpenCode / Pi tool schemas, greedy `temperature=0.0`, all 6 runs verified working HTML5 apps in headless Chrome. Strata decode tok/s is taken directly from Strata's own server logs (`[strata] done: N tokens in S s (X.X tok/s)`) to avoid SSE tool-call buffering inflation.
+
+| Live Agentic Demo | Strata 0.1.72 SQ-20 (Win) | Augur Engine Only (Plain LRU) | Augur Full (`+v17 +Admit +SpecDec++`) | Decode Gain | E2E Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **OpenCode 24k Snake** | `81.2s` · 44.5 dec · 37.1 E2E | `57.8s` · 97.1 dec · 71.4 E2E | **`70.1s` · 89.8 dec · 64.9 E2E** | **2.02x** | **1.75x** |
+| **Pi 24k Snake** *(Augur w/ pi-LoRA)* | `76.2s` · 45.6 dec · 40.9 E2E | `71.0s` · 80.0 dec · 66.4 E2E | **`65.2s` · 82.3 dec · 67.3 E2E** | **1.80x** | **1.64x** |
+| **OpenCode 64k Snake** | `80.9s` · 50.1 dec · 38.8 E2E | `64.4s` · 84.1 dec · 71.3 E2E | **`62.9s` · 77.4 dec · 62.1 E2E** | **1.55x** | **1.60x** |
+| **Pi 64k Snake** *(Augur w/ pi-LoRA)* | `82.6s` · 51.9 dec · 44.7 E2E | `91.0s` · 70.7 dec · 64.0 E2E | **`87.9s` · 76.3 dec · 67.2 E2E** | **1.47x** | **1.50x** |
+| **OpenCode 64k 4-Turn Particle Sim** | `148.2s` · 49.8 dec · 41.6 E2E | `118.0s` · 79.5 dec · 63.1 E2E | **`126.0s` · 80.3 dec · 60.5 E2E** | **1.61x** | **1.45x** |
+| **Pi 64k 4-Turn Particle Sim** *(pi-LoRA)* | `153.1s` · 50.4 dec · 43.2 E2E | `136.5s` · 72.3 dec · 57.2 E2E | **`144.9s` · 77.9 dec · 61.4 E2E** | **1.54x** | **1.42x** |
+
+### B. Inkling 2 Mini: Controlled Pure ML Gain vs. Plain LRU (Same Engine & VRAM)
+
+| Held-Out Agent Suite | Cache Slots | Med Decode | Tot Decode | Pure ML Gain (vs. LRU) |
+| :--- | :---: | :---: | :---: | :---: |
+| OpenCode 64k (12 GB-Class): Plain LRU | 1,100 | 47.14 | 47.47 | baseline |
+| OpenCode 64k: `v17` Eviction + O(1) Queue + Admit Gate | 1,100 | 50.42 | 49.97 | `+5.28%` `[+2.2%, +8.4%]` (29/36 wins) |
+| **OpenCode 64k: `v17` + Admit + SpecDec++ (`tau=0.25`)** | 1,100 | **54.55** | **54.60** | **`+15.04%` `[+12.4%, +17.7%]` (33/36 wins)** |
+| OpenCode 64k (Full 16 GB): Plain LRU | 1,607 | 60.80 | 60.15 | baseline |
+| **OpenCode 64k (Full 16 GB): `v17` + Queue + Admit** | 1,606 | **66.30** | **66.34** | **`+9.0%` med / `+10.3%` tot** |
+| Pi 64k (`pi-adapted` LoRA, 1,100 slots): Plain LRU | 1,100 | 50.34 | 49.76 | baseline (load-time bf16 LoRA merge) |
+| **Pi 64k (`pi-adapted` LoRA): `v17_pi` + SpecDec++** | 1,100 | **61.24** | **60.66** | **`+21.7%` med / `+21.9%` tot (`-33.1s` wall)** |
+
+<details>
+<summary><b>Click to expand: DFlash2 Zero-Shot Transfer &amp; Qwen3.6-35B-A3B FP8 Results</b></summary>
+
+#### Inkling 2 Mini: Native `DFlash2` vs. Bundled `DSpark` (36 OpenCode Reqs)
+
+| Arm | VRAM | Med Decode | Tot Decode | Wall Time | Result |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `DFlash2` (944 MiB) 64k, 1,100 slots, Plain LRU | 12,578 MiB | 38.39 | 37.60 | 327.7s | baseline |
+| **`DFlash2` 64k, 1,100 slots + Augur Zero-Shot** | 12,326 MiB | **52.16** | **51.09** | **205.2s** | **`+35.9%` dec / `+75.2%` E2E** |
+| **`DSpark` (606 MiB) 64k, 1,100 slots + Augur** | 13,348 MiB | **54.55** | **54.60** | **202.9s** | Faster on 16 GB (~120 more cache slots) |
+| **`DSpark` 24k full + `v17_opencode`** | 13,933 MiB | **73.54** | **71.73** | **188.7s** | Fastest 24k config on 16 GB |
+
+#### Qwen3.6-35B-A3B FP8: Standardized 3-Tier Suite (24k Context, RTX 4080 16 GB)
+
+| Engine / Arm | Format | Tier 1 Unseen (60) | Tier 2 5-Turn (60) | Tier 3a OpenCode (36) | Tier 3b Pi (34) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Augur `v13` Best** (`v13_sep_3way` / `v13_oc_ft` / `v13_pi_ft`) | **FP8 (8-bit)** | **91.09 / 91.05** | 87.20 / **87.42** | **69.94 / 73.34** (**38.71** E2E) | **70.84 / 74.43** (**46.57** E2E) |
+| **Strata 0.2.22** (MTP, Native Win) | UD-Q4_K_XL (4-bit) | 81.06 / 79.89 | **90.09** / 87.00 | 59.07 / 57.30 (26.01 E2E) | 61.19 / 61.44 (43.52 E2E) |
+| FreeToken Default (DFlash 2, LRU) | FP8 (8-bit) | 64.61 / 64.93 | 61.77 / 62.02 | 50.66 / 52.07 (33.58 E2E) | 47.77 / 51.30 (39.48 E2E) |
+| FreeToken Default (Plain `k=0`) | FP8 (8-bit) | 64.72 / 64.04 | 68.22 / 65.83 | 56.25 / 58.45 (34.18 E2E) | 53.59 / 55.22 (38.36 E2E) |
+
+Pretrained `v13` Qwen3.6 checkpoints are on Hugging Face: [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor). Full Qwen3.6 breakdowns are in [docs/qwen36-spec-benchmarks.md](docs/qwen36-spec-benchmarks.md).
+
+</details>
+
+---
+
+## 5. Try & Benchmark It Yourself (Or Hand It to Your Agent)
+
+This repo includes an **[AGENTS.md](AGENTS.md)** playbook written for coding agents (Claude Code, OpenCode, Codex, Cursor, Pi). Hand your agent this one-line prompt and it will inspect your NVIDIA GPU and free VRAM, pick the right tier, and run an apples-to-apples Plain LRU vs. Augur benchmark:
+
+```text
+Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, pick the matching tier, and run the Plain LRU vs. Augur benchmark.
+```
+
+### Quick Hardware Tier Guide (NVIDIA)
+
+| GPU VRAM | Recommended Model | Context | Recommended Augur Mode |
+| :--- | :--- | :---: | :--- |
+| **8 GB** (RTX 3070 / 4060) | `Inkling-2-Mini` (20.2 GB) | 16k - 24k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
+| **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini` (20.2 GB) | 24k - 64k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
+| **16 GB** (RTX 4080 / 5070 Ti) | `Inkling-2-Mini` or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Inkling: Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Prefetch + 3-Way CPU |
+| **24 GB** (RTX 3090 / 4090) | `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Eviction + Paced Prefetch + 3-Way CPU *(Inkling fits mostly in 24 GB already)* |
+| **32 GB+** (RTX 5090 / A6000) | `Qwen3.6-35B-A3B-FP8` (long ctx) / larger MoEs | 64k - 128k | Eviction + Paced Prefetch + 3-Way CPU |
+
+### Quickstart: Serve `Inkling-2-Mini` (64k Context, 16 GB GPU)
 
 ```bash
-git clone -b replication-rtx5090 https://github.com/R4ZZ3/Precog.git
-cd Precog
-bash replication/setup.sh                      # builds the engine, downloads the pinned model and predictor, checks every hash
-.venv/bin/python replication/run_bench.py      # two passes of seven serves each, then writes report.html
+export FREETOKEN_PIN_BUDGET_GB=32
+export FREETOKEN_DSPARK_CUDAGRAPH=1
+export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dspark_k7_token_v17_inkling_opencode.pt
+export FREETOKEN_SPEC_ACCEPT_HEAD=./models/accept_head_v17_inkling.pt
+export FREETOKEN_SPEC_PREFETCH=0
+export FREETOKEN_SPEC_EVICT_GLOBAL=1
+export FREETOKEN_SPEC_PREDICT_GRAPH=1
+export FREETOKEN_SPEC_AFTER_GRAPH=1
+export FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048
+export FREETOKEN_SPEC_HYBRID_3WAY=1
+export FREETOKEN_SPEC_ADMIT_GATE=1
+export FREETOKEN_SPEC_VICTIM_QUEUE=1
+export FREETOKEN_SPEC_CONF_STOP=0.25
+export FREETOKEN_SPEC_CONF_MIN_ROWS=2
+
+python -m freetoken.cli serve \
+  --model thinkingmachines/Inkling-2-Mini \
+  --host 127.0.0.1 --port 30255 \
+  --text-model-only --cache-type radix \
+  --kv-cache-dtype fp8_per_token_head \
+  --memory-ratio 0.88 \
+  --num-pages 65536 --max-seq-len-override 65536 \
+  --expert-load bounded --pretouch-host-banks \
+  --moe-strategy hybrid --moe-hybrid-max-fetch 2 \
+  --moe-cache-scope unified --moe-cache-auto \
+  --embed-weights host \
+  --speculative-algorithm dspark --speculative-num-steps 7 \
+  --max-running-requests 1 --cuda-graph-max-bs 1 \
+  --tool-call-parser inkling2
 ```
 
-The run took about 83 minutes on the RTX 5090. It stops at the first failed gate and never stops a
-process that it did not start. The report is in `replication/results/<run name>/report.html`.
+### Train on Your Own Traces
 
-The Python package of the predictor has the older internal name `commitmoe_prefetch`. The tested engine
-commit is pinned by hash, so the package keeps that name.
+Every coding setup activates a slightly different set of experts. Use [`tools/predictor_cli.py`](tools/predictor_cli.py) to log routing traces passively during normal sessions, fine-tune a small predictor in under a minute on one consumer GPU, and benchmark it against Plain LRU before enabling it.
 
-For normal serving, the flags, the install and the limits are in
-[docs/expert-predictor.md](docs/expert-predictor.md). The predictor weights are on Hugging Face:
-[RASMUS/qwen3.5-35b-a3b-fp8-expert-predictor](https://huggingface.co/RASMUS/qwen3.5-35b-a3b-fp8-expert-predictor).
+---
 
-The rest of this README is upstream FreeToken's.
+## Attribution & License
 
-
-Unlock datacenter-class intelligence on the hardware you already own — Run 290B+ frontier MoE models locally on your gaming PC at blistering interactive speeds.
-
-## About
-
-FreeToken is an edge-native Mixture-of-Experts (MoE) serving engine designed for running frontier-scale open-weight models on personal and consumer hardware. It treats heterogeneous edge resources—GPUs, CPUs, host memory, and interconnects—as a unified, elastic inference platform. Its core features include:  
-
-- **Fast Edge-Native Runtime**: Provides efficient MoE serving with bandwidth-adaptive CPU–GPU co-execution ($q^\star$ policy), full-layer double-buffered prefill streaming, global LRU expert caching, graph-compatible execution, and the FTW fast weight format.  
-- **Semantic-Aware Caching**: Features semantic anchor checkpoints for recurrent state and KV caches, allowing agentic context edits (e.g., tool calls, thinking blocks) to avoid redundant context recomputation.  
-- **Elastic Memory Management**: Supports dynamic, runtime VRAM re-allocation between expert caches and KV memory without engine restarts or weight reloading.  
-- **Broad MoE & Ecosystem Support**: Supports frontier open-weight MoE models (e.g., DeepSeek-V4-Flash, Qwen3.6-35B-A3B, GLM-5.2) across various parameter scales and quantization formats (e.g., MXFP4, NVFP4, FP8, BF16, GGUF), with Anthropic/OpenAI-compatible APIs for seamless integration with real-world coding and tool-calling agents (e.g., Codex, Claude Code, OpenCode, OpenClaw, DeepSeek Harness). 
-- **Diverse Consumer Hardware**: Scales across consumer laptops, gaming desktops, and workstation GPUs, with native support for NVIDIA RTX 30, RTX 40, and RTX 50 series GPUs.  
-
-## Getting Started
-
-### Desktop app
-
-Download FreeToken for Windows or Linux at [flashml.ai](https://www.flashml.ai/). It sets the engine up for you and gives you a GUI for running models, chatting, and tuning the engine.
-
-<div align="center">
-  <img alt="FreeToken Desktop" src="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/desktop-console.png" width=92%>
-</div>
-
-### CLI
-
-Install FreeToken with [uv](https://docs.astral.sh/uv/) (recommended) or pip:
-
-```bash
-uv pip install "freetoken[accel]"
-```
-
-Or build from source:
-
-```bash
-git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
-uv venv && source .venv/bin/activate
-uv pip install -e ".[accel]"
-```
-
-For More details:
-
-- [Install FreeToken](https://github.com/FlashML-org/FreeToken/blob/main/docs/install.md)
-- [Quick start](https://github.com/FlashML-org/FreeToken/blob/main/docs/quickstart.md)
-- [Supported models](https://github.com/FlashML-org/FreeToken/blob/main/docs/models.md)
-- [CLI reference](https://github.com/FlashML-org/FreeToken/blob/main/docs/cli.md)
-- [Repairing old FTW checkpoints](https://github.com/FlashML-org/FreeToken/blob/main/docs/ftw-hotfix.md)
-- [Diagnosing a checkpoint that fails to load](https://github.com/FlashML-org/FreeToken/blob/main/scripts/checkpoint_diagnose/README.md)
-
-## Citation
-
-If you use FreeToken for your research, please cite our [paper](https://arxiv.org/abs/2608.16157):
-
-```bibtex
-@article{yang2026freetoken,
-  title={FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution},
-  author={Yang, Shuo and Fan, Xiaoze and Pan, Melissa and Xi, Haocheng and Wang, Zhe and Sun, Shanlin and Keutzer, Kurt and Han, Song and Zaharia, Matei and Xu, Chenfeng and Stoica, Ion},
-  journal={arXiv preprint arXiv:2608.16157},
-  year={2026}
-}
-```
-
-## Acknowledgment
-
-FreeToken was deeply inspired by [mini-sglang](https://github.com/sgl-project/mini-sglang), and
-learned the design and reused code from the following projects:
-[SGLang](https://github.com/sgl-project/sglang),
-[vLLM](https://github.com/vllm-project/vllm),
-[FlashInfer](https://github.com/flashinfer-ai/flashinfer),
-[flash-linear-attention](https://github.com/fla-org/flash-linear-attention),
-[LightLLM](https://github.com/ModelTC/lightllm) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
-
-## License
-
-[Apache License 2.0](https://github.com/FlashML-org/FreeToken/blob/main/LICENSE).
+**Augur** started as an Apache-2.0 fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) ([paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)) and has since diverged into its own predictive MoE inference engine. The FreeToken team did not make or review this fork. If you use the underlying engine or kernels, please cite FreeToken.

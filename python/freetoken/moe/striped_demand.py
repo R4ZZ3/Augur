@@ -157,7 +157,8 @@ class StripedDemandHooks(DecodeHooks):
             self.positions = PositionCounters(self.position_folder, engine.device)
 
     def bind(self, engine, cache) -> None:
-        self.demand.check_cache(cache)
+        if len(cache.pool_sizes) == 1:
+            self.demand.check_cache(cache)
         if self.log_misses:
             logger.info("striped demand: miss log on")
         if self.positions is not None:
@@ -184,8 +185,12 @@ class StripedDemandHooks(DecodeHooks):
             self.positions.snap(step + 1, None, self.demand.counters[:, :2].sum(0))
 
     def copy_missing(self, cache, layer_id: int) -> bool:
+        if len(cache.pool_sizes) > 1:
+            return False
         self.demand.copy(cache, layer_id)
         return True
 
     def begin_copy(self, cache, layer_id: int):
+        if len(cache.pool_sizes) > 1:
+            return None
         return self.demand.copy_unjoined(cache, layer_id)

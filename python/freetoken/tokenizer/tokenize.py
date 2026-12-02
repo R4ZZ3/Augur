@@ -22,6 +22,7 @@ from .effort import (
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
+    thinking_off_kwargs,
 )
 from .inline_system import has_inline_system, normalize_inline_system, probe_inline_system
 
@@ -108,6 +109,8 @@ class TokenizeManager:
         if not isinstance(msg.text, list):
             return msg.text
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+        if kwargs.get("enable_thinking") is False:
+            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         messages = msg.text
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
@@ -145,6 +148,11 @@ class TokenizeManager:
             return _apply_dsv4_chat_encoder(
                 self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images
             )
+        if any(m.get("role") == "developer" for m in messages):
+            # OpenAI's "developer" is the newer spelling of "system". Templates that do not
+            # name it drop it, raise on it, or render it as a role the model never saw.
+            if "developer" not in str(self.tokenizer.chat_template):
+                messages = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in messages]
         # Broadcast the effort in every spelling the ecosystem's templates read
         # (muse-glimmer grades ``reasoning_strength``; Jinja ignores undeclared
         # variables) -- the same rule the thinking toggles use. An explicit

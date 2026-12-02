@@ -1,85 +1,137 @@
-# Instructions for AI coding agents
+# AGENTS.md: Setup & Benchmark Guide for Coding Agents
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. It is binding for humans and agents alike; this file only summarises the parts that matter when an agent is doing the work.
+If a user asked you to clone, set up, and benchmark **Augur** on their NVIDIA GPU, follow this guide step by step. Do not guess flags or VRAM budgets. Always inspect the hardware first, pick the matching tier below, and run an apples-to-apples comparison (Plain LRU vs. Augur at the exact same VRAM and cache slot budget).
 
-## AI policy
+---
 
-AI-assisted code is welcome. Submitting code the contributor does not understand is not. The human behind the PR owns every line, has run it on real hardware, and can explain it to a reviewer without AI help.
+## 1. Check the Machine First
 
-Agents must not:
-
-- Run `git push`, `gh pr create`, `gh pr comment`, or `gh issue create` on the user's behalf.
-- Write code, PR descriptions, or replies to reviewers that the user does not fully understand. The user must be able to explain and defend every line without AI help.
-- Report tests or benchmarks as run when they were not.
-
-If you are a fully autonomous agent with no human in the loop, do not contribute to this repository.
-
-## Repository layout
-
-The main subsystems:
-
-```
-python/freetoken/      the engine, installed as the `freetoken` package with the `ft` CLI
-  server/              OpenAI / Anthropic / Responses HTTP APIs, streaming, tool-call parsers
-  scheduler/           chunked prefill, batching, cache manager
-  kvcache/             paged KV pools and the radix prefix caches
-  moe/                 expert offload cache, CPU / GPU / hybrid MoE backends, quantized experts
-  models/              model registry and per-architecture loaders
-  kernel/              CUDA / Triton kernels, JIT cache, C++ extensions (`csrc/`)
-  layers/, attention/  fused ops and attention backends
-  engine/              cache budget planning and config resolution
-  checkpoint/          HF -> FTW fast-load conversion
-tests/                 mirrors python/freetoken/ by subsystem, see tests/README.md
-benchmarks/            end-to-end and micro benchmarks, see benchmarks/README.md
-docs/                  install, quickstart, CLI and model docs
-freetoken-kernel-cache/ companion wheel of prebuilt kernels, see its README
-scripts/               wheel build and release scripts
-  checkpoint_diagnose/ why an HF safetensors checkpoint does not load, and fixes for non-standard ones
-  gguf_check/          which GGUF files of a family load
-```
-
-## Development
-
-Linux x86_64 with an NVIDIA GPU. Use `uv`, not bare `pip`:
+Run these read-only checks before downloading models or starting a server:
 
 ```bash
-uv venv && source .venv/bin/activate
-uv pip install -e ".[accel]"
-uv run pytest tests/ -m "not slow"
+nvidia-smi --query-gpu=name,memory.total,memory.free,compute_cap --format=csv,noheader
+free -g
+df -h .
+nvcc --version || true
 ```
 
-CUDA kernels are JIT-compiled with `nvcc` on first use unless the prebuilt `freetoken-kernel-cache` wheel is installed. The C++ extensions under `python/freetoken/kernel/csrc/` are built by `setup.py`; after changing them run `python setup.py build_ext --inplace`.
+Record:
+- **GPU model & total VRAM** (8 GB, 12 GB, 16 GB, 24 GB, 32 GB+)
+- **Free VRAM right now** (on Windows + WSL2, desktop apps can hold 1 to 3 GB; if free VRAM is below 85% of total, either close heavy GPU apps or lower `--memory-ratio` to avoid slow WDDM shared-memory spill)
+- **Host RAM** (need at least 32 GB RAM for Inkling 2 Mini offloading, 48 to 64 GB RAM for Qwen3.6-35B-A3B-FP8)
+- **Disk space** (need ~25 GB free for Inkling 2 Mini, ~40 GB free for Qwen3.6-35B-A3B-FP8; on WSL2, put `HF_HUB_CACHE` on a spacious drive rather than a full `C:` drive)
 
-The ggml kernels under `python/freetoken/kernel/csrc/ggml/` are copied from llama.cpp and edited in place. See `docs/ggml-kernels.md` before changing or updating them.
+Set `FREETOKEN_PIN_BUDGET_GB` safely based on available host RAM:
+- 32 GB RAM: `FREETOKEN_PIN_BUDGET_GB=18`
+- 48 GB RAM: `FREETOKEN_PIN_BUDGET_GB=26`
+- 64 GB+ RAM: `FREETOKEN_PIN_BUDGET_GB=32`
 
-Performance changes come with A/B numbers against `main`.
+---
 
-## Tests
+## 2. Pick the Model & Flags by GPU VRAM
 
-A test is code someone keeps green and updates on every refactor. The suite should grow with the engine's silent failure modes, not with the number of PRs. The rules, for fixes, features and new models alike, are in [tests/README.md](tests/README.md#what-earns-a-place-here); read them before writing a test. The parts agents most often get wrong:
+Augur speeds up **offloaded MoE models** (models whose experts do not all fit in VRAM). If the entire model already fits in VRAM, expert eviction has nothing to offload. Pick the tier that matches the user's GPU:
 
-- Verify a fix by re-running what failed (the command, request, or checkpoint from the issue) and report the result. If you cannot run it (missing hardware or checkpoint), say so and say what you ran instead. Verification alone does not call for a new test.
-- Before adding a test, name the future change that would turn it red. If the only answer is "editing the test", do not write it. A crash or error on a path anyone runs shows itself and needs no test.
-- Extend an existing `parametrize`, table, or test file before creating anything. Ask the user before adding a test file, directory, fixture, or helper, and before deleting a test.
-- A new model's own tests go in `tests/models/<model>/` without asking, and meet the same bar: parity against its reference, not copies of the config, registry, and smoke tests every model shares.
+| GPU VRAM | Example Cards | Recommended Benchmark Model | Context (`--num-pages` / `--max-seq-len-override`) | Memory / Cache Flags | Augur Policy |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB) | `16384` (16k) or `24284` (24k) | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`) |
+| **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini` (20.2 GB) | `24284` (24k) or `65536` (64k) | `--memory-ratio 0.86 --moe-cache-auto --embed-weights host` (for strict A/B at 64k, pin `--moe-cache-size 1000`) | `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`) |
+| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `thinkingmachines/Inkling-2-Mini` (24k or 64k) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, 24k) | Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` (for controlled 12 GB-class A/B: `--moe-cache-size 1100`) | **Inkling:** Eviction + Queue + Admit + SpecDec++ (`PREFETCH=0`)<br/>**Qwen3.6 FP8:** Eviction + Paced Prefetch + 3-Way CPU |
+| **24 GB** | RTX 3090, 4090 | `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini fits mostly in 24 GB VRAM already)* | `24448` (24k) or `65536` (64k) | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` | Eviction + Paced Prefetch + 3-Way CPU |
+| **32 GB+** | RTX 5090, A6000 48 GB | `Qwen/Qwen3.6-35B-A3B-FP8` at long context (`64k-128k`) or larger offloaded MoEs | `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Eviction + Paced Prefetch + 3-Way CPU |
 
-## Issues and PRs
+**Honest note for 24 GB+ cards:** Tell the user up front that `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, so MoE cache eviction will show a much smaller delta there than on 8 to 16 GB cards. For 24 GB cards, benchmark `Qwen3.6-35B-A3B-FP8` (35 GB) so offloading is actually exercised.
 
-- Search existing issues and PRs before starting. Items on the [Roadmap](https://github.com/FlashML-org/FreeToken/issues/79) are discussed with maintainers before implementation; features not on it start as an issue.
-- When helping the user draft an issue, follow the matching template in `.github/ISSUE_TEMPLATE/` (engine bug, model checkpoint, feature request) and fill in every required field: hardware, driver, FreeToken version, checkpoint link, exact command, and the full log.
-- When a checkpoint fails to load, follow [scripts/checkpoint_diagnose/README.md](scripts/checkpoint_diagnose/README.md) before drafting a model checkpoint issue: it tells a FreeToken gap from a non-standard checkpoint, and repairs the latter.
-- One change per PR, linked to its issue, with the hardware, checkpoint ID and exact command it was tested with.
+---
 
-## Code comments
+## 3. Exact Server Launch Commands
 
-Comments explain a non-obvious "why", never restate the code. Write the code first, then add a comment only where a reader would otherwise be confused. Keep them to one or two lines. Configuration files get no comments. Use ASCII: `-` not em-dash, `->` not arrows.
+### Inkling 2 Mini: Arm A (Plain LRU Baseline)
 
-## Commits
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export FREETOKEN_PIN_BUDGET_GB=32
+export FREETOKEN_DSPARK_CUDAGRAPH=1
 
-[Conventional Commits](https://www.conventionalcommits.org/), one line, imperative, lowercase, no trailing period:
-
+python -m freetoken.cli serve \
+  --model thinkingmachines/Inkling-2-Mini \
+  --host 127.0.0.1 --port 30255 \
+  --text-model-only --cache-type radix \
+  --kv-cache-dtype fp8_per_token_head \
+  --memory-ratio 0.88 \
+  --num-pages 65536 --max-seq-len-override 65536 \
+  --expert-load bounded --pretouch-host-banks \
+  --moe-strategy hybrid --moe-hybrid-max-fetch 2 \
+  --moe-cache-scope unified --moe-cache-auto \
+  --embed-weights host \
+  --speculative-algorithm dspark --speculative-num-steps 7 \
+  --max-running-requests 1 --cuda-graph-max-bs 1 \
+  --tool-call-parser inkling2
 ```
-fix(kvcache): size the SWA radix pool for chunked prefill
+
+### Inkling 2 Mini: Arm B (Augur Full)
+
+Use the **exact same command as Arm A**, adding only these environment variables:
+
+```bash
+export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dspark_k7_token_v17_inkling_opencode.pt
+export FREETOKEN_SPEC_ACCEPT_HEAD=./models/accept_head_v17_inkling.pt
+export FREETOKEN_SPEC_PREFETCH=0
+export FREETOKEN_SPEC_EVICT_GLOBAL=1
+export FREETOKEN_SPEC_PREDICT_GRAPH=1
+export FREETOKEN_SPEC_AFTER_GRAPH=1
+export FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048
+export FREETOKEN_SPEC_HYBRID_3WAY=1
+export FREETOKEN_SPEC_ADMIT_GATE=1
+export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
+export FREETOKEN_SPEC_VICTIM_QUEUE=1
+export FREETOKEN_SPEC_CONF_STOP=0.25
+export FREETOKEN_SPEC_CONF_MIN_ROWS=2
 ```
 
-PRs are squash-merged, so the PR title follows the same format. The subject line is usually enough; add a body only when the change needs a why that the diff does not show, and keep it to a few lines. Only commit when the user asks. If the user wants attribution, use `Assisted-by: <agent name>`, not `Co-authored-by`.
+**Important for fair A/B tests:** Check the startup log line `MoE slot pools: ... slots` for both Arm A and Arm B. If free VRAM fluctuated between runs, pass an explicit `--moe-cache-size N` (matching Arm A's auto slot count) to both arms so both have the exact same GPU expert capacity.
+
+---
+
+## 4. Benchmark Protocol (What to Measure & Report)
+
+1. **Wait for `/health`** to return ready, then send 1 tiny warmup request (`max_tokens=8`, `temperature=0.0`) so CUDA graphs and JIT kernels are compiled before timing starts.
+2. **Keep decoding greedy** (`temperature=0.0`) so both arms generate comparable outputs and you can verify lossless output quality.
+3. **Run the benchmark suite** (e.g. 20 to 36 real coding/agent prompts, or the repo's built-in harness replay script) against Arm A (Plain LRU), stop the server cleanly, verify GPU memory returns to idle via `nvidia-smi`, then run the exact same suite against Arm B (Augur Full).
+4. **Never report only peak single-request speed.** Report:
+   - **Median decode tok/s** and **Total decode tok/s** (`sum(completion_tokens) / sum(decode_seconds)`)
+   - **End-to-end tok/s** and **Total wall time (s)** (includes prefill / TTFT)
+   - **Paired speedup and 95% bootstrap CI** (Arm B vs. Arm A on the same requests, plus win count e.g. `33/36`)
+   - **GPU VRAM used (MiB)** and **Hot GPU cache slots** (e.g. `1,606 / 3,072`)
+
+### Standard Report Format (Give This Back to the User)
+
+```markdown
+### Augur Local Benchmark Result
+- **GPU / RAM:** <GPU name> (<VRAM> GB, sm_XX) | <Host RAM> GB RAM | <OS / WSL2>
+- **Model & Context:** <model> | <24k / 64k> | Hot GPU Cache: <N>/3,072 experts (<pct>%)
+- **Workload:** <suite name, N requests, temperature=0.0>
+
+| Arm | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Delta vs. LRU |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Plain LRU (Engine Only) | ... | ... | ... | ... | ... | baseline |
+| Augur Full (Learned) | ... | ... | ... | ... | ... | +X.X% [CI] (W/N wins) |
+```
+
+---
+
+## 5. Optional: Train a Predictor on the User's Own Traces (~30s)
+
+If the user uses a different coding harness, language, or LoRA adapter and wants to adapt Augur to their own traffic:
+1. Run the server with trace capture enabled during normal coding sessions (disk-capped, zero impact on output quality).
+2. Fine-tune the cache predictor and `310 KB` acceptance head on the captured traces (takes ~30 seconds on one consumer GPU).
+3. Re-run the exact Step 4 A/B comparison on held-out requests from the user's workload. Only keep the new checkpoint if it beats Plain LRU on the held-out split.
+
+---
+
+## 6. Common Troubleshooting Checklist
+
+- **Sudden 2x to 5x slowdown on Windows/WSL2:** Check `nvidia-smi`. If `memory.used` is within ~300 MiB of total VRAM, Windows WDDM spilled buffers into system RAM. Lower `--memory-ratio` by `0.03` (e.g. `0.88` -> `0.85`) or set `--moe-cache-size` explicitly.
+- **Out of host RAM or OOM killer during startup:** Lower `FREETOKEN_PIN_BUDGET_GB` (leave at least 8 to 12 GB unpinned for the OS and WSL2).
+- **Tool-call JSON truncation in agent demos:** Use `max_tokens >= 4096` (6144 recommended for full HTML/code writes) and validate JSON before appending `tool_calls` to conversation history.
+- **Comparing against another engine (e.g., Strata or llama.cpp):** Always verify decode tok/s against the engine's own server log when tool calls are present, because some servers buffer tool-call JSON into a single SSE chunk (which inflates client-side SSE decode timing).

@@ -86,6 +86,7 @@ class SpecRouteHooks(StripedDemandHooks):
 
     single_request = False  # verify steps get their own callbacks; before_verify refuses larger batches
     supports_hybrid = True  # _decode_hybrid calls observe(), copy_missing(), and reads keep-guided expert_recency
+    supports_multi_pool = True  # learned_ensure/learned_ensure_hybrid slice per-pool via cache.pool_state(layer_id)
 
     def __init__(self, num_layers: int, num_experts: int, stripes: int, top_k: int, rows: int,
                  record_dir: str | None, predictor_path: str | None, capacity: int = 640):
@@ -146,8 +147,17 @@ class SpecRouteHooks(StripedDemandHooks):
         got = {name: config[name] for name in expected}
         if got != expected:
             raise ValueError(f"{self.predictor_path}: trained for {got}, the engine runs {expected}")
-        self.model = {name: value.to(dev) for name, value in saved["state"].items()}
         self.model_arch = str(config.get("arch", "legacy"))
+        skip_now = (
+            self.model_arch == "sep_v10"
+            and os.environ.get("FREETOKEN_SPEC_PREFETCH", "1") == "0"
+            and os.environ.get("FREETOKEN_SPEC_STAGE", "0") != "1"
+        )
+        self.model = {
+            name: value.to(dev)
+            for name, value in saved["state"].items()
+            if not (skip_now and name.startswith("now."))
+        }
         self.model_num_heads = int(config.get("num_heads", 4))
         inputs = tuple(config.get("inputs", PER_STEP_INPUTS))
         if inputs[:3] != PER_STEP_INPUTS or inputs[3:] not in ((), ("token",)):
@@ -213,6 +223,14 @@ class SpecRouteHooks(StripedDemandHooks):
         self.conf_min_rows = max(1, min(self.rows, int(os.environ.get("FREETOKEN_SPEC_CONF_MIN_ROWS", "1"))))
         self.active_rows = torch.full((1,), self.rows, dtype=torch.int64, device=dev)
         self._row_idx = torch.arange(self.rows, dtype=torch.int64, device=dev).view(-1, 1)
+        self.accept_head: dict[str, torch.Tensor] | None = None
+        accept_head_path = os.environ.get("FREETOKEN_SPEC_ACCEPT_HEAD")
+        if accept_head_path:
+            ah_ckpt = torch.load(accept_head_path, map_location="cpu", weights_only=True)
+            self.accept_head = {k: v.float().to(dev) for k, v in ah_ckpt["state"].items()}
+            self._ah_pos = torch.linspace(0.0, 1.0, self.rows - 1, device=dev, dtype=torch.float32)
+            logger.info("spec routes: SpecDec++ acceptance head loaded from %s (%.1f KB)",
+                        accept_head_path, Path(accept_head_path).stat().st_size / 1024.0)
         # 3-way learned-hybrid (global keep eviction + rule.protect prefetch + resident overlap + CPU cold overflow).
         self.hybrid_3way = os.environ.get("FREETOKEN_SPEC_HYBRID_3WAY", "0") == "1"
         self.hybrid_cpu_cap = int(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_CAP", "1"))
@@ -264,6 +282,9 @@ class SpecRouteHooks(StripedDemandHooks):
                 target_of_layer=torch.arange(L, dtype=torch.int32, device=dev), start_layer=0,
                 counters=z(3, dtype=torch.int64),
                 global_rule=os.environ.get("FREETOKEN_SPEC_EVICT_GLOBAL", "1") == "1",
+                admit_gate=os.environ.get("FREETOKEN_SPEC_ADMIT_GATE", "1") == "1",
+                admit_margin=float(os.environ.get("FREETOKEN_SPEC_ADMIT_MARGIN", "0.0")),
+                use_victim_queue=os.environ.get("FREETOKEN_SPEC_VICTIM_QUEUE", "1") == "1",
             )
         logger.info("spec routes: predictor %s, prefetch %s (p >= %.2f, at most %d per layer), learned eviction %s",
                     self.predictor_path, self.prefetch, self.threshold, M, self.evict)
@@ -349,13 +370,53 @@ class SpecRouteHooks(StripedDemandHooks):
             raise ValueError("spec routes: needs --max-running-requests 1")
         if (cache.num_layers, cache.num_experts) != (self.num_layers, self.num_experts):
             raise ValueError("spec routes: the cache geometry differs from the model config")
-        if self.record_dir is not None and len(cache.pool_sizes) != 1:
-            raise ValueError("spec routes: the recorder needs --moe-cache-scope unified")
         self.cache = cache
+        lo_seq = getattr(cache, "layer_order", None) or getattr(engine.config.model_config, "moe_layer_order", None)
+        self.layer_order = tuple(lo_seq) if lo_seq is not None else tuple(range(self.num_layers))
+        self.num_visits = len(self.layer_order)
+        self._visit = 0
+        # Per-layer offset into cache.usage for multi-pool slot_for_id lookup
+        offs = []
+        pool_starts = []
+        acc = 0
+        for sz in cache.pool_sizes:
+            pool_starts.append(acc)
+            acc += sz
+        for l_idx in range(self.num_layers):
+            p_idx = cache.pool_of_layer[l_idx] if hasattr(cache, "pool_of_layer") else 0
+            offs.append(pool_starts[p_idx])
+        self._pool_usage_offset = torch.tensor(offs, dtype=torch.int64, device=cache.device).view(self.num_layers, 1)
+        if self.record_dir is not None and self.rec is not None and self.rec["ids"].shape[1] != self.num_visits:
+            C, R, K = self.capacity, self.rows, self.top_k
+            dev = cache.device
+            self.rec["ids"] = torch.zeros((C + 1, self.num_visits, R * K), dtype=torch.int16, device=dev)
+            self.rec["hits"] = torch.zeros((C + 1, self.num_visits, R * K), dtype=torch.bool, device=dev)
         self.early_graph, self.early_issued = None, False  # the graph holds the tensors of the old cache
         if self.model is not None:
-            self.pdemand.check_cache(cache)
+            if self.prefetch:
+                self.pdemand.check_cache(cache)
+            else:
+                # Free unused NowNet weights when prefetch is disabled
+                if self.model_arch == "sep_v10" and not self.stage:
+                    for k in [k for k in self.model if k.startswith("now.")]:
+                        del self.model[k]
+            self.prefetch_start_layer = int(os.environ.get("FREETOKEN_SPEC_PREFETCH_START_LAYER", "0"))
+            self.prefetch_pool0_only = os.environ.get("FREETOKEN_SPEC_PREFETCH_POOL0_ONLY", "0") == "1"
+            self.conf_mode = os.environ.get("FREETOKEN_SPEC_CONF_MODE", "per_token")
+            self.loop_protect = os.environ.get("FREETOKEN_SPEC_LOOP_PROTECT", "0") == "1"
+            self.ema_blend = float(os.environ.get("FREETOKEN_SPEC_EMA_BLEND", "0.0"))
+            pool_of = list(getattr(cache, "pool_of_layer", [0] * self.num_layers))
+            lmask = [
+                (i >= self.prefetch_start_layer) and ((not self.prefetch_pool0_only) or (pool_of[i] == 0))
+                for i in range(self.num_layers)
+            ]
+            self._prefetch_layer_mask = torch.tensor(lmask, device=cache.device, dtype=torch.bool).view(self.num_layers, 1)
             cache.learned_evict = self.learned
+            if self.learned is not None:
+                self.learned.hybrid_3way = self.hybrid_3way
+                self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
+                self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
+                self.learned.bind_cache(cache)
         if self.stage:
             self._bind_stage(cache)
         if self.record_dir is not None and self.rec is None:
@@ -371,7 +432,8 @@ class SpecRouteHooks(StripedDemandHooks):
         self.rec = dict(
             row=torch.full((1,), C, dtype=torch.int64, device=dev),
             # one extra row: graph warmup, capture and overflow write there
-            ids=z(C + 1, L, R * K, dtype=torch.int16), hits=z(C + 1, L, R * K, dtype=torch.bool),
+            ids=z(C + 1, getattr(self, "num_visits", L), R * K, dtype=torch.int16),
+            hits=z(C + 1, getattr(self, "num_visits", L), R * K, dtype=torch.bool),
             anchor=z(C, L, E, dtype=torch.float16), input_ids=z(C, R, dtype=torch.int32),
             out=z(C, R, dtype=torch.int32), accepted=z(C, dtype=torch.int16),
             # -1: not resident. Else the count of ensure calls since the last use (one per layer and step).
@@ -421,7 +483,25 @@ class SpecRouteHooks(StripedDemandHooks):
             self.demand.gen.fill_(r + 1)
         hidden, q = proposer.state_hidden[0], proposer.state_q[0]
         if self.conf_stop > 0.0:
-            keep_draft = (q.float().amax(-1) >= self.conf_stop).to(torch.int64).cumprod(0).sum()
+            p_row = q.float().amax(-1).clamp(1e-6, 1.0)
+            if self.accept_head is not None and hidden.shape[0] == self.rows:
+                ah = self.accept_head
+                hd = hidden[1:self.rows].float()
+                hn = torch.nn.functional.layer_norm(hd, hd.shape[-1:], ah["norm.weight"], ah["norm.bias"])
+                cum_q = torch.cumprod(p_row, dim=0)
+                prev_q = torch.cat([p_row.new_ones(1), p_row[:-1]], dim=0)
+                sc = torch.stack([p_row, p_row.log() / 10.0, cum_q, self._ah_pos, prev_q], dim=-1)
+                x = torch.nn.functional.gelu(
+                    torch.nn.functional.linear(hn, ah["proj.weight"], ah["proj.bias"])
+                    + torch.nn.functional.linear(sc, ah["scalar.weight"], ah["scalar.bias"])
+                )
+                x = x + torch.nn.functional.gelu(torch.nn.functional.linear(x, ah["mid.weight"], ah["mid.bias"]))
+                cond_p = torch.sigmoid(torch.nn.functional.linear(x, ah["out.weight"], ah["out.bias"]).squeeze(-1))
+                keep_draft = (torch.cumprod(cond_p, dim=0) >= self.conf_stop).to(torch.int64).cumprod(0).sum()
+            elif getattr(self, "conf_mode", "per_token") == "cumprod":
+                keep_draft = (torch.cumprod(p_row, dim=0) >= self.conf_stop).to(torch.int64).cumprod(0).sum()
+            else:
+                keep_draft = (p_row >= self.conf_stop).to(torch.int64).cumprod(0).sum()
             self.active_rows.copy_((keep_draft + 1).clamp(min=self.conf_min_rows, max=self.rows).view(1))
         rec = self.rec
         if rec is not None:
@@ -436,7 +516,8 @@ class SpecRouteHooks(StripedDemandHooks):
                 rec["input_ids"][r].copy_(batch.input_ids[: self.rows])
                 rec["target_hidden"][r].copy_(self.target_hidden)
                 slot = self.cache.slot_for_id.long()
-                age = (self.cache.step - self.cache.usage[slot.clamp(min=0)]).clamp(0, 32767)
+                global_slot = (slot + self._pool_usage_offset).clamp(min=0, max=self.cache.usage.numel() - 1)
+                age = (self.cache.step - self.cache.usage[global_slot]).clamp(0, 32767)
                 rec["resident_age"][r].copy_(torch.where(slot >= 0, age, -1))
             rec["row"].fill_(min(r, self.capacity))
         if self.model is not None:
@@ -540,8 +621,9 @@ class SpecRouteHooks(StripedDemandHooks):
         record = {
             "schema": SCHEMA, "uid": self.uid, "sequence": self.sequence, "verify_steps": self.rounds,
             "overflow": self.rounds > self.capacity, "demand_copies": misses,
-            "geometry": dict(layers=self.num_layers, experts=self.num_experts, top_k=self.top_k, rows=self.rows,
-                             slots=self.cache.cache_size, hidden_taps=list(self.taps)),
+            "geometry": dict(layers=self.num_layers, visits=self.num_visits, layer_order=list(self.layer_order),
+                             pool_sizes=list(self.cache.pool_sizes), experts=self.num_experts, top_k=self.top_k,
+                             rows=self.rows, slots=self.cache.cache_size, hidden_taps=list(self.taps)),
             **{name: rec[name][:n].cpu() for name in ("ids", "hits", "anchor", "input_ids", "out", "accepted",
                                                          "hidden", "q", "resident_age", "target_hidden") if name in rec},
         }
@@ -560,36 +642,43 @@ class SpecRouteHooks(StripedDemandHooks):
         m, L, E = self.model, self.num_layers, self.num_experts
         qf = q.float()
         top1 = torch.cat([qf.new_ones(1), qf.amax(-1)])
-        entropy = torch.cat([qf.new_zeros(1), -(qf * qf.clamp_min(1e-9).log()).sum(-1) / math.log(q.shape[-1])])
+        if q.shape[-1] > 1:
+            entropy = torch.cat([qf.new_zeros(1), -(qf * qf.clamp_min(1e-9).log()).sum(-1) / math.log(q.shape[-1])])
+        else:
+            # DSpark stores top-1 prob in [k, 1]; avoid log(1)==0 NaN and match training cum_p scalar
+            entropy = torch.cumprod(top1, dim=0)
         scalars = torch.stack([self.row_is_first, top1, entropy, self.row_position], dim=1)
         features = round_features(self.ema, self.last, self.anchor)
         share = None
         if self.token_share is not None:
             share = (self._token_share(tokens) if lines is None else lines).view(-1, L, E)
         if self.model_arch == "sep_v10":
-            dtype = m["now.inp.weight"].dtype
-            nx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["now.norm.weight"].float(), m["now.norm.bias"].float())
-            nx = torch.cat([nx, scalars], dim=1).to(dtype)
-            nh = torch.nn.functional.gelu(torch.nn.functional.linear(nx, m["now.inp.weight"], m["now.inp.bias"]))
-            nh = nh + torch.nn.functional.gelu(torch.nn.functional.linear(nh, m["now.mid.weight"], m["now.mid.bias"]))
-            H = self.model_num_heads
-            R, W = nh.shape
-            D = W // H
-            an = torch.nn.functional.layer_norm(nh.float(), (W,), m["now.attn_norm.weight"].float(), m["now.attn_norm.bias"].float()).to(dtype)
-            qkv = torch.nn.functional.linear(an, m["now.attn_qkv.weight"], m["now.attn_qkv.bias"]).view(R, 3, H, D)
-            aq, ak, av = qkv[:, 0].transpose(0, 1), qkv[:, 1].transpose(0, 1), qkv[:, 2].transpose(0, 1)
-            att = torch.softmax(torch.matmul(aq, ak.transpose(-2, -1)) * (D ** -0.5), dim=-1)
-            aout = torch.matmul(att, av).transpose(0, 1).contiguous().view(R, W)
-            nh = nh + m["now.attn_scale"].to(dtype) * torch.nn.functional.linear(aout, m["now.attn_out.weight"], m["now.attn_out.bias"])
-            n_sc = m["now.scale"].float().unsqueeze(0) + torch.nn.functional.linear(nh, m["now.gate.weight"], m["now.gate.bias"]).float().view(R, 4, L, 1)
-            now = torch.nn.functional.linear(nh, m["now.head.weight"], m["now.head.bias"]).float().view(R, L, E)
-            now = now + (n_sc[:, :3] * features.unsqueeze(0)).sum(1)
-            if share is not None:
-                now = now + n_sc[:, 3] * share
-            if self.conf_stop > 0.0:
-                rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
-                now = torch.where(rmask, now, now.new_full((), float("-inf")))
-            now = now.amax(0)
+            dtype = m["fut.inp.weight"].dtype if "fut.inp.weight" in m else m["now.inp.weight"].dtype
+            R = hidden.shape[0]
+            now = None
+            if (self.prefetch or self.stage) and "now.inp.weight" in m:
+                nx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["now.norm.weight"].float(), m["now.norm.bias"].float())
+                nx = torch.cat([nx, scalars], dim=1).to(dtype)
+                nh = torch.nn.functional.gelu(torch.nn.functional.linear(nx, m["now.inp.weight"], m["now.inp.bias"]))
+                nh = nh + torch.nn.functional.gelu(torch.nn.functional.linear(nh, m["now.mid.weight"], m["now.mid.bias"]))
+                H = self.model_num_heads
+                W = nh.shape[1]
+                D = W // H
+                an = torch.nn.functional.layer_norm(nh.float(), (W,), m["now.attn_norm.weight"].float(), m["now.attn_norm.bias"].float()).to(dtype)
+                qkv = torch.nn.functional.linear(an, m["now.attn_qkv.weight"], m["now.attn_qkv.bias"]).view(R, 3, H, D)
+                aq, ak, av = qkv[:, 0].transpose(0, 1), qkv[:, 1].transpose(0, 1), qkv[:, 2].transpose(0, 1)
+                att = torch.softmax(torch.matmul(aq, ak.transpose(-2, -1)) * (D ** -0.5), dim=-1)
+                aout = torch.matmul(att, av).transpose(0, 1).contiguous().view(R, W)
+                nh = nh + m["now.attn_scale"].to(dtype) * torch.nn.functional.linear(aout, m["now.attn_out.weight"], m["now.attn_out.bias"])
+                n_sc = m["now.scale"].float().unsqueeze(0) + torch.nn.functional.linear(nh, m["now.gate.weight"], m["now.gate.bias"]).float().view(R, 4, L, 1)
+                now = torch.nn.functional.linear(nh, m["now.head.weight"], m["now.head.bias"]).float().view(R, L, E)
+                now = now + (n_sc[:, :3] * features.unsqueeze(0)).sum(1)
+                if share is not None:
+                    now = now + n_sc[:, 3] * share
+                if self.conf_stop > 0.0:
+                    rmask = (self._row_idx < self.active_rows).unsqueeze(-1)
+                    now = torch.where(rmask, now, now.new_full((), float("-inf")))
+                now = now.amax(0)
             if self.learned is not None:
                 fx = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["fut.norm.weight"].float(), m["fut.norm.bias"].float())
                 fx = torch.cat([fx, scalars], dim=1).to(dtype)
@@ -606,10 +695,15 @@ class SpecRouteHooks(StripedDemandHooks):
                 if share is not None:
                     future = future + f_sc[3] * (w.view(R, 1, 1) * share).sum(0)
                 keep = torch.sigmoid(future)
+                if getattr(self, "ema_blend", 0.0) > 0.0:
+                    b = self.ema_blend
+                    keep = (1.0 - b) * keep + b * self.ema.clamp(0.0, 1.0)
                 self.learned.keep.copy_(keep)
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
-                if self.cache is not None and getattr(self.cache, "decode_target", None) == "hybrid":
-                    self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
+                if self.cache is not None:
+                    self.learned.refresh_victims(self.cache)
+                    if getattr(self.cache, "decode_target", None) == "hybrid":
+                        self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
         else:
             dtype = m["inp.weight"].dtype
             x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], m["norm.weight"].float(), m["norm.bias"].float())
@@ -629,6 +723,9 @@ class SpecRouteHooks(StripedDemandHooks):
                     future = future + m["future_scale"][3].float() * share
                 future = future.amax(0) + (m["future_scale"][:3].float() * features).sum(0)
                 keep = torch.sigmoid(future)
+                if getattr(self, "ema_blend", 0.0) > 0.0:
+                    b = self.ema_blend
+                    keep = (1.0 - b) * keep + b * self.ema.clamp(0.0, 1.0)
                 self.learned.keep.copy_(keep)
                 # the victim kernel needs finite scores
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
@@ -642,7 +739,8 @@ class SpecRouteHooks(StripedDemandHooks):
             return
         resident = self.cache.slot_for_id >= 0
         floor = math.log(self.threshold / (1 - self.threshold))
-        wanted = torch.where((now >= floor) & ~resident, now, now.new_full((), float("-inf")))
+        elig = (now >= floor) & ~resident & self._prefetch_layer_mask
+        wanted = torch.where(elig, now, now.new_full((), float("-inf")))
         values, ids = wanted.topk(self.max_per_layer, dim=1)
         # An unused place repeats the resident expert with the highest score: a hit, so nothing is copied.
         filler = torch.where(resident, now, now.new_full((), float("-inf"))).argmax(1, keepdim=True)
@@ -729,8 +827,17 @@ class SpecRouteHooks(StripedDemandHooks):
         if layer_id == 0:
             self.events = None
             self.staging = False
+            self._visit = 0
         if topk_ids.shape != (self.rows, self.top_k) or router_logits is None:
             return  # not a verify step of one request
+        visit = self._visit
+        self._visit = (visit + 1) % getattr(self, "num_visits", self.num_layers)
+        if getattr(self, "loop_protect", False) and self.learned is not None and getattr(self, "num_visits", self.num_layers) > self.num_layers:
+            if visit == 0 or visit == 42:
+                self.learned.protect.zero_()
+            elif visit == 6:
+                self.learned.protect[0].copy_(self.cache.step)
+                self.learned.protect[1].fill_(torch.iinfo(torch.int64).max)
         if self.conf_stop > 0.0:
             keep = self._row_idx < self.active_rows
             topk_ids.copy_(torch.where(keep, topk_ids, topk_ids[:1].expand_as(topk_ids)))
@@ -747,8 +854,8 @@ class SpecRouteHooks(StripedDemandHooks):
         rec = self.rec
         if rec is not None:
             resident = self.cache.slot_for_id[layer_id].index_select(0, ids) >= 0
-            rec["ids"][:, layer_id].index_copy_(0, rec["row"], ids.to(torch.int16).view(1, -1))
-            rec["hits"][:, layer_id].index_copy_(0, rec["row"], resident.view(1, -1))
+            rec["ids"][:, visit].index_copy_(0, rec["row"], ids.to(torch.int16).view(1, -1))
+            rec["hits"][:, visit].index_copy_(0, rec["row"], resident.view(1, -1))
 
     def _prefetch_all(self) -> None:
         """Make the predicted experts of every layer resident and start their copies on the prefetch stream.
