@@ -403,6 +403,8 @@ class SpecRouteHooks(StripedDemandHooks):
             self.prefetch_start_layer = int(os.environ.get("FREETOKEN_SPEC_PREFETCH_START_LAYER", "0"))
             self.prefetch_pool0_only = os.environ.get("FREETOKEN_SPEC_PREFETCH_POOL0_ONLY", "0") == "1"
             self.conf_mode = os.environ.get("FREETOKEN_SPEC_CONF_MODE", "per_token")
+            self.loop_protect = os.environ.get("FREETOKEN_SPEC_LOOP_PROTECT", "0") == "1"
+            self.ema_blend = float(os.environ.get("FREETOKEN_SPEC_EMA_BLEND", "0.0"))
             pool_of = list(getattr(cache, "pool_of_layer", [0] * self.num_layers))
             lmask = [
                 (i >= self.prefetch_start_layer) and ((not self.prefetch_pool0_only) or (pool_of[i] == 0))
@@ -693,6 +695,9 @@ class SpecRouteHooks(StripedDemandHooks):
                 if share is not None:
                     future = future + f_sc[3] * (w.view(R, 1, 1) * share).sum(0)
                 keep = torch.sigmoid(future)
+                if getattr(self, "ema_blend", 0.0) > 0.0:
+                    b = self.ema_blend
+                    keep = (1.0 - b) * keep + b * self.ema.clamp(0.0, 1.0)
                 self.learned.keep.copy_(keep)
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
                 if self.cache is not None:
@@ -718,6 +723,9 @@ class SpecRouteHooks(StripedDemandHooks):
                     future = future + m["future_scale"][3].float() * share
                 future = future.amax(0) + (m["future_scale"][:3].float() * features).sum(0)
                 keep = torch.sigmoid(future)
+                if getattr(self, "ema_blend", 0.0) > 0.0:
+                    b = self.ema_blend
+                    keep = (1.0 - b) * keep + b * self.ema.clamp(0.0, 1.0)
                 self.learned.keep.copy_(keep)
                 # the victim kernel needs finite scores
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
@@ -824,6 +832,12 @@ class SpecRouteHooks(StripedDemandHooks):
             return  # not a verify step of one request
         visit = self._visit
         self._visit = (visit + 1) % getattr(self, "num_visits", self.num_layers)
+        if getattr(self, "loop_protect", False) and self.learned is not None and getattr(self, "num_visits", self.num_layers) > self.num_layers:
+            if visit == 0 or visit == 42:
+                self.learned.protect.zero_()
+            elif visit == 6:
+                self.learned.protect[0].copy_(self.cache.step)
+                self.learned.protect[1].fill_(torch.iinfo(torch.int64).max)
         if self.conf_stop > 0.0:
             keep = self._row_idx < self.active_rows
             topk_ids.copy_(torch.where(keep, topk_ids, topk_ids[:1].expand_as(topk_ids)))

@@ -27,6 +27,7 @@ class DFlashDraftConfig:
     conv_group_size: int
     # the target's depth; None when the checkpoint (a GGUF) does not record it
     num_target_layers: int | None
+    final_logit_softcapping: float = 0.0
 
 
 def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlashDraftConfig:
@@ -59,10 +60,11 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     if (int(rope_dim), float(factor), neox) != (head_dim, 1.0, True):
         raise ValueError(f"DFlash drafts need full NeoX rotary, got rope_dim {rope_dim}, partial_rotary_factor {factor}, neox style {neox}")
     # the draft forward does not apply these; ignoring them would only show up as lower acceptance
-    identity = {"output_multiplier": (None, 1.0), "final_logit_softcapping": (None, 0.0), "attention_value_scale": (None, 1.0)}
+    identity = {"output_multiplier": (None, 1.0), "attention_value_scale": (None, 1.0)}
     scaled = {key: dc[key] for key, values in identity.items() if dc.get(key) not in values}
     if scaled:
         raise ValueError(f"DFlash drafts with {scaled} in dflash_config are not supported")
+    softcap = float(dc.get("final_logit_softcapping") or 0.0)
     # tl.arange in the draft kernels needs powers of two
     sizes = {"selector_top_k": int(dc["selector_top_k"]), "selector_rank": int(dc["selector_rank"]), "head_dim": head_dim}
     odd = {key: v for key, v in sizes.items() if v < 1 or v & (v - 1)}
@@ -101,4 +103,5 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
         conv_kernel_size=int(dc["conv_kernel_size"]),
         conv_group_size=group,
         num_target_layers=num_target_layers,
+        final_logit_softcapping=softcap,
     )

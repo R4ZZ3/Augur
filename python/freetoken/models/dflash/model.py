@@ -107,7 +107,7 @@ class DFlash2DraftModel(BaseOP):
         self.norm = RMSNormFused(hidden, config.rms_norm_eps)
         self.candidate_selector = DFlashCandidateSelector(config, quant_config=quant_config, prefix="candidate_selector")
         # the target's own modules; underscore names keep them out of this module's state dict
-        self._embed_tokens = target_model.model.embed_tokens
+        self._embed_tokens = getattr(target_model.model, "_normed_embedding", target_model.model.embed_tokens)
         self._lm_head = target_model.lm_head
         if is_flashinfer_installed():
             from flashinfer import top_k
