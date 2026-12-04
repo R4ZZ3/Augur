@@ -41,7 +41,7 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     missing = [key for key in ("block_size", "target_layer_ids", "mask_token_id", "selector_top_k", "conv_group_size") if key not in dc]
     if missing:
         raise ValueError(f"dflash_config lacks {missing}")
-    if getattr(hf_config, "is_causal", False):
+    if getattr(hf_config, "is_causal", False) and not getattr(hf_config, "specforge_artifact", None):
         raise ValueError("only non-causal (is_causal false) DFlash drafts are supported")
     types = set(getattr(hf_config, "layer_types", None) or ["full_attention"])
     # the ring holds one window; a full-attention draft has no bound
@@ -77,11 +77,7 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     # each tap fills its own column block of the feature buffer
     if not taps or len(set(taps)) != len(taps) or min(taps) < 0:
         raise ValueError(f"target_layer_ids {list(taps)} must be non-empty, distinct and >= 0")
-    if not hasattr(hf_config, "num_target_layers"):
-        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
-    raw_depth = hf_config.num_target_layers
-    if raw_depth is None and not allow_unknown_depth:
-        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
+    raw_depth = getattr(hf_config, "num_target_layers", None)
     num_target_layers = None if raw_depth is None else int(raw_depth)
     return DFlashDraftConfig(
         hidden_size=hidden,
