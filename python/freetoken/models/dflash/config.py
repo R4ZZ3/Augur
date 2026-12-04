@@ -28,6 +28,7 @@ class DFlashDraftConfig:
     # the target's depth; None when the checkpoint (a GGUF) does not record it
     num_target_layers: int | None
     final_logit_softcapping: float = 0.0
+    is_causal: bool = False
 
 
 def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlashDraftConfig:
@@ -41,8 +42,7 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     missing = [key for key in ("block_size", "target_layer_ids", "mask_token_id", "selector_top_k", "conv_group_size") if key not in dc]
     if missing:
         raise ValueError(f"dflash_config lacks {missing}")
-    if getattr(hf_config, "is_causal", False) and not getattr(hf_config, "specforge_artifact", None):
-        raise ValueError("only non-causal (is_causal false) DFlash drafts are supported")
+    is_causal = bool(getattr(hf_config, "is_causal", False))
     types = set(getattr(hf_config, "layer_types", None) or ["full_attention"])
     # the ring holds one window; a full-attention draft has no bound
     if types != {"sliding_attention"}:
@@ -100,4 +100,5 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
         conv_group_size=group,
         num_target_layers=num_target_layers,
         final_logit_softcapping=softcap,
+        is_causal=is_causal,
     )
