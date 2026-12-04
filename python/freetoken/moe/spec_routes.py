@@ -372,7 +372,7 @@ class SpecRouteHooks(StripedDemandHooks):
             raise ValueError("spec routes: the cache geometry differs from the model config")
         self.cache = cache
         lo_seq = getattr(cache, "layer_order", None) or getattr(engine.config.model_config, "moe_layer_order", None)
-        self.layer_order = tuple(lo_seq) if lo_seq is not None else tuple(range(self.num_layers))
+        self.layer_order = tuple(lo_seq) if lo_seq else tuple(range(self.num_layers))
         self.num_visits = len(self.layer_order)
         self._visit = 0
         # Per-layer offset into cache.usage for multi-pool slot_for_id lookup

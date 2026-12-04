@@ -215,10 +215,14 @@ class MTPProposer(Proposer):
                 model_config=cfg, num_pages=ctx.num_pages + 1, page_size=self.config.page_size, dtype=self.dtype,
                 device=ctx.device, num_req_slots=rows, num_speculative_tokens=self.k,
                 kv_format=getattr(self.config, "kv_format", NONE),
+                qsa_index_fp8=getattr(self.config, "qsa_indexer_dtype", "auto") == "fp8",
             )
         width = self.draft.relay_width(self.config.model_config)
         self.relay = HiddenRelay(rows, width, self.dtype, ctx.device)
         self.verify_hidden = torch.zeros(rows * (self.k + 1), width, dtype=self.dtype, device=ctx.device)
+        h_dim = self.config.model_config.hidden_size
+        self.state_hidden = torch.zeros(rows, self.k + 1, h_dim, dtype=self.dtype, device=ctx.device)
+        self.state_q = torch.ones(rows, self.k, 1, dtype=torch.float32, device=ctx.device)
         # verify row of each request's last accepted position; padded rows keep stale but in-range values
         self.picked_rows = torch.arange(rows, dtype=torch.int64, device=ctx.device) * (self.k + 1)
         self.extend_graphs = self.chain_graphs = None
@@ -280,6 +284,13 @@ class MTPProposer(Proposer):
         token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
         return token if self.hot_ids is None else self.hot_ids[token]
 
+    def _draft_token_and_prob(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self.lm_head.logits(self.draft.head_input(hidden))
+        top_vals, top_idx = torch.topk(logits, 16, dim=-1)
+        token = top_idx[:, 0]
+        prob = torch.softmax(top_vals.float(), dim=-1)[:, 0]
+        return (token if self.hot_ids is None else self.hot_ids[token]), prob
+
     def _view(self, req, cached_len: int, device_len: int) -> _DraftReq:
         return _DraftReq(cached_len, device_len, req.table_idx, getattr(req, "mrope_delta", 0), getattr(req, "mrope_positions_full", None))
 
@@ -317,15 +328,21 @@ class MTPProposer(Proposer):
         cs = [r.cached_len for r in reqs]
         if self.chain_graphs is not None and (drafts := self.chain_graphs.replay(reqs, cs)) is not None:
             return SpecProposal(drafts)
+        bs = len(reqs)
         token = self.relay.d1[rows]
         hidden = self.relay.hidden[rows]
+        self.state_hidden[:bs, 0].copy_(self.draft.head_input(self.relay.carry[rows]))
+        self.state_hidden[:bs, 1].copy_(self.draft.head_input(hidden))
+        self.state_q[:bs, 0, 0].copy_(self.relay.p1[rows])
         drafts = [token]
         for j in range(1, self.k):
             # chain step j drafts at position C+j-1 with the previous step's draft hidden standing in for the target's
             views = [self._view(r, c + j - 1, c + j) for r, c in zip(reqs, cs)]
             batch = self._draft_batch(views, "decode", 1, self.chain_backend)
             hidden = self._forward(batch, self.chain_backend, self.draft.embed_tokens.forward(token), hidden)
-            token = self._draft_token(hidden)
+            token, prob = self._draft_token_and_prob(hidden)
+            self.state_hidden[:bs, j + 1].copy_(self.draft.head_input(hidden))
+            self.state_q[:bs, j, 0].copy_(prob)
             drafts.append(token)
         return SpecProposal(torch.stack(drafts, dim=1))
 
@@ -335,13 +352,14 @@ class MTPProposer(Proposer):
         self._prefill_sink = _PrefillSink([(r.cached_len, r.device_len) for r in batch.reqs])
         return self._prefill_sink
 
-    def _extend_forward(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Draft hiddens of a verify-shaped batch; returns each request's row at its last accepted position and that row's argmax."""
+    def _extend_forward(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Draft hiddens of a verify-shaped batch; returns each request's row at its last accepted position, argmax, and top-1 prob."""
         input_ids = get_global_ctx().batch.input_ids
         n = input_ids.shape[0]
         hidden = self.draft.forward_hidden(self.draft.embed_tokens.forward(input_ids), self.verify_hidden[:n])
         picked = hidden[self.picked_rows[: n // (self.k + 1)]]
-        return picked, self._draft_token(picked)
+        tok, prob = self._draft_token_and_prob(picked)
+        return picked, tok, prob
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Redraft positions C..C+k from the target's verify hiddens, then relay each request's row at its last accepted position."""
@@ -361,14 +379,16 @@ class MTPProposer(Proposer):
         self.extend_backend.prepare_metadata(draft)
         graphs = self.extend_graphs
         if graphs is not None and graphs.can_use_cuda_graph(draft) and padded in graphs.graph_map:
-            picked, d1 = graphs.replay(draft)
+            picked, d1, p1 = graphs.replay(draft)
         else:
             with get_global_ctx().forward_batch(draft, kv_cache=self.kv, attn_backend=self.extend_backend, hide_target_state=True):
-                picked, d1 = self._extend_forward()
-            picked, d1 = picked[:bs], d1[:bs]
+                picked, d1, p1 = self._extend_forward()
+            picked, d1, p1 = picked[:bs], d1[:bs], p1[:bs]
         table = make_device_tensor([r.table_idx for r in batch.reqs], torch.int64, self.device)
         self.relay.hidden[table] = picked
         self.relay.d1[table] = d1
+        self.relay.p1[table] = p1
+        self.relay.carry[table] = self.verify_hidden[self.picked_rows[:bs]]
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Draft the chunk's positions: row p pairs token p+1 with the target hidden at p; a final chunk adds the sampled token's row and relays it."""
@@ -412,5 +432,7 @@ class MTPProposer(Proposer):
             idx = make_device_tensor([i for i, _ in finals], torch.int64, self.device)
             table = make_device_tensor([r for _, r in finals], torch.int64, self.device)
             picked = out[idx]
+            d1, p1 = self._draft_token_and_prob(picked)
             self.relay.hidden[table] = picked
-            self.relay.d1[table] = self._draft_token(picked)
+            self.relay.d1[table] = d1
+            self.relay.p1[table] = p1

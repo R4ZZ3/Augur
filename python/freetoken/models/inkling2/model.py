@@ -149,7 +149,7 @@ class Inkling2DecoderLayer(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=md.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
+            decode=batch.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
         )
 
     def _attn_inputs(self, x: torch.Tensor, blocks: torch.Tensor, nb: int, msg: Inkling2Message | None):
@@ -208,9 +208,9 @@ class Inkling2Model(BaseOP):
 
     def _run(self, layers: range, x: torch.Tensor, blocks: torch.Tensor, nb: int, pass_idx: int, prev: tuple | None):
         args = self.args
-        ctx = get_global_ctx()
-        tap = ctx.batch.features
-        split = prev is not None and ctx.batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
+        batch = get_global_ctx().batch
+        tap = batch.features
+        split = prev is not None and batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
         for layer in layers:
             visit = args.visit(layer, pass_idx)
             if tap is not None and visit in tap.wanted_layers:

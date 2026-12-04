@@ -143,9 +143,14 @@ class ChainGraphs:
         self.backend_steps.stage(bs, rows, entry)
         token, hidden = p.relay.d1[rows], p.relay.hidden[rows]
         self.drafts[:bs, 0] = token
+        p.state_hidden[:bs, 0].copy_(p.draft.head_input(p.relay.carry[rows]))
+        p.state_hidden[:bs, 1].copy_(p.draft.head_input(hidden))
+        p.state_q[:bs, 0, 0].copy_(p.relay.p1[rows])
         for step, batch in enumerate(batches):
             hidden = p._forward(batch, p.chain_backend, p.draft.embed_tokens.forward(token), hidden)
-            token = p._draft_token(hidden)
+            token, prob = p._draft_token_and_prob(hidden)
+            p.state_hidden[:bs, step + 2].copy_(p.draft.head_input(hidden))
+            p.state_q[:bs, step + 1, 0].copy_(prob)
             self.drafts[:bs, step + 1] = token
 
     def replay(self, reqs: List[Req], cs: List[int]) -> torch.Tensor | None:

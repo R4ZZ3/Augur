@@ -32,7 +32,7 @@ These llama.cpp architectures (`general.architecture`) are served:
 | GGUF architecture | Models |
 |---|---|
 | `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense |
-| `qwen4exp` | Qwen3.8-Flash-Next |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `qwen3moe`, `qwen3` | Qwen3 MoE and dense |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL |
 | `qwen2` | Qwen2, Qwen2.5 |
@@ -208,7 +208,10 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   every expert is cached. `reasoning_effort` takes `none` to `max` (default `high`); `none` does not
   fully disable reasoning. `--kv-cache-dtype fp8_per_token_head` or `int8_per_token_head` holds
   1.9x the tokens of bf16 in the same budget, same GSM8K accuracy; on an RTX PRO 6000, decode is
-  +15% at 128K and prefill -2% at 32K, -8% to -12% at 128K. `--tp` > 1 and speculative decoding are
-  refused at startup.
+  +15% at 128K and prefill -2% at 32K, -8% to -12% at 128K. `--tp` > 1 is refused at startup.
+  `--spec-algo dspark` drafts 7 tokens per step with the checkpoint's own DSpark draft
+  (`mtp.safetensors`). On an RTX PRO 6000 with `--moe-strategy fused`, GSM8K decodes 1.60x faster
+  at one request (3.4 tokens per step) and 1.30x at four, but 0.82x at sixteen, where the 8-row
+  verify steps cost more than they save.
 - Qwen3.8-Flash-Next keeps a 47.7 GiB PLE n-gram table pinned in host RAM.
 - Gemma-4 serves MTP speculative decoding from an assistant sidecar: unsloth's GGUF repos ship `mtp-*.gguf` files for it; upstream's `google/gemma-4-*-it-assistant` HF release must first go through llama.cpp's `convert_hf_to_gguf.py`, then pass the resulting GGUF with `--spec-draft-model`, see [CLI reference](cli.md#speculative-decoding).

@@ -75,10 +75,12 @@ class Qwen4ExpDecoderLayer(BaseOP):
         )
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, hidden: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, batch: Batch, features=None, tap_prev: bool = False) -> torch.Tensor:
         if self.ple is not None:
             hidden = hidden + self.ple.forward(hidden, batch)
         block_input, inject = self.attn_hyper_connection.mix(hidden)
+        if tap_prev and features is not None:
+            features.layer_output(self._layer_id - 1, block_input, num_streams=1)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
@@ -124,10 +126,11 @@ class Qwen4ExpModel(BaseOP):
                 ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
+        n_layers = len(self.layers.op_list)
         for i, layer in enumerate(self.layers.op_list):
-            hidden = layer.forward(hidden, batch)
-            if i in wanted:
-                features.layer_output(i, hidden, num_streams=self.hc_count)
+            # DFlash2 on Qwen4 taps the 1-stream HC-mixed input of layer i+1 (output of layer i).
+            # Reading block_input inside layer i+1 reuses the attn_hyper_connection.mix() output at zero extra cost.
+            hidden = layer.forward(hidden, batch, features=features, tap_prev=(i > 0 and (i - 1) in wanted))
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
             get_global_ctx().linear_state_pool.verify_handler(PLE_NGRAM_STATE).stash(meta)
@@ -138,7 +141,10 @@ class Qwen4ExpModel(BaseOP):
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        out = self.hyper_connection_mixer.mix(hidden)[0]
+        if features is not None and (n_layers - 1) in wanted:
+            features.layer_output(n_layers - 1, out, num_streams=1)
+        return out
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
