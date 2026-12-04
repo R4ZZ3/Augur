@@ -18,13 +18,13 @@ nvcc --version || true
 Record:
 - **GPU model & total VRAM** (8 GB, 12 GB, 16 GB, 24 GB, 32 GB+)
 - **Free VRAM right now** (on Windows + WSL2, desktop apps can hold 1 to 3 GB; if free VRAM is below 85% of total, either close heavy GPU apps or lower `--memory-ratio` to avoid slow WDDM shared-memory spill)
-- **Host RAM** (need at least 32 GB RAM for Inkling 2 Mini offloading, 48 to 64 GB RAM for Qwen3.6-35B-A3B-FP8)
-- **Disk space** (need ~25 GB free for Inkling 2 Mini, ~40 GB free for Qwen3.6-35B-A3B-FP8; on WSL2, put `HF_HUB_CACHE` on a spacious drive rather than a full `C:` drive)
+- **Host RAM** (need at least 32 GB RAM for Inkling 2 Mini offloading, 48 to 64 GB RAM for Qwen3.6-35B-A3B-FP8 or Qwen4-35B-A3B-NVFP4 with pinned PLE)
+- **Disk space** (need ~25 GB free for Inkling 2 Mini, ~40 GB free for Qwen3.6-35B-A3B-FP8, ~45 GB free for Qwen4-35B-A3B-NVFP4 + DFlash2; on WSL2, put `HF_HUB_CACHE` on a spacious drive rather than a full `C:` drive)
 
 Set `FREETOKEN_PIN_BUDGET_GB` safely based on available host RAM:
 - 32 GB RAM: `FREETOKEN_PIN_BUDGET_GB=18`
 - 48 GB RAM: `FREETOKEN_PIN_BUDGET_GB=26`
-- 64 GB+ RAM: `FREETOKEN_PIN_BUDGET_GB=32`
+- 64 GB+ RAM: `FREETOKEN_PIN_BUDGET_GB=32` (use `44` for Qwen4-35B-A3B-NVFP4 with `--ple-backend pinned`)
 
 ---
 
@@ -36,9 +36,9 @@ Augur speeds up **offloaded MoE models** (models whose experts do not all fit in
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB) | `16384` (16k) or `24284` (24k) | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`) |
 | **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini` (20.2 GB) | `24284` (24k) or `65536` (64k) | `--memory-ratio 0.86 --moe-cache-auto --embed-weights host` (for strict A/B at 64k, pin `--moe-cache-size 1000`) | `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`) |
-| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `thinkingmachines/Inkling-2-Mini` (24k or 64k) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, 24k) | Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` (for controlled 12 GB-class A/B: `--moe-cache-size 1100`) | **Inkling:** Eviction + Queue + Admit + SpecDec++ (`PREFETCH=0`)<br/>**Qwen3.6 FP8:** Eviction + Paced Prefetch + 3-Way CPU |
-| **24 GB** | RTX 3090, 4090 | `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini fits mostly in 24 GB VRAM already)* | `24448` (24k) or `65536` (64k) | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` | Eviction + Paced Prefetch + 3-Way CPU |
-| **32 GB+** | RTX 5090, A6000 48 GB | `Qwen/Qwen3.6-35B-A3B-FP8` at long context (`64k-128k`) or larger offloaded MoEs | `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Eviction + Paced Prefetch + 3-Way CPU |
+| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, 24k) | Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + Hybrid `f=2` + Eviction + Admit(`-0.05`) + SpecDec++(`0.30, m=2`, `PREFETCH=0`)<br/>**Inkling:** Eviction + Queue + Admit + SpecDec++ (`PREFETCH=0`)<br/>**Qwen3.6 FP8:** Eviction + Paced Prefetch + 3-Way CPU |
+| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini fits mostly in 24 GB VRAM already)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` | Qwen4: DFlash2 + Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
+| **32 GB+** | RTX 5090, A6000 48 GB | `RadixArk/Qwen4-35B-A3B-NVFP4` (128k) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) | Qwen4: `--num-pages 2048` (128k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Qwen4: DFlash2 + Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
 
 **Honest note for 24 GB+ cards:** Tell the user up front that `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, so MoE cache eviction will show a much smaller delta there than on 8 to 16 GB cards. For 24 GB cards, benchmark `Qwen3.6-35B-A3B-FP8` (35 GB) so offloading is actually exercised.
 
