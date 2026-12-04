@@ -37,7 +37,8 @@ from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory, memor
 from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
-from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.format import FP4_E4M3_B16, FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.kvcache.base import CacheRebuildRejected
 from freetoken.kvcache.cache_status import _supports_swa_ratio
 from freetoken.kvcache.linear_state_pool import (
@@ -243,10 +244,14 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 
 
 def _validate_kv_format(config, model_config) -> None:
+    pool_cls = resolve_pool_class(model_config)
+    if getattr(config, "qsa_indexer_dtype", "auto") != "auto" and pool_cls is not QSAKVCache:
+        raise ValueError(f"--qsa-indexer-dtype applies to QSA attention models; {model_config.model_type} has none")
     kv_format = getattr(config, "kv_format", NONE)
     if not kv_format.quantized:
         return
-    pool_cls = resolve_pool_class(model_config)
+    if kv_format is FP4_E4M3_B16 and model_config.model_type != "qwen4_moe":
+        raise ValueError(f"--kv-cache-dtype {kv_format.name} is only for qwen4_moe models, got {model_config.model_type}")
     if kv_format.name not in pool_cls.kv_formats:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
     if config.dtype != torch.bfloat16:
@@ -874,10 +879,10 @@ class Engine:
         layer_methods = offload_layer_methods(self.model)
         if not is_mixed(layer_methods):
             layer_methods = None
-        elif config.moe_strategy == "cpu" or config.moe_cpu_layers:
+        elif config.moe_cpu_layers:
             raise ValueError(
                 "this model's experts come in several formats, which are served from per-format GPU slot pools; "
-                "they do not combine with --moe-strategy cpu or --moe-cpu-layers (use offload or hybrid)"
+                "they do not combine with --moe-cpu-layers (use offload, hybrid or cpu)"
             )
         # Fast path: an FTW checkpoint loads its repacked banks directly.
         # Slow path: load_expert_banks auto-picks parallel vs serial baseline by
@@ -898,7 +903,9 @@ class Engine:
             reserved = self._host_tables_bytes + staging_reserve(config, lambda: _bank_bytes(config, method, layer_methods))
             cpu_layer_ids = _resolve_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
             _check_pin_budget(config, reserved=reserved, method=method, layer_methods=layer_methods)
-            decode_target, split_residency = self._residency_split(config, cpu_layer_ids, method, capped=_pin_budget_bytes(reserved) is not None)
+            decode_target, split_residency = self._residency_split(
+                config, cpu_layer_ids, method, capped=_pin_budget_bytes(reserved) is not None, layer_methods=layer_methods
+            )
             requested_residency = None
             if split_residency:
                 from freetoken.moe.host_banks import HostResidency
@@ -946,7 +953,9 @@ class Engine:
         if locked_fetch:
             # a locked refill costs a staged copy: place the locked pools after the pinned ones, which hold the prefill staging when they are big enough
             self._moe_pool_groups.sort(key=lambda layers: layers[0] in cpu_layer_ids)
-        if len(self._moe_pool_groups) > 1 and cpu_layer_ids and not locked_fetch:
+        # --moe-strategy cpu decodes no layer from the slots, which only back the prefill staging (sized below)
+        staging_only = config.moe_strategy == "cpu" and config.moe_cache_scope == "unified"
+        if len(self._moe_pool_groups) > 1 and cpu_layer_ids and not locked_fetch and not staging_only:
             raise ValueError(
                 "several MoE slot pools (--moe-cache-scope per-layer, or experts in several quant formats) need every MoE "
                 "layer to decode from the GPU slot cache; they combine with --moe-cpu-layers only for locked layers under "
@@ -994,6 +1003,11 @@ class Engine:
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
+        if staging_only and len(pools) > 1:
+            # 2 * num_experts slots split over the pools leave a bank short of two layers of its widest format
+            size = stage_floor(layer_bank_bytes(banks.sources), pools, config.model_config.num_experts, self._moe_expert_counts, buffers=2)
+            object.__setattr__(config, "moe_cache_size", max(config.moe_cache_size, size))
+            logger.info_rank0(f"MoE backend 'cpu': {len(pools)} slot pools, prefill double buffer of moe_cache_size={config.moe_cache_size}")
         _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
         pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
         if len(pools) > 1:
@@ -1066,7 +1080,7 @@ class Engine:
             self.decode_hooks.bind(self, cache)
         return cache
 
-    def _residency_split(self, config: EngineConfig, cpu_layer_ids, method, *, capped: bool):
+    def _residency_split(self, config: EngineConfig, cpu_layer_ids, method, *, capped: bool, layer_methods=None):
         """(decode_target, split_residency) for a CPU-layer set; turns prefill overlap off when some layers stay unpinned."""
         # the kernels were picked for model_config.decode_target; --moe-cpu-layers auto may still find that every bank fits the pin budget
         decode_target = config.model_config.decode_target
@@ -1082,13 +1096,16 @@ class Engine:
         )
         if config.moe_strategy == "cpu" and not split_residency:
             # cpu mode pins every bank for the prefill double buffer; over the pin cap that dies in cudaHostRegister, so lock everything instead
-            from freetoken.moe.expert_banks import bank_bytes_estimate, ftw_bank_bytes
-
             budget = _pin_budget_bytes(self._host_tables_bytes)
             bank_bytes = None
             if budget is not None:
-                bank_bytes = ftw_bank_bytes(config.model_path) or bank_bytes_estimate(config.model_config, method)
+                bank_bytes = _bank_bytes(config, method, layer_methods)
             if bank_bytes and bank_bytes > budget:
+                if layer_methods is not None:
+                    raise ValueError(
+                        f"--moe-strategy cpu: the expert banks ({bank_bytes / 2**30:.2f} GiB) exceed this host's pin budget, and "
+                        "experts of several formats cannot be OS-locked instead"
+                    )
                 split_residency = True
                 logger.info_rank0(
                     f"--moe-strategy cpu: banks {bank_bytes / 2**30:.2f} GiB exceed the "
