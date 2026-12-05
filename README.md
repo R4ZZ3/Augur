@@ -25,13 +25,15 @@ Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, 
 
 ## 1. Comparison Against Other Hybrid Engines (RTX 4080 16 GB)
 
-All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM using their standard settings for the hardware.
+All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM using their standard settings. All speeds are **decode tok/s** unless marked E2E.
 
-| Model | Strata (`0.1.72` / `0.2.22`, Win CUDA 13) | FreeToken Upstream (Default / Plain LRU) | Magnitude (`0.3.13` / `0.3.5`) | **Augur (Ours)** *(100% lossless)* | Takeaway |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B**<br/>(35B MoE, 43.7 GB) | — *(day-0 model)* | Native `NVFP4` (`43.7 GB`)<br/>`49.5 - 54.8` dec (`MTP k=3` live)<br/>`63.6 - 89.8` tot (`DFlash2`+Hybrid LRU) | — | Native `NVFP4` (`43.7 GB`)<br/>**`103.5 - 121.2`** dec (live demos)<br/>**`87.6`** OpenCode / **`76.8`** Pi / **`108.9`** T1 | **`2.09x - 2.21x`** faster decode vs. MTP offload; **`+19.5%` to `+21.3%`** agg pure learned gain vs. Plain LRU (0 AL loss). |
-| **Inkling 2 Mini**<br/>(26.4B MoE) | `SQ-20` (SF4+MX8, `19.3 GB`)<br/>`44.5 - 51.9` dec tok/s<br/>*(Auto-probe turned DSpark OFF: `0.97-0.99x`)* | `NVFP4+MXFP8` (`20.2 GB`)<br/>`50.2 - 54.3` dec (Default)<br/>`47.1` dec (64k 1,100-slot LRU) | `NVFP4 GGUF` + DFlash2<br/>Timed out `>180s` on 16 GB *(default 256K KV caused VRAM spill, 6% GPU experts)* | `NVFP4+MXFP8` (`20.2 GB`)<br/>**`76.3 - 89.8`** dec / **`60.5 - 67.3`** E2E (demos)<br/>**`73.5 - 81.4`** med (held-out suites) | **`1.47x - 2.02x`** faster decode vs. Strata (keeps DSpark fast on 16 GB); **`+15.0%` to `+21.9%`** pure ML gain vs. LRU; zero VRAM spill. |
-| **Qwen3.6-35B-A3B**<br/>(35B MoE) | `UD-Q4_K_XL` (4-bit, `22.9 GB`)<br/>`57.3` dec / `26.0` E2E (OpenCode)<br/>`61.4` dec / `43.5` E2E (Pi) | `FP8` (`35.0 GB`)<br/>`52.1` dec (OpenCode DFlash 2)<br/>`51.3` dec (Pi DFlash 2) | `Q6 GGUF` (`33.9 GB`)<br/>`15.5` dec tok/s (OpenCode) | `FP8` (`35.0 GB`)<br/>**`91.1`** dec (unseen Tier 1)<br/>**`73.3 - 74.4`** dec (OpenCode & Pi) | Beats Strata 4-bit at full **FP8** (**`+28%`** dec / **`+49%`** E2E on OpenCode) and beats FreeToken DFlash 2 by **`+41%` to `+45%`**. |
+| Model (Native Weights) | Strata *(Win CUDA 13)* | FreeToken *(Default / LRU)* | Magnitude *(GGUF)* | **Augur (Ours)** *(100% lossless)* | Augur Gain |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Qwen4-35B-A3B**<br/>35B MoE · NVFP4 (43.7 GB) | N/A<br/>*(day-0 model)* | **49.5–54.8 tok/s** *(MTP live)*<br/>63.6–89.8 tok/s *(DFlash2 LRU)* | N/A | **103.5–121.2 tok/s** *(live)*<br/>87.6 OC · 76.8 Pi · 108.9 T1 | **2.09–2.21x** vs MTP<br/>**+19.5–21.3%** vs LRU |
+| **Inkling 2 Mini**<br/>26.4B MoE · SF4+MX8 (20 GB) | **44.5–51.9 tok/s** *(SQ-20)*<br/>*(DSpark auto-OFF)* | **50.2–54.3 tok/s** *(default)*<br/>47.1 tok/s *(64k LRU)* | **Timed out** *(>180s)*<br/>*(256K KV VRAM spill)* | **76.3–89.8 tok/s** *(live)*<br/>73.5–81.4 tok/s *(suites)* | **1.47–2.02x** vs Strata<br/>**+15.0–21.9%** vs LRU |
+| **Qwen3.6-35B-A3B**<br/>35B MoE · FP8 (35.0 GB) | **57.3 / 61.4 tok/s** *(4-bit Q4)*<br/>26.0 / 43.5 E2E | **51.3–52.1 tok/s**<br/>*(DFlash2 LRU)* | **15.5 tok/s** *(Q6)*<br/>*(OpenCode)* | **73.3–74.4 tok/s** *(OC / Pi)*<br/>**91.1 tok/s** *(unseen T1)* | **+28% dec / +49% E2E** vs Strata<br/>**+41–45%** vs FreeToken |
+
+*Versions tested: Strata `0.1.72` (Inkling SQ-20, 19.3 GB) and `0.2.22` (Qwen3.6 UD-Q4_K_XL, 22.9 GB); Magnitude `0.3.13` (NVFP4 GGUF + DFlash2) and `0.3.5` (Q6 GGUF, 33.9 GB). FreeToken and Augur both run the exact native weights listed in column 1.*
 
 > **Why Strata turned drafting off on 16 GB:** Strata's own startup probe tested DSpark on `Inkling-2-Mini SQ-20` on the RTX 4080 16 GB, measured `0.97x` to `0.99x`, and automatically switched drafting off (`45` to `52 tok/s`). Without smart eviction and draft pruning, speculative decoding thrashes a 16 GB expert cache. Augur fixes the cache first, so DSpark delivers a real speedup instead of stalling.
 
