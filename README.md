@@ -174,11 +174,22 @@ Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, pick the mat
 | **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU *(Inkling fits mostly in 24 GB already)* |
 | **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
 
-### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (`v2_h8`, 24k Context, 16 GB GPU, 64 GB RAM)
+### Pretrained Predictors (Auto-Downloaded from Hugging Face)
+
+All trained predictors and acceptance heads are hosted publicly on Hugging Face. Setting `FREETOKEN_SPEC_PREDICTOR=auto` (and `FREETOKEN_SPEC_ACCEPT_HEAD=auto` on Inkling) automatically downloads and caches the matching checkpoint for `--model` via `huggingface_hub`. You can also pin any specific file with `hf://<org>/<repo>/<filename>` or pass a local `.pt` path.
+
+| Model | Hugging Face Predictor Repo | Default Checkpoint | Notes |
+| :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B-NVFP4** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w1024_base.pt` | `v3` (9k traces / 729.6k steps, long 1024 + live 4-turn MT; `-11.8%` live long-coding misses vs `v2_h8`); `v3_w512` & `v2_h8` also included |
+| **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt`<br/>+ `accept_head_v17_inkling.pt` | Includes `base`, `opencode`, `pi`, `normal` profiles + 310 KB SpecDec++ head; works zero-shot on `DFlash2` |
+| **Qwen3.6-35B-A3B-FP8** | [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) | `predictor_dflash2_k7_token_v13_sep.pt` | Includes `v13_sep`, `v13_opencode_ft`, `v13_pi_ft` |
+
+### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (`v3`, 24k Context, 16 GB GPU, 64 GB RAM)
 
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=44
-export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dflash2_k7_qwen4_v2_h8_base.pt
+# Auto-downloads & caches predictor_dflash2_k7_qwen4_v3_h8_w1024_base.pt from Hugging Face:
+export FREETOKEN_SPEC_PREDICTOR=auto
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT=1
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
@@ -214,8 +225,9 @@ python -m freetoken.cli serve \
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=32
 export FREETOKEN_DSPARK_CUDAGRAPH=1
-export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dspark_k7_token_v17_inkling_opencode.pt
-export FREETOKEN_SPEC_ACCEPT_HEAD=./models/accept_head_v17_inkling.pt
+# Auto-downloads & caches v17 predictor + 310 KB SpecDec++ head from Hugging Face:
+export FREETOKEN_SPEC_PREDICTOR=auto
+export FREETOKEN_SPEC_ACCEPT_HEAD=auto
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
 export FREETOKEN_SPEC_PREDICT_GRAPH=1

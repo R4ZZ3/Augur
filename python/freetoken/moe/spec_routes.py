@@ -137,7 +137,18 @@ class SpecRouteHooks(StripedDemandHooks):
         self.cur_hidden = z(len(self.taps), self.rows, width)
         self.target_hidden = z(len(self.taps), width)
         self.miss_base = z(dtype=torch.int64)
+        self._model_hint = (
+            getattr(engine.config, "model_path", None)
+            or getattr(engine.config.model_config, "model_type", None)
+            or ""
+        )
         if self.predictor_path:
+            from freetoken.moe.model_registry import resolve_checkpoint_path
+
+            resolved = resolve_checkpoint_path(self.predictor_path, model_hint=self._model_hint, kind="predictor")
+            if resolved != self.predictor_path:
+                logger.info("spec routes: resolved predictor %s -> %s", self.predictor_path, resolved)
+                self.predictor_path = resolved
             self._load_predictor(dev)
 
     def _load_predictor(self, dev: torch.device) -> None:
@@ -226,6 +237,12 @@ class SpecRouteHooks(StripedDemandHooks):
         self.accept_head: dict[str, torch.Tensor] | None = None
         accept_head_path = os.environ.get("FREETOKEN_SPEC_ACCEPT_HEAD")
         if accept_head_path:
+            from freetoken.moe.model_registry import resolve_checkpoint_path
+
+            accept_head_path = resolve_checkpoint_path(
+                accept_head_path, model_hint=getattr(self, "_model_hint", None), kind="accept_head"
+            )
+        if accept_head_path:
             ah_ckpt = torch.load(accept_head_path, map_location="cpu", weights_only=True)
             self.accept_head = {k: v.float().to(dev) for k, v in ah_ckpt["state"].items()}
             self._ah_pos = torch.linspace(0.0, 1.0, self.rows - 1, device=dev, dtype=torch.float32)
@@ -252,6 +269,9 @@ class SpecRouteHooks(StripedDemandHooks):
         early = os.environ.get("FREETOKEN_SPEC_EARLY")
         if early or self.oracle_mode == "early":
             if early:
+                from freetoken.moe.model_registry import resolve_checkpoint_path
+
+                early = resolve_checkpoint_path(early, model_hint=getattr(self, "_model_hint", None), kind="predictor")
                 if self.token_share is None:
                     raise ValueError("FREETOKEN_SPEC_EARLY needs a predictor with the token input")
                 self.early = {name: value.float().to(dev) for name, value in torch.load(early, map_location="cpu", weights_only=True)["state"].items()}

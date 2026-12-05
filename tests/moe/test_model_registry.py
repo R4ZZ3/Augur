@@ -2,6 +2,7 @@ import pytest
 
 from freetoken.moe.model_registry import (
     MODEL_SPECS,
+    resolve_checkpoint_path,
     resolve_model_spec,
     select_vram_tier,
     validate_trace_selection,
@@ -49,3 +50,42 @@ def test_trace_manifest_validation():
 
     with pytest.raises(ValueError, match="not supported"):
         validate_trace_selection(ink, ["nonexistent_trace"])
+
+
+def test_resolve_checkpoint_path(tmp_path, monkeypatch):
+    local_file = tmp_path / "local_pred.pt"
+    local_file.write_bytes(b"ok")
+    assert resolve_checkpoint_path(str(local_file)) == str(local_file)
+
+    calls = []
+
+    def fake_dl(repo_id: str, filename: str):
+        calls.append((repo_id, filename))
+        return f"/cached/{repo_id}/{filename}"
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_dl)
+
+    assert (
+        resolve_checkpoint_path("hf://RASMUS/inkling-2-mini-spec-predictor/predictor_dspark_k7_token_v17_inkling_base.pt")
+        == "/cached/RASMUS/inkling-2-mini-spec-predictor/predictor_dspark_k7_token_v17_inkling_base.pt"
+    )
+    assert (
+        resolve_checkpoint_path("RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor:predictor_v13_opencode_ft.pt")
+        == "/cached/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor/predictor_v13_opencode_ft.pt"
+    )
+    assert (
+        resolve_checkpoint_path("RASMUS/inkling-2-mini-spec-predictor")
+        == "/cached/RASMUS/inkling-2-mini-spec-predictor/predictor_dspark_k7_token_v17_inkling_base.pt"
+    )
+    assert (
+        resolve_checkpoint_path("auto", model_hint="/mnt/e/qwen4_nvfp4_model_dir", kind="predictor")
+        == f"/cached/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/{MODEL_SPECS['qwen4'].default_predictor_file}"
+    )
+    assert (
+        resolve_checkpoint_path("auto", model_hint="thinkingmachines/Inkling-2-Mini", kind="accept_head")
+        == "/cached/RASMUS/inkling-2-mini-spec-predictor/accept_head_v17_inkling.pt"
+    )
+    assert resolve_checkpoint_path("auto", model_hint="qwen4", kind="accept_head") == ""
+    assert len(calls) == 5

@@ -71,11 +71,11 @@ python -m freetoken.cli serve \
 
 ### Inkling 2 Mini: Arm B (Augur Full)
 
-Use the **exact same command as Arm A**, adding only these environment variables:
+Use the **exact same command as Arm A**, adding only these environment variables (`auto` automatically downloads & caches the matching pretrained predictor and acceptance head from Hugging Face, or pass `hf://<org>/<repo>/<file.pt>` / a local `.pt` path):
 
 ```bash
-export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dspark_k7_token_v17_inkling_opencode.pt
-export FREETOKEN_SPEC_ACCEPT_HEAD=./models/accept_head_v17_inkling.pt
+export FREETOKEN_SPEC_PREDICTOR=auto
+export FREETOKEN_SPEC_ACCEPT_HEAD=auto
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
 export FREETOKEN_SPEC_PREDICT_GRAPH=1

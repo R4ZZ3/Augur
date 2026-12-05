@@ -8,6 +8,7 @@ without guessing flags.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -44,6 +45,9 @@ class ModelSpec:
     policy_summary: dict[str, str]
     vram_tiers: dict[int, VramTierSpec]
     traces: tuple[TraceSpec, ...]
+    predictor_hf_repo: str = ""
+    default_predictor_file: str = ""
+    default_accept_head_file: str = ""
     notes: str = ""
 
     def allowed_trace_names(self, include_planned: bool = False) -> list[str]:
@@ -140,6 +144,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
         ),
         notes="100% lossless output. Bundled DSpark (606 MiB) beats DFlash2 (944 MiB) on 16 GB due to ~120 extra MoE cache slots.",
+        predictor_hf_repo="RASMUS/inkling-2-mini-spec-predictor",
+        default_predictor_file="predictor_dspark_k7_token_v17_inkling_base.pt",
+        default_accept_head_file="accept_head_v17_inkling.pt",
     ),
     "qwen36": ModelSpec(
         key="qwen36",
@@ -206,6 +213,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
         ),
         notes="Pretrained v13 checkpoints available at hf.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor.",
+        predictor_hf_repo="RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor",
+        default_predictor_file="predictor_dflash2_k7_token_v13_sep.pt",
+        default_accept_head_file="",
     ),
     "qwen4": ModelSpec(
         key="qwen4",
@@ -249,9 +259,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--tool-call-parser", "qwen3_coder",
         ),
         policy_summary={
-            "eviction": "on (v2_h8 learned global eviction trained on 6k traces with future_steps=8 + CosineAnnealingLR + O(1) victim queue)",
+            "eviction": "on (v3_h8_w1024 learned global eviction trained on 8,993 traces / 729.6k verify steps incl. 1024-tok & live 4-turn multi-turn, future_steps=8, width=1024 + O(1) victim queue)",
             "admission_gate": "on (admit_margin=0.0; cold misses execute on CPU hybrid lane with zero PCIe stall)",
-            "specdec_pruning": "off by default with v2_h8 (v2_h8 alone beats v1+SpecDec++ across all 3 suites with 0 AL loss; optional accept_head_qwen4_v2.pt available)",
+            "specdec_pruning": "off by default with v3/v2_h8 (pure learned eviction + admit beats SpecDec++ across all suites with 0 AL loss)",
             "prefetch": "off (even admission-gated prefetch at 88.9% precision regressed -10.1% under hybrid f=2 by converting free CPU-lane misses into +30% H2D traffic)",
         },
         vram_tiers={
@@ -290,6 +300,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
         ),
         notes="qsa_sparse uses page_size=64 (384 pages = 24,576 tokens = 0.14 GiB NVFP4 KV). DFlash2 (0.75 GiB) beats built-in MTP (1.72 GiB) by +22% on 16 GB.",
+        predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
+        default_predictor_file="predictor_dflash2_k7_qwen4_v3_h8_w1024_base.pt",
+        default_accept_head_file="",
     ),
 }
 
@@ -301,8 +314,76 @@ def resolve_model_spec(model_key_or_id: str) -> ModelSpec:
     for spec in MODEL_SPECS.values():
         if norm == spec.hf_id.lower() or norm in spec.hf_id.lower():
             return spec
+    if "qwen4" in norm:
+        return MODEL_SPECS["qwen4"]
+    if "inkling" in norm:
+        return MODEL_SPECS["inkling2"]
+    if "qwen3.6" in norm or "qwen36" in norm or "qwen3_5" in norm:
+        return MODEL_SPECS["qwen36"]
     valid = ", ".join(sorted(MODEL_SPECS))
     raise KeyError(f"Unknown model {model_key_or_id!r}. Supported models: {valid}")
+
+
+def resolve_checkpoint_path(
+    spec_or_path: str,
+    *,
+    model_hint: str | None = None,
+    kind: str = "predictor",
+) -> str:
+    """Resolve a local path, Hugging Face checkpoint URI, or ``auto`` to a local ``.pt`` file.
+
+    Supported forms:
+      - Existing local file path -> returned unchanged.
+      - ``auto`` -> resolves the default checkpoint for ``model_hint`` from ``MODEL_SPECS`` and
+        downloads/caches it via ``huggingface_hub.hf_hub_download``. Returns ``""`` if the model
+        does not require an accept head when ``kind == "accept_head"``.
+      - ``hf://<org>/<repo>/<filename>`` -> downloads ``filename`` from ``<org>/<repo>``.
+      - ``<org>/<repo>:<filename>`` -> downloads ``filename`` from ``<org>/<repo>``.
+      - ``<org>/<repo>`` (matching a registered ``predictor_hf_repo``) -> downloads its default
+        file for ``kind``.
+    """
+    raw = (spec_or_path or "").strip()
+    if not raw:
+        return ""
+    if Path(raw).is_file():
+        return raw
+
+    repo_id = ""
+    filename = ""
+    if raw.lower() == "auto":
+        if not model_hint:
+            raise ValueError("Cannot resolve 'auto' checkpoint without a model_hint")
+        mspec = resolve_model_spec(model_hint)
+        repo_id = mspec.predictor_hf_repo
+        filename = mspec.default_accept_head_file if kind == "accept_head" else mspec.default_predictor_file
+        if not filename:
+            return ""
+    elif raw.startswith("hf://"):
+        parts = raw[len("hf://") :].strip("/").split("/")
+        if len(parts) < 3:
+            raise ValueError(f"Invalid hf:// checkpoint URI {raw!r}; expected hf://<org>/<repo>/<filename>")
+        repo_id = f"{parts[0]}/{parts[1]}"
+        filename = "/".join(parts[2:])
+    elif ":" in raw:
+        left, right = raw.split(":", 1)
+        if len(left) > 1 and "/" in left and right:
+            repo_id = left.strip()
+            filename = right.strip()
+    elif raw.count("/") == 1 and not raw.startswith((".", "/")):
+        for mspec in MODEL_SPECS.values():
+            if mspec.predictor_hf_repo.lower() == raw.lower():
+                repo_id = mspec.predictor_hf_repo
+                filename = mspec.default_accept_head_file if kind == "accept_head" else mspec.default_predictor_file
+                break
+
+    if not repo_id:
+        return raw
+    if not filename:
+        return ""
+
+    from huggingface_hub import hf_hub_download
+
+    return str(hf_hub_download(repo_id=repo_id, filename=filename))
 
 
 def select_vram_tier(spec: ModelSpec, vram_gb: int) -> VramTierSpec:
