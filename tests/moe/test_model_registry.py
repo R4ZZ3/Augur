@@ -26,9 +26,9 @@ def test_resolve_models_and_vram_tiers():
     assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4").key == "qwen4"
     assert select_vram_tier(q4, 16).num_pages == 384
     assert select_vram_tier(q4, 16).context_tokens == 24576
-    assert q4.default_env["FREETOKEN_SPEC_CONF_STOP"] == "0.30"
-    assert q4.default_env["FREETOKEN_SPEC_CONF_MIN_ROWS"] == "2"
-    assert q4.default_env["FREETOKEN_SPEC_ADMIT_MARGIN"] == "-0.05"
+    assert q4.default_env["FREETOKEN_SPEC_CONF_STOP"] == "0.0"
+    assert q4.default_env["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
+    assert q4.default_env["FREETOKEN_SPEC_PREFETCH"] == "0"
     assert "routing" in q4.allowed_trace_names()
     assert "accept" in q4.allowed_trace_names()
 

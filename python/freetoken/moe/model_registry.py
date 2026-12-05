@@ -224,10 +224,10 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
             "FREETOKEN_SPEC_HYBRID_3WAY": "1",
             "FREETOKEN_SPEC_ADMIT_GATE": "1",
-            "FREETOKEN_SPEC_ADMIT_MARGIN": "-0.05",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
             "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
-            "FREETOKEN_SPEC_CONF_STOP": "0.30",
-            "FREETOKEN_SPEC_CONF_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
         },
         default_cli_flags=(
             "--text-model-only",
@@ -249,16 +249,16 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--tool-call-parser", "qwen3_coder",
         ),
         policy_summary={
-            "eviction": "on (learned global eviction + O(1) pre-ranked victim queue; +12% to +20% standalone with conf_stop=0)",
-            "admission_gate": "on (selective admit_margin=-0.05; cold misses run on CPU hybrid lane with zero PCIe stall)",
-            "specdec_pruning": "on (550 KB conditional acceptance head, tau=0.30, min_rows=2, 100% lossless)",
-            "prefetch": "off (under hybrid f=2, aggressive prefetch at thresh=0.65 added +52.4% H2D traffic and regressed -6.6%)",
+            "eviction": "on (v2_h8 learned global eviction trained on 6k traces with future_steps=8 + CosineAnnealingLR + O(1) victim queue)",
+            "admission_gate": "on (admit_margin=0.0; cold misses execute on CPU hybrid lane with zero PCIe stall)",
+            "specdec_pruning": "off by default with v2_h8 (v2_h8 alone beats v1+SpecDec++ across all 3 suites with 0 AL loss; optional accept_head_qwen4_v2.pt available)",
+            "prefetch": "off (even admission-gated prefetch at 88.9% precision regressed -10.1% under hybrid f=2 by converting free CPU-lane misses into +30% H2D traffic)",
         },
         vram_tiers={
             16: VramTierSpec(
                 16, 24576, 384, 0.88,
                 extra_cli_flags=("--max-seq-len-override", "24576"),
-                note="Requires >=48-64 GB host RAM for pinned FP8 PLE (19.1 GiB) + experts. ~3,800-4,012 / 10,240 slots on RTX 4080 16 GB (0.14 GiB NVFP4 KV via qsa_sparse page_size=64); validated at 88.1 OpenCode / 77.4 Pi / 104.0-104.9 No-Harness tok/s (+16.0% to +18.7% paired vs LRU).",
+                note="Requires >=48-64 GB host RAM for pinned FP8 PLE (19.1 GiB) + experts. ~3,800-4,012 / 10,240 slots on RTX 4080 16 GB (0.14 GiB NVFP4 KV via qsa_sparse page_size=64); validated with v2_h8 at 87.6 OpenCode / 76.8 Pi / 108.9 No-Harness tok/s (+19.5% to +21.3% vs LRU, 0 AL loss).",
             ),
             24: VramTierSpec(
                 24, 65536, 1024, 0.88,

@@ -14,8 +14,8 @@ Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, 
 
 ### Headline Results (RTX 4080 16 GB, 64 GB RAM, 100% Lossless)
 
-- **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **105.5 to 110.5 tok/s live agentic decode** (**1.97x to 2.13x faster decode** / **1.69x to 1.73x faster E2E** vs. FreeToken built-in MTP `k=3` offload) across 3 live OpenCode & Pi coding demos — enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
-- **Qwen4-35B-A3B Pure ML Gain (identical 3,800-slot cache vs. Plain LRU, 72 untouched requests):** **+11.86% to +18.67% paired** from pure learned eviction alone (`conf_stop=0`, zero AL loss), and **88.1 tok/s OpenCode (+17.89% paired `[+13.1%, +23.2%]`)**, **77.4 tok/s Pi (+16.53%)**, and **104.0–104.9 tok/s No-Harness Tier 1 (+16.0% to +17.4%)** with selective admission (`-0.05`) + lossless `SpecDec++`.
+- **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **103.5 to 121.2 tok/s live agentic decode** (**101.3 tok/s E2E** on Pi Snake in `38.3s`, **2.09x to 2.21x faster decode** / **1.74x to 2.16x faster E2E** vs. FreeToken built-in MTP `k=3` offload) across 3 live OpenCode & Pi coding demos — enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
+- **Qwen4-35B-A3B Pure ML Gain (`v2_h8`, 6,000 traces, `future_steps=8`, identical 3,800-slot cache vs. Plain LRU, 72 untouched requests):** **87.6 tok/s OpenCode (+19.5% agg)**, **76.8 tok/s Pi (+20.7% agg)**, and **108.9 tok/s No-Harness Tier 1 (111.1 med, +21.3% agg)** from pure learned eviction + admission alone (`conf_stop=0`, **zero AL loss**, no acceptance head required).
 - **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8 precision):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` faster E2E) across 6 live agentic coding demos (OpenCode & Pi, 24k & 64k, single-turn & 4-turn).
 - **Inkling 2 Mini Pure ML Gain (same engine & VRAM vs. Plain LRU):** **+15.04%** on controlled 64k OpenCode (`[+12.4%, +17.7%]` 95% CI, `33/36` wins) and **+21.7% med / +21.9% tot** on Pi (`pi-adapted` LoRA, `-33.1s` wall).
 - **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, and **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF) on OpenCode (`+41%` to `+45%` over upstream FreeToken DFlash 2).
@@ -30,9 +30,9 @@ All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM usi
 | Engine | Weights / Format | Qwen4-35B-A3B (35B MoE, 43.7 GB) | Inkling 2 Mini (26.4B MoE) | Qwen3.6-35B-A3B (35B MoE) | Takeaway |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Strata** (`0.1.72` / `0.2.22`, Native Win CUDA 13) | `SQ-20` (SF4+MX8, 19.3 GB)<br/>`UD-Q4_K_XL` (4-bit, 22.9 GB) | — *(day-0 model)* | `44.5 - 51.9` dec tok/s<br/>*(Auto-probe turned DSpark OFF: `0.97-0.99x`)* | `57.3` dec / `26.0` E2E (OpenCode)<br/>`61.4` dec / `43.5` E2E (Pi) | Augur keeps DSpark fast on 16 GB (`1.47x-2.02x` decode on Inkling) and beats Strata 4-bit on Qwen3.6 at full FP8 (`+28%` dec / `+49%` E2E). |
-| **FreeToken (Upstream)** (Default Offload / Plain LRU) | Native `NVFP4` (43.7 GB)<br/>`NVFP4+MXFP8` (20.2 GB)<br/>`FP8` (35.0 GB) | `49.5 - 54.8` dec (MTP `k=3` live)<br/>`63.6 - 89.8` tot (DFlash2+Hybrid LRU) | `50.2 - 54.3` dec (Default)<br/>`47.1` dec (64k 1,100-slot LRU) | `52.1` dec (OpenCode DFlash 2)<br/>`51.3` dec (Pi DFlash 2) | `+16.0%` to `+18.7%` pure learned gain on Qwen4 (`1.97x-2.13x` vs MTP offload); `+15.0%` to `+21.9%` on Inkling; `+41%` to `+45%` on Qwen3.6. |
+| **FreeToken (Upstream)** (Default Offload / Plain LRU) | Native `NVFP4` (43.7 GB)<br/>`NVFP4+MXFP8` (20.2 GB)<br/>`FP8` (35.0 GB) | `49.5 - 54.8` dec (MTP `k=3` live)<br/>`63.6 - 89.8` tot (DFlash2+Hybrid LRU) | `50.2 - 54.3` dec (Default)<br/>`47.1` dec (64k 1,100-slot LRU) | `52.1` dec (OpenCode DFlash 2)<br/>`51.3` dec (Pi DFlash 2) | `+19.5%` to `+21.3%` agg pure learned gain on Qwen4 (`2.09x-2.21x` vs MTP offload); `+15.0%` to `+21.9%` on Inkling; `+41%` to `+45%` on Qwen3.6. |
 | **Magnitude** (`0.3.13` DFlash2 GGUF / `0.3.5`) | `NVFP4 GGUF` + DFlash2<br/>`Q6 GGUF` (33.9 GB) | — | Timed out `>180s` on 16 GB *(default 256K KV caused VRAM spill, 6% GPU experts)* | `15.5` dec tok/s (OpenCode) | Augur uses NVFP4/FP8 KV and unified MoE caching with zero spill. |
-| **Augur (Ours)** | Native `NVFP4` (43.7 GB)<br/>`NVFP4+MXFP8` (20.2 GB)<br/>`FP8` (35.0 GB) | **`105.5 - 110.5`** dec (live demos)<br/>**`88.1`** OpenCode / **`77.4`** Pi / **`104.9`** T1 | **`76.3 - 89.8`** dec / **`60.5 - 67.3`** E2E (demos)<br/>**`73.5 - 81.4`** med (held-out suites) | **`91.1`** dec (unseen Tier 1)<br/>**`73.3 - 74.4`** dec (OpenCode & Pi) | 100% lossless output. Per-model policy toggles + local trace fine-tuning. |
+| **Augur (Ours)** | Native `NVFP4` (43.7 GB)<br/>`NVFP4+MXFP8` (20.2 GB)<br/>`FP8` (35.0 GB) | **`103.5 - 121.2`** dec (live demos)<br/>**`87.6`** OpenCode / **`76.8`** Pi / **`108.9`** T1 | **`76.3 - 89.8`** dec / **`60.5 - 67.3`** E2E (demos)<br/>**`73.5 - 81.4`** med (held-out suites) | **`91.1`** dec (unseen Tier 1)<br/>**`73.3 - 74.4`** dec (OpenCode & Pi) | 100% lossless output. Per-model policy toggles + local trace fine-tuning. |
 
 > **Why Strata turned drafting off on 16 GB:** Strata's own startup probe tested DSpark on `Inkling-2-Mini SQ-20` on the RTX 4080 16 GB, measured `0.97x` to `0.99x`, and automatically switched drafting off (`45` to `52 tok/s`). Without smart eviction and draft pruning, speculative decoding thrashes a 16 GB expert cache. Augur fixes the cache first, so DSpark delivers a real speedup instead of stalling.
 
@@ -48,7 +48,7 @@ Three principles guide every change in this repo:
 
 1. **Watch the experts, not guesses:** Across dozens of MoE layers and thousands of experts, which experts fire next depends strongly on your coding harness, language, and the draft model's hidden states.
 2. **Separate engine wins from ML wins:** Every ablation compares **Engine Only (Plain LRU)** against **Engine + Learned Predictor** at the exact same VRAM and cache slot count, with paired bootstrap 95% confidence intervals.
-3. **Report what failed:** Under `hybrid` mode on both **Inkling 2 Mini** (`-3.5%`) and **Qwen4-35B-A3B** (`-6.6%`, despite `71.2%` prefetch precision), aggressive async prefetch slowed decode down by inflating PCIe H2D traffic (`+52.4%` on Qwen4) and bypassing the admission gate. On Qwen4, `SpecDec++` `min_rows=1` also lost to `min_rows=2` (`+9.5%` vs `+19.9%`). Learned eviction, selective admission (`admit_margin=-0.05`), and `SpecDec++` (`min_rows=2`) won cleanly.
+3. **Report what failed:** Under `hybrid` mode on both **Inkling 2 Mini** (`-3.5%`) and **Qwen4-35B-A3B** (`-6.6%` ungated; `-10.1%` even with `victim_keep = max(future, p_now)` + admission-gated prefetch at **88.9% precision**), async prefetch slowed decode down because `hybrid` already overflows excess misses cheaply to CPU (`+30%` to `+52%` total H2D traffic). On Qwen4, `v2_h8` (`future_steps=8`, 6k traces, `CosineAnnealingLR`) pure learned eviction + admission beat every `SpecDec++` combination while keeping zero AL loss.
 
 ---
 
@@ -58,7 +58,7 @@ Augur trains lightweight neural predictors on your real routing traces to learn 
 
 ```text
 [1. Speculative Draft]          [2. Learned Trace Predictor]          [3. Per-Model Policy Toggle]
-DSpark or DFlash2 drafts 7  --> Scores future expert reuse        --> Qwen4-35B-A3B NVFP4: Eviction + Admit(-0.05) + SpecDec++ (Prefetch off)
+DSpark or DFlash2 drafts 7  --> Scores future expert reuse        --> Qwen4-35B-A3B NVFP4: v2_h8 Eviction + Admit Gate (0 AL loss, Prefetch off)
 tokens + hidden states          (eviction + prefetch) & predicts      Qwen3.6 FP8: Eviction + Prefetch + 3-Way CPU
                                 which draft rows will reject          Inkling 2 Mini: Eviction + Admit Gate + SpecDec++ (Prefetch off)
 ```
@@ -69,31 +69,31 @@ tokens + hidden states          (eviction + prefetch) & predicts      Qwen3.6 FP
 
 ### A. Qwen4-35B-A3B NVFP4 + DFlash2: Live Coding Demos & Untouched 3-Suite Confirmation
 
-On `RadixArk/Qwen4-35B-A3B-NVFP4` (`43.7 GiB`, 40 MoE layers × 256 experts = 10,240 experts, NVFP4 QSA KV `0.14 GiB` for 24k ctx via `--num-pages 384`, FP8 PLE pinned in 64 GB RAM), we fixed two day-0 `DFlash2` bugs — causal GQA masking (`a814a1d`) and 1-stream HC-mixed `block_input` tapping (`0a90eba`, GSM8K `AL 3.69 → 5.54`) — collected **3,000 traces** across OpenCode, Pi, and No-Harness, and trained a unified `sep_v10` eviction/admission predictor + 550 KB `SpecDec++` head.
+On `RadixArk/Qwen4-35B-A3B-NVFP4` (`43.7 GiB`, 40 MoE layers × 256 experts = 10,240 experts, NVFP4 QSA KV `0.14 GiB` for 24k ctx via `--num-pages 384`, FP8 PLE pinned in 64 GB RAM), we fixed two day-0 `DFlash2` bugs — causal GQA masking (`a814a1d`) and 1-stream HC-mixed `block_input` tapping (`0a90eba`, GSM8K `AL 3.69 → 5.54`) — collected **6,000 traces** across OpenCode, Pi, and No-Harness (including multi-turn tool-output trajectories), and trained our unified `v2_h8` (`future_steps=8`, `CosineAnnealingLR`) global eviction + admission predictor.
 
 Click any preview below to open the full 1080p 3-way comparison MP4 (hosted on the [`demo-videos-v2-qwen4`](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v2-qwen4) release):
 
-| OpenCode 24k Snake (`1.97x` dec vs MTP · **107.8 tok/s**) | Pi 24k Snake (`2.02x` dec vs MTP · **110.5 tok/s**) | OpenCode 4-Turn Particle Sim (`2.13x` dec vs MTP · **105.5 tok/s**) |
+| OpenCode 24k Snake (`2.09x` dec vs MTP · **114.3 tok/s**) | Pi 24k Snake (`2.21x` dec / `2.16x` E2E · **121.2 tok/s**) | OpenCode 4-Turn Particle Sim (`2.09x` dec · **73.9s vs 156.6s**) |
 | :---: | :---: | :---: |
 | [![Qwen4 OpenCode 24k Snake](assets/thumbs/qwen4_opencode_24k.jpg)](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_24k_3way.mp4) | [![Qwen4 Pi 24k Snake](assets/thumbs/qwen4_pi_24k.jpg)](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way.mp4) | [![Qwen4 OpenCode 4-Turn Particle Sim](assets/thumbs/qwen4_multiturn_opencode_24k.jpg)](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way.mp4) |
 
-| Live Agentic Demo (24k ctx, RTX 4080 16 GB) | FreeToken Default (`MTP k=3` Offload, 3,556 slots) | Augur Engine Only (`DFlash2 + Hybrid f=2`, Plain LRU, 3,800 slots) | Augur Full (`+Evict +Admit(-0.05) +SpecDec++`, 3,800 slots) | Decode vs MTP | E2E vs MTP | Video |
+| Live Agentic Demo (24k ctx, RTX 4080 16 GB) | FreeToken Default (`MTP k=3` Offload, 3,556 slots) | Augur Engine Only (`DFlash2 + Hybrid f=2`, Plain LRU, 3,800 slots) | Augur Full `v2_h8` (`+Evict +Admit`, 0 AL loss, 3,800 slots) | Decode vs MTP | E2E vs MTP | Video |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OpenCode 24k Snake** | `80.6s` · 54.7 dec · 45.9 E2E | `50.7s` · 102.8 dec · 75.8 E2E | **`51.1s` · 107.8 dec · 79.5 E2E** | **1.97x** | **1.73x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_24k_3way_web.mp4) |
-| **Pi 24k Snake** | `83.6s` · 54.8 dec · 46.8 E2E | `64.8s` · 99.2 dec · 75.0 E2E | **`46.5s` · 110.5 dec · 79.4 E2E** | **2.02x** | **1.70x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way_web.mp4) |
-| **OpenCode 4-Turn Particle Sim** | `156.6s` · 49.5 dec · 40.2 E2E | `101.0s` · 96.5 dec · 69.8 E2E | **`92.8s` · 105.5 dec · 68.0 E2E** | **2.13x** | **1.69x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way_web.mp4) |
+| **OpenCode 24k Snake** | `80.6s` · 54.7 dec · 45.9 E2E | `50.7s` · 102.8 dec · 75.8 E2E | **`50.8s` · 114.3 dec · 83.1 E2E** | **2.09x** | **1.81x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_24k_3way_web.mp4) |
+| **Pi 24k Snake** | `83.6s` · 54.8 dec · 46.8 E2E | `64.8s` · 99.2 dec · 75.0 E2E | **`38.3s` · 121.2 dec · 101.3 E2E** | **2.21x** | **2.16x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way_web.mp4) |
+| **OpenCode 4-Turn Particle Sim** | `156.6s` · 49.5 dec · 40.2 E2E | `101.0s` · 96.5 dec · 69.8 E2E | **`73.9s` · 103.5 dec · 70.1 E2E** | **2.09x** | **1.74x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way_web.mp4) |
 
 #### Controlled Pure ML Gain vs. Plain LRU (72 Completely Untouched Requests, Identical 3,800 Slots)
 
-Zero overlap with the 3,000 training traces or `dev16` threshold selection; identical VRAM, `hybrid f=2`, `--moe-cache-size 3800`, `temperature=0.0`, `max_tokens=192`:
+Zero overlap with the 6,000 training traces or `dev16` selection; identical VRAM, `hybrid f=2`, `--moe-cache-size 3800`, `temperature=0.0`, `max_tokens=192`:
 
-| Untouched Suite (24 reqs each) | Plain LRU (`conf_stop=0`) | Pure Learned Eviction (`conf_stop=0`, 0 AL loss) | Full Learned Stack (`+Admit -0.05 +SpecDec++ 0.30, m=2`) |
-| :--- | :---: | :---: | :---: |
-| **OpenCode Holdout** | 71.13 med / 73.34 tot | 82.21 med / 81.99 tot (**+11.86%** `[+6.49%, +17.80%]`) | **84.40 med / 88.13 tot** (**+17.89%** `[+13.08%, +23.19%]`) |
-| **Pi Agent** | 66.97 med / 63.59 tot | **85.60 med** / 76.14 tot (**+18.67%** `[+15.51%, +21.74%]`) | 81.70 med / **77.37 tot** (**+16.53%** `[+11.00%, +22.83%]`) |
-| **No-Harness Tier 1** | 91.68 med / 89.80 tot | 105.58 med / **104.86 tot** (**+17.35%** `[+12.74%, +22.20%]`) | **108.33 med** / 104.01 tot (**+16.04%** `[+11.97%, +20.56%]`) |
+| Untouched Suite (24 reqs each) | Plain LRU (`conf_stop=0`) | `v1` Evict-Only (3k, `h=3`, `conf_stop=0`) | `v1` + Admit(`-0.05`) + SpecDec++ | **`v2_h8` Evict-Only (6k, `h=8`, `conf_stop=0`, 0 AL loss)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **OpenCode Holdout** | 71.13 / 73.34 | 82.21 / 81.99 (`+11.9%`) | 84.03 / 87.39 (`+17.9%`) | **86.68 med / 87.62 tot** (**+19.5%** agg vs LRU) |
+| **Pi Agent** | 66.97 / 63.59 | 85.60 / 76.14 (`+18.7%`) | 79.79 / 76.45 (`+16.5%`) | **83.23 med / 76.76 tot** (**+20.7%** agg vs LRU) |
+| **No-Harness Tier 1** | 91.68 / 89.80 | 105.58 / 104.86 (`+17.4%`) | 108.60 / 105.12 (`+16.0%`) | **111.11 med / 108.89 tot** (**+21.3%** agg vs LRU) |
 
-Full Qwen4 ablations (9-arm factorial decomposition, prefetch analysis, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
+Full Qwen4 ablations (9-arm factorial decomposition, 6k-trace `h=8` vs `h=3` study, gated-prefetch negative result, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
 
 ### B. Inkling 2 Mini: 6 Live Coding Demos vs. Strata 0.1.72 SQ-20
 
@@ -169,16 +169,15 @@ Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, pick the mat
 | :--- | :--- | :---: | :--- |
 | **8 GB** (RTX 3070 / 4060) | `Inkling-2-Mini` (20.2 GB) | 16k - 24k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
 | **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini` (20.2 GB) | 24k - 64k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
-| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + Eviction + Admit(`-0.05`) + SpecDec++ \| Inkling: Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Prefetch + 3-Way CPU |
-| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU *(Inkling fits mostly in 24 GB already)* |
-| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
+| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit (`conf_stop=0`) \| Inkling: Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Prefetch + 3-Way CPU |
+| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU *(Inkling fits mostly in 24 GB already)* |
+| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
 
-### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (24k Context, 16 GB GPU, 64 GB RAM)
+### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (`v2_h8`, 24k Context, 16 GB GPU, 64 GB RAM)
 
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=44
-export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dflash2_k7_qwen4_base.pt
-export FREETOKEN_SPEC_ACCEPT_HEAD=./models/accept_head_qwen4.pt
+export FREETOKEN_SPEC_PREDICTOR=./models/predictor_dflash2_k7_qwen4_v2_h8_base.pt
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT=1
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
@@ -187,10 +186,10 @@ export FREETOKEN_SPEC_AFTER_GRAPH=1
 export FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048
 export FREETOKEN_SPEC_HYBRID_3WAY=1
 export FREETOKEN_SPEC_ADMIT_GATE=1
-export FREETOKEN_SPEC_ADMIT_MARGIN=-0.05
+export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
 export FREETOKEN_SPEC_VICTIM_QUEUE=1
-export FREETOKEN_SPEC_CONF_STOP=0.30
-export FREETOKEN_SPEC_CONF_MIN_ROWS=2
+export FREETOKEN_SPEC_CONF_STOP=0.0
+export FREETOKEN_SPEC_CONF_MIN_ROWS=1
 
 python -m freetoken.cli serve \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \

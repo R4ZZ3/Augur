@@ -14,18 +14,18 @@ We integrated `RadixArk/Qwen4-35B-A3B-NVFP4` and `RadixArk/Qwen4-35B-A3B-Dflash2
 
 ### Headline Untouched 3-Suite Confirmation (RTX 4080 16 GB, `hybrid f=2`, pinned 3,800 slots)
 
-All arms use identical VRAM, identical 3,800-slot unified MoE cache, `temperature=0.0`, `max_tokens=192`, and zero overlap with training or threshold-selection requests (`final3_frozen3_3800.json`):
+All arms use identical VRAM, identical 3,800-slot unified MoE cache, `temperature=0.0`, `max_tokens=192`, and zero overlap with training or threshold-selection requests (`final3_frozen3_3800.json` + `final3_v2_vs_v1_3800.json`):
 
-| Untouched Suite (24 reqs each) | Engine Only: Plain LRU (`conf_stop=0`) | Pure Learned Eviction (`evict_only_base`, `conf_stop=0`, 0 AL loss) | Full Learned Stack (`Evict + Admit -0.05 + SpecDec++ 0.30, m=2`) |
-|---|---|---|---|
-| **OpenCode Holdout (24 reqs)** | 71.13 med / 73.34 tot (`13.64 ms/tok`) | 82.21 med / 81.99 tot (**+11.86%** `[+6.49%, +17.80%]`) | **84.40 med / 88.13 tot** (**+17.89%** `[+13.08%, +23.19%]`; **+5.39%** over evict-only `[+0.43%, +10.64%]`) |
-| **Pi Agent (24 reqs)** | 66.97 med / 63.59 tot (`15.73 ms/tok`) | **85.60 med** / 76.14 tot (**+18.67%** `[+15.51%, +21.74%]`) | 81.70 med / **77.37 tot** (**+16.53%** `[+11.00%, +22.83%]`) |
-| **No-Harness Tier 1 (24 reqs)** | 91.68 med / 89.80 tot (`11.14 ms/tok`) | 105.58 med / **104.86 tot** (**+17.35%** `[+12.74%, +22.20%]`) | **108.33 med** / 104.01 tot (**+16.04%** `[+11.97%, +20.56%]`) |
+| Untouched Suite (24 reqs each) | Engine Only: Plain LRU (`conf_stop=0`) | `v1` Evict-Only (3k, `h=3`, `conf_stop=0`) | `v1` Full (`+Admit -0.05 +SpecDec++ 0.30, m=2`) | **`v2_h8` Evict-Only (6k, `h=8`, `conf_stop=0`, 0 AL loss)** |
+|---|---|---|---|---|
+| **OpenCode Holdout (24 reqs)** | 71.13 / 73.34 (`13.64 ms/tok`) | 82.21 / 81.99 (`+11.86%`) | 84.03 / 87.39 (`+17.89%`) | **86.68 med / 87.62 tot** (**+19.5%** agg vs LRU, **+6.9%** vs `v1` evict) |
+| **Pi Agent (24 reqs)** | 66.97 / 63.59 (`15.73 ms/tok`) | 85.60 / 76.14 (`+18.67%`) | 79.79 / 76.45 (`+16.53%`) | **83.23 med / 76.76 tot** (**+20.7%** agg vs LRU) |
+| **No-Harness Tier 1 (24 reqs)** | 91.68 / 89.80 (`11.14 ms/tok`) | 105.58 / 104.86 (`+17.35%`) | 108.60 / 105.12 (`+16.04%`) | **111.11 med / 108.89 tot** (**+21.3%** agg vs LRU, `+4.05%` paired vs `v1` full) |
 
 **Key Takeaways:**
-1. **Pure learned eviction + admission gate (`evict_only_base`, stopping completely OFF)** delivers **+11.86% to +18.67% paired speedup** across all three unseen workloads with **zero acceptance-length loss** (`mean_AL = 3.50` vs LRU `3.49`).
-2. **Adding selective admission (`admit_margin = -0.05`) + lossless `SpecDec++` (`tau=0.30, min_rows=2`)** cuts demand copies per 1,000 output tokens by **-10.7%** (`17,993 → 16,061`), pushing **OpenCode holdout to 88.13 tok/s (+17.89% paired / +20.2% aggregate)** and **Pi to 77.37 tok/s (+21.7% aggregate)** while maintaining **104.0 tok/s (108.3 median)** on No-Harness Tier 1.
-3. **Engine-only DFlash2 + Hybrid (`f=2`)** beats built-in MTP (`hybrid f=2`) by **+22.0%** (`71.56` vs `58.68 tok/s` Plain LRU) and plain non-speculative offload by **+21.6%** (`71.56` vs `58.86 tok/s`) on 16 GB VRAM.
+1. **Scaling to 6,000 traces (including 60% multi-turn tool-output trajectories) + longer eviction horizon (`future_steps=8`, CosineAnnealingLR) is a clean new winner (`v2_h8`):** Pure learned eviction + admission (`conf_stop=0`, `admit_margin=0.0`, zero `SpecDec++` head!) reaches **87.62 OpenCode / 76.76 Pi / 108.89 No-Harness (111.11 med) tok/s** with **zero acceptance-length loss** (`mean_AL = 3.48` vs LRU `3.49`), beating even our best `v1 + SpecDec++ + Admit -0.05` stack on all three suites.
+2. **Engine-only DFlash2 + Hybrid (`f=2`)** beats built-in MTP (`hybrid f=2`) by **+22.0%** (`71.56` vs `58.68 tok/s` Plain LRU) and plain non-speculative offload by **+21.6%** (`71.56` vs `58.86 tok/s`) on 16 GB VRAM.
+3. **Why prefetch stays OFF under hybrid (`f=2`):** Even after implementing `victim_keep = max(future, p_now)` + admission-gated prefetch (`FREETOKEN_SPEC_PREFETCH_ADMIT=1`, achieving **88.9% prefetch precision**), prefetch still regressed **-10.1%** (`66.45 → 61.73 tok/s`) because `hybrid` already overflows excess misses cheaply to CPU with zero PCIe transfer (`+30.1%` total H2D traffic).
 
 ---
 
@@ -129,14 +129,28 @@ All arms use identical VRAM, identical 3,800-slot unified MoE cache, `temperatur
 - `min_rows=1` hurt SpecDec++ (`+9.47%` vs `+19.85%` at `min_rows=2`) because verifying 1 row pays full draft+verify overhead for a single token.
 - Selective admission (`FREETOKEN_SPEC_ADMIT_MARGIN=-0.05`) lifted throughput **+8.6%** (`70.12 → 76.17 tok/s`) and achieved the lowest demand copies per 1k tokens (`18,430`).
 
+### C. 6,000-Trace Round-2 Scaling, Horizon (`h=8` vs `h=3`) & Gated-Prefetch Ablations
+
+We doubled the dataset from **3,000 → 6,000 traces** (`2,001` No-Harness, `2,000` Pi, `2,000` OpenCode, `5,995` valid = **304,328 verify steps**, with 60% multi-turn tool-output trajectories in Round-2 Pi & OpenCode) and trained `v2` predictors with `CosineAnnealingLR` + patience early stopping:
+
+1. **Offline 3,800-Slot Unified-Pool Replay (`future_steps=8` vs `future_steps=3` on identical 6k traces):**
+   - **OpenCode (60 held-out traces):** `LRU 171.23` → `v2_h3 125.38 (-26.8%)` → **`v2_h8_base 120.74 (-29.5%)`** → **`v2_h8_ft 120.16 (-29.8%)`** (**-3.7% to -4.2%** fewer misses than `h=3`).
+   - **Pi (60 held-out traces):** `LRU 183.10` → `v2_h3 135.13 (-26.2%)` → **`v2_h8_base 128.22 (-30.0%)`** → **`v2_h8_ft 127.90 (-30.1%)`** (**-5.1%** fewer misses than `h=3`).
+   - **No-Harness (60 held-out traces):** `LRU 132.07` → `v2_h3 105.05 (-20.5%)` → **`v2_h8_ft 104.50 (-20.9%)`**.
+2. **Gated Prefetch & `keep = max(future, p_now)` Negative Result (`ab_opencode_pf_gated_trial.json`, OpenCode `dev16`, `hybrid f=2`, 3,800 slots):**
+   - `ctrl_no_pf`: `76.38 med / 66.45 tot` (`dc/1k = 18,833`, total H2D `18,833`)
+   - `keep_max_no_pf`: `71.76 med / 52.06 tot` (`-5.01%` paired, `dc/1k = 19,594` — step-start `p_now` over-protected already-visited early-layer one-shot experts)
+   - `pf_gated_85_m2` (`thresh=0.85, max=2, admit`): `70.84 med / 61.73 tot` (`-10.06%` paired, **88.9% prefetch precision**, `dc/1k = 17,257`, `pf/1k = 7,236` → total H2D **`+30.1%`**)
+   - `pf_gated_75_m4` (`thresh=0.75, max=4, admit`): `69.18 med / 51.12 tot` (`-12.32%` paired, **83.4% precision**, total H2D **`+43.5%`**)
+   - *Root cause:* In `hybrid f=2`, ~4,857 of the 6,433 "used" prefetched experts/1k would have run cheaply on the CPU hybrid lane with zero PCIe transfer. Prefetch stays OFF in hybrid mode.
+
 ---
 
-## 6. Recommended Serving Command (RTX 4080 16 GB)
+## 6. Recommended Serving Command (RTX 4080 16 GB, `v2_h8`)
 
 ```bash
 FREETOKEN_PIN_BUDGET_GB=44 \
-FREETOKEN_SPEC_PREDICTOR=engine_bench/models/predictor_dflash2_k7_qwen4_base.pt \
-FREETOKEN_SPEC_ACCEPT_HEAD=engine_bench/models/accept_head_qwen4.pt \
+FREETOKEN_SPEC_PREDICTOR=engine_bench/models/predictor_dflash2_k7_qwen4_v2_h8_base.pt \
 FREETOKEN_SPEC_PREFETCH=0 \
 FREETOKEN_SPEC_EVICT=1 \
 FREETOKEN_SPEC_EVICT_GLOBAL=1 \
@@ -145,10 +159,10 @@ FREETOKEN_SPEC_AFTER_GRAPH=1 \
 FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048 \
 FREETOKEN_SPEC_HYBRID_3WAY=1 \
 FREETOKEN_SPEC_ADMIT_GATE=1 \
-FREETOKEN_SPEC_ADMIT_MARGIN=-0.05 \
+FREETOKEN_SPEC_ADMIT_MARGIN=0.0 \
 FREETOKEN_SPEC_VICTIM_QUEUE=1 \
-FREETOKEN_SPEC_CONF_STOP=0.30 \
-FREETOKEN_SPEC_CONF_MIN_ROWS=2 \
+FREETOKEN_SPEC_CONF_STOP=0.0 \
+FREETOKEN_SPEC_CONF_MIN_ROWS=1 \
 python -m freetoken.cli serve \
   --model /path/to/Qwen4-35B-A3B-NVFP4 \
   --text-model-only --cache-type radix \
@@ -160,10 +174,8 @@ python -m freetoken.cli serve \
   --max-running-requests 1 --cuda-graph-max-bs 1 \
   --speculative-algorithm dflash --speculative-num-steps 7 \
   --speculative-draft-model-path /path/to/Qwen4-35B-A3B-Dflash2 \
-  --tool-call-parser qwen3_coder
+  --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
-
-*(For pure maximum acceptance length on high-AL non-agentic workloads like Tier-1 QA/math, set `FREETOKEN_SPEC_CONF_STOP=0.0` to get 104.9 tok/s with zero AL reduction.)*
 
 ---
 
