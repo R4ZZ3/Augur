@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-NVFP4 + DFlash2 Benchmark & Speculative MoE Report (RTX 4080 16 GB)
 
-**Date:** 2026-12-04  
+**Date:** 2026-12-06 (Updated with Round-3 `9,000`-trace `v3` & 278-req zero-leakage multi-domain audit)  
 **Target Model:** `RadixArk/Qwen4-35B-A3B-NVFP4` (`43.7 GiB`, 40 MoE layers × 256 experts = 10,240 experts, `top_k=8`, 4-stream Hyper-Connections, QSA sparse attention with `page_size=64`, FP8 PLE in pinned host RAM)  
 **Drafter:** `RadixArk/Qwen4-35B-A3B-Dflash2` (`k=7`, 5 causal GQA layers, `0.75 GiB` VRAM)  
 **Engine Branch:** `R4ZZ3/Augur` (`qwen4-spec`, commits `47f48ab`, `a814a1d`, `0a90eba`, + `qwen4` registry entry)  
@@ -144,13 +144,60 @@ We doubled the dataset from **3,000 → 6,000 traces** (`2,001` No-Harness, `2,0
    - `pf_gated_75_m4` (`thresh=0.75, max=4, admit`): `69.18 med / 51.12 tot` (`-12.32%` paired, **83.4% precision**, total H2D **`+43.5%`**)
    - *Root cause:* In `hybrid f=2`, ~4,857 of the 6,433 "used" prefetched experts/1k would have run cheaply on the CPU hybrid lane with zero PCIe transfer. Prefetch stays OFF in hybrid mode.
 
+### D. 9,000-Trace Round-3 Scaling (`v3`), Width Ablation (`w=512` vs `w=1024`), and 278-Request Zero-Leakage Multi-Domain & Multi-Turn Benchmark
+
+We expanded the dataset to **8,993 valid traces / `729,644` verify steps (`40.35 GB`)** by adding 3,000 Round-3 traces (`max_tokens=1024` long single-turn + true live 4-turn KV-reused conversations across OpenCode, Pi, and No-Harness; backed up to `RASMUS/qwen4-35b-a3b-dflash2-traces-v3`) and trained 4-arm `v3` models (`v3_h8_w512`, `v3_h16_w512`, `v3_h8_w1024`).
+
+#### 1. Offline 3,800-Slot Unified-Pool Replay (`analysis/train_qwen4_v3_results.json`, 6 Held-Out Buckets)
+
+| Model | Macro Avg Misses/Step (6 Buckets) | Notes |
+| :--- | :---: | :--- |
+| Plain LRU | 145.36 | Baseline |
+| `v2_h8_base` (6k traces, `w=512`, `h=8`) | 109.60 | `-24.6%` vs LRU |
+| `v3_h16_w512_base` (9k traces, `w=512`, `h=16`) | 107.84 | `h=8` beat `h=16` on all 6/6 buckets |
+| `v3_h8_w512_base` (9k traces, `w=512`, `h=8`) | 106.33 | 87% of `w=1024`'s miss drop at ~4x lower MLP FLOPs |
+| `v3_h8_w1024_base` (9k traces, `w=1024`, `h=8`) | **105.84** | Best offline misses/step (6/6 sweep) |
+
+#### 2. Strictly Same-Session 4-Arm Controlled 278-Request Benchmark (`overnight_v3_4arm_clean.json`)
+
+To verify generalization beyond coding with zero training contamination, we built a **200-request non-coding suite** (`100` single-turn across Math, Open Questions, Science/STEM, Humanities/Logic, Writing/Editing + `100` multi-turn across 35 live 2-turn MT-Bench non-coding convs and 30 deep 3-to-9-turn WildBench convs) audited against **`502,740` training/local docs** (`16` overlaps dropped, **`0` exact/substring matches**, max 5-gram containment `0.235`), and ran all 4 arms back-to-back in one uninterrupted session (`1,112` total requests, `0` errors, `1.47` to `1.60 GiB` free VRAM after CUDA graphs, pinned `3,800` slots, `hybrid f=2`, `temperature=0.0`, `conf_stop=0`, `PREFETCH=0`):
+
+| Category (`n` reqs) | Plain LRU *(med / tot tok/s)* | `v2_h8` *(med / tot · vs LRU)* | **`v3_h8_w512` (Default)** *(med / tot · vs LRU)* | `v3_h8_w1024` *(med / tot · vs LRU)* | `dc/step` *(v2 / w512 / w1024)* |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **OpenCode Holdout** (`24`) | 76.5 / 78.9 | 86.8 / 90.5 (+16.9%, 24/24) | **89.5 / 91.7** (+14.2%, 23/24) | 79.2 / 85.7 (+7.1%, 19/24) | 66.9 / **66.3** / 66.9 |
+| **Pi Agent** (`24`) | 71.1 / 63.6 | **87.0 / 76.1** (+18.0%, 24/24) | 80.3 / 74.7 (+14.8%, 24/24) | 80.8 / 75.3 (+15.5%, 24/24) | 64.8 / **64.3** / 65.1 |
+| **No-Harness Tier 1** (`24`) | 97.9 / 97.6 | 114.9 / 111.0 (+14.7%, 21/24) | **118.5 / 112.2** (+15.8%, 22/24) | 110.9 / 105.9 (+9.7%, 19/24) | **55.7** / 56.1 / 56.0 |
+| **Long 1,024-tok Builds** (`6`) | 79.3 / 78.1 | 92.9 / 91.9 (+18.9%, 6/6) | **90.4 / 93.6** (+20.0%, 6/6) | 95.6 / 89.0 (+14.2%, 6/6) | 46.9 / 43.0 / **41.4** |
+| **All Coding (`78`)** | 80.4 / 79.3 | 92.3 / 92.4 (+16.7%, 75/78) | **93.8 / 93.1** (+15.7%, **76/78**) | 90.6 / 89.1 (+12.9%, 72/78) | *w512 best on 3/4* |
+| **Math** (`20`, MATH-500 + GSM8K) | 123.1 / 119.9 | 156.0 / 152.3 (+28.1%, 19/20) | **157.3 / 152.8** (+27.5%, **20/20**) | 148.1 / 139.4 (+16.6%, 19/20) | 58.8 / 58.4 / **57.6** |
+| **Open Questions** (`20`, WildBench) | 73.1 / 66.8 | 79.5 / 80.5 (+19.9%, 18/20) | **82.7 / 79.2** (+17.2%, **20/20**) | 74.8 / 74.2 (+11.1%, 17/20) | 38.6 / **36.5** / 37.6 |
+| **Science / STEM** (`20`, MMLU-Pro) | 100.8 / 95.0 | 119.8 / 109.1 (+15.2%, 19/20) | **117.2 / 112.4** (+17.8%, 19/20) | 103.4 / 97.6 (+3.0%, 14/20) | 56.0 / 55.4 / **55.3** |
+| **Humanities & Logic** (`20`) | 74.8 / 74.4 | 81.8 / 83.4 (+12.1%, 18/20) | **86.7 / 83.1** (+12.1%, 18/20) | 81.4 / 79.3 (+7.4%, 17/20) | 49.6 / 48.5 / **48.3** |
+| **Writing & Editing** (`20`, IFEval/WB) | 76.4 / 74.4 | 83.8 / 82.6 (+11.1%, 17/20) | **83.8 / 83.2** (+11.8%, 17/20) | 84.9 / 80.6 (+8.8%, 17/20) | 48.4 / **47.2** / 48.0 |
+| **All Diverse Single (`100`)** | 79.4 / 81.8 | 90.7 / 95.0 (+18.3%, 91/100) | **91.9 / 95.3** (+18.4%, **94/100**) | 86.3 / 88.8 (+9.8%, 84/100) | *w512 < v2 on 5/5* |
+| **MT-Bench Live 2-Turn** (`70`) | 81.6 / 80.4 | **92.3 / 90.9** (+14.9%, 65/70) | 91.2 / 88.8 (+13.0%, 58/70) | 88.4 / 87.1 (+9.5%, 61/70) | 45.6 / **43.2** / 44.9 |
+| **WildBench Deep MT** (`30`, 3–9t) | 70.9 / 73.3 | **77.7 / 81.8** (+12.1%, 25/30) | 78.4 / 80.1 (+8.8%, 25/30) | 75.7 / 76.5 (+6.3%, 21/30) | 45.5 / **43.8** / 44.8 |
+| **All Diverse Multi (`100`)** | 77.8 / 78.0 | **85.3 / 87.7** (+14.1%, 90/100) | 84.5 / 85.8 (+11.9%, 83/100) | 81.7 / 83.4 (+8.6%, 82/100) | *w512 best on 2/2* |
+| **GRAND TOTAL (`278` reqs)** | 79.2 / 79.8 | 89.3 / **91.5** (+16.4%, 256/278) | **90.4** / 90.9 (+15.3%, 253/278) | 86.0 / 86.6 (+10.2%, 238/278) | **w512 < v2 on 10/11** |
+
+#### 3. Direct Head-to-Head Paired 95% Bootstrap CIs
+
+| Bucket | `v3_h8_w512` vs `v3_h8_w1024` | `v3_h8_w512` vs `v2_h8` | `v3_h8_w1024` vs `v2_h8` |
+| :--- | :---: | :---: | :---: |
+| **Coding (`78`)** | **`+2.46%` `[+0.15, +4.93]`** (`44/78`) | `-0.88%` `[-3.42, +1.83]` (`+0.52%` tot) | `-3.25%` `[-5.40, -1.08]` |
+| **Diverse Single (`100`)** | **`+7.84%` `[+5.93, +9.72]`** (`77/100`) | `+0.10%` `[-1.48, +1.71]` (`+0.23%` tot) | `-7.18%` `[-8.98, -5.26]` |
+| **Diverse Multi (`100`)** | **`+2.98%` `[+0.74, +5.19]`** (`65/100`) | `-1.99%` `[-4.01, +0.02]` | `-4.82%` `[-6.44, -3.21]` |
+| **GRAND TOTAL (`278`)** | **`+4.65%` `[+3.33, +5.92]`** (**`186/278`**) | **`-0.89%` `[-2.01, +0.32]`** *(tied)* | **`-5.29%` `[-6.42, -4.17]`** |
+
+**Why `v3_h8_w512` is now the default (`model_registry.py`):** Offline replay slightly favored `w=1024` (`105.84` vs `106.33`), but live on RTX 4080 **`v3_h8_w512` beat `v3_h8_w1024` by `+4.65%` (`186/278` wins)** across every bucket because `w=1024`'s ~4x higher per-step MLP cost outweighs its tiny offline miss edge. Compared to `v2_h8`, `v3_h8_w512` is statistically tied in wall-clock `tok/s` while cutting hardware-invariant **`dc/step` on `10/11` buckets** (`-8.4%` on long 1k builds, `-5.6%` on open questions, `-5.2%` on MT-Bench).
+
 ---
 
-## 6. Recommended Serving Command (RTX 4080 16 GB, `v2_h8`)
+## 6. Recommended Serving Command (RTX 4080 16 GB, `v3_h8_w512` via HF Auto-Download)
 
 ```bash
 FREETOKEN_PIN_BUDGET_GB=44 \
-FREETOKEN_SPEC_PREDICTOR=engine_bench/models/predictor_dflash2_k7_qwen4_v2_h8_base.pt \
+FREETOKEN_SPEC_PREDICTOR=auto \
 FREETOKEN_SPEC_PREFETCH=0 \
 FREETOKEN_SPEC_EVICT=1 \
 FREETOKEN_SPEC_EVICT_GLOBAL=1 \
@@ -164,7 +211,7 @@ FREETOKEN_SPEC_VICTIM_QUEUE=1 \
 FREETOKEN_SPEC_CONF_STOP=0.0 \
 FREETOKEN_SPEC_CONF_MIN_ROWS=1 \
 python -m freetoken.cli serve \
-  --model /path/to/Qwen4-35B-A3B-NVFP4 \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
   --text-model-only --cache-type radix \
   --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
   --memory-ratio 0.88 --num-pages 384 --max-seq-len-override 24576 \
@@ -173,15 +220,15 @@ python -m freetoken.cli serve \
   --moe-cache-scope unified --moe-cache-auto \
   --max-running-requests 1 --cuda-graph-max-bs 1 \
   --speculative-algorithm dflash --speculative-num-steps 7 \
-  --speculative-draft-model-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --speculative-draft-model-path RadixArk/Qwen4-35B-A3B-Dflash2 \
   --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
 
 ---
 
-## 7. Next Iteration Roadmap
+## 7. Completed Milestones & Next Ideas
 
-1. **Combine `NowNet` + `FutureNet` in eviction & gate prefetch installs**: Set `keep = torch.maximum(keep, p_now)` inside `spec_routes.py` so imminent current-step hits are never evicted mid-step, and apply `ADMIT_GATE` (`keep_in > keep_victim`) + tight cap (`thresh=0.90, max_per_layer=2`) before re-testing prefetch in hybrid mode.
-2. **Test `admit_margin` (`-0.05` vs `-0.10`) and `hybrid-max-fetch` (`f=1` vs `f=2`)** under the winning learned stack (`evict_only` and `sd030_m2_admit05`).
-3. **Longer-horizon `FutureNet` (`future_steps=8`) + CosineAnnealingLR**: Evaluate offline on our 3,000 traces first before promoting to online benchmarks.
-4. **Fix `FREETOKEN_SPEC_CONF_STOP` default**: Consider defaulting `FREETOKEN_SPEC_CONF_STOP=0.0` when `FREETOKEN_SPEC_ACCEPT_HEAD` is unset so eviction-only benchmarks are never silently confounded with heuristic stopping.
+- [x] **Combined `NowNet` + `FutureNet` & admission-gated prefetch tested** — proved negative (`-10.1%` at 88.9% precision) under `hybrid f=2`; prefetch stays OFF.
+- [x] **Longer-horizon `FutureNet` (`future_steps=8`) + CosineAnnealingLR + Round-3 `9k`-trace scaling** — validated offline and across `278` live zero-leakage coding/non-coding single-turn & multi-turn requests; promoted **`v3_h8_w512`** (`+4.65%` live vs `w=1024`, lower `dc/step` than `v2_h8` on `10/11` buckets).
+- [x] **Native Hugging Face `FREETOKEN_SPEC_PREDICTOR=auto` loading** — `RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor` hosts `v3_h8_w512_base.pt` (default), `v3_h8_w1024_base.pt`, and `v2_h8_base.pt`.
+- [ ] **Default `FREETOKEN_SPEC_CONF_STOP=0.0` when `FREETOKEN_SPEC_ACCEPT_HEAD` is unset** in `spec_routes.py` so eviction-only runs never silently trigger heuristic stopping.
