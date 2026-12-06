@@ -14,12 +14,10 @@ Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, 
 
 ### Headline Results (RTX 4080 16 GB, 64 GB RAM, 100% Lossless)
 
-- **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **103.5 to 121.2 tok/s live agentic decode** (**101.3 tok/s E2E** on Pi Snake in `38.3s`, **2.09x to 2.21x faster decode** / **1.74x to 2.16x faster E2E** vs. FreeToken built-in MTP `k=3` offload) across 3 live OpenCode & Pi coding demos — enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
-- **Qwen4-35B-A3B Pure ML Gain (`v2_h8` / `v3`, identical 3,800-slot cache vs. Plain LRU):** **+19.5% to +21.3%** across untouched OpenCode (`87.6 tok/s`), Pi (`76.8 tok/s`), and No-Harness (`108.9 tok/s`) coding suites, plus **+12.8% to +12.9%** across **278 zero-leakage multi-domain single-turn & multi-turn requests** (peaking at **+23.7% / `157.4 tok/s` med** on unseen competition Math; `0` overlap across `502,740` audited training docs) from pure learned eviction + admission (`conf_stop=0`, **zero AL loss**).
-- **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8 precision):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` faster E2E) across 6 live agentic coding demos (OpenCode & Pi, 24k & 64k, single-turn & 4-turn).
-- **Inkling 2 Mini Pure ML Gain (same engine & VRAM vs. Plain LRU):** **+15.04%** on controlled 64k OpenCode (`[+12.4%, +17.7%]` 95% CI, `33/36` wins) and **+21.7% med / +21.9% tot** on Pi (`pi-adapted` LoRA, `-33.1s` wall).
-- **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, and **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF) on OpenCode (`+41%` to `+45%` over upstream FreeToken DFlash 2).
-- **Zero-Shot Drafter Transfer:** Moving our Inkling predictor onto `DFlash2` gives **+35.9% decode / +75.2% E2E** over `DFlash2` Plain LRU with zero retraining.
+- **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **103.5 to 121.2 tok/s live coding decode** (`101.3 tok/s` E2E on Pi Snake in `38.3s`, **2.09x to 2.21x faster decode** vs. FreeToken MTP `k=3` offload), enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
+- **Qwen4 Pure ML Gain Across Coding, Math & Multi-Turn Chat (`v2_h8` / `v3`, identical 3,800 slots vs. Plain LRU):** **+15.0% to +17.5%** on coding (`+18.7%` on 1,024-tok builds) and **+11.3% to +11.9%** across **200 zero-leakage non-coding single-turn & multi-turn prompts** (peaking at **+23.7% / `157.4 tok/s` med** on unseen Math; `0` overlap across `502,740` audited training docs) with **zero AL loss**.
+- **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` E2E) across 6 live coding demos, **+15.0% to +21.9%** pure ML gain over Plain LRU, and **+35.9% decode / +75.2% E2E** zero-shot transfer onto `DFlash2`.
+- **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF), and **+41% to +45%** over upstream FreeToken DFlash2.
 
 ---
 
@@ -39,38 +37,46 @@ All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM usi
 
 ---
 
-## 2. Where This Started & What We Learned
+## 2. Project Progress & What We Learned
 
-This project started in **June 2026** while reading papers on MoE inference and sparsity. The initial idea was simple: combining sparse MoE models, expert pruning/merging (REAP and REAM), and speculative decoding should make big models run fast on regular consumer GPUs.
+This project started in **June 2026** while reading papers on MoE inference and sparsity. The initial idea was simple: combining sparse MoE models, routing prediction, and speculative decoding should make 35B+ MoE models run fast on regular consumer GPUs.
 
-That led from early routing experiments on **OLMoE**, to trace-trained FP8 offloading on **Qwen3.5 and Qwen3.6-35B-A3B** (`91.1 tok/s` on 16 GB), to **Inkling 2 Mini**, and now to **Qwen4-35B-A3B NVFP4 + DFlash2** (`105–110 tok/s` live coding on 16 GB).
+### Progress Timeline
+
+| Milestone | Model & Scope | Key Result (RTX 4080 16 GB) |
+| :--- | :--- | :--- |
+| **Jun 2026** | Early OLMoE routing & sparsity studies | Validated trace-driven expert reuse predictability across MoE layers |
+| **Nov 2026** | **Qwen3.5 & Qwen3.6-35B-A3B FP8 (`v13`)** | Learned eviction + paced prefetch + 3-way CPU hybrid: **91.1 tok/s** unseen T1, **+28% dec / +49% E2E** vs. Strata 0.2.22 |
+| **Nov 29 – Dec 3, 2026** | **Inkling 2 Mini (`v17`)** | CUDA-graphed DSpark + single-pass eviction + admit gate + SpecDec++: **1.47x to 2.02x** vs. Strata 0.1.72 SQ-20 across [6 live demos](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v1) |
+| **Dec 4 – 5, 2026** | **Qwen4-35B-A3B NVFP4 + DFlash2 (`v1 → v2_h8`)** | Day-0 DFlash2 causal GQA + HC-mix fixes (`AL 3.69 → 5.54`), 6k traces: **103.5 to 121.2 tok/s** across [3 live demos](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v2-qwen4) |
+| **Dec 6, 2026** | **Qwen4 `v3` (9k traces) + HF Auto-Download + Multi-Domain Audit** | Added long 1,024-tok & live 4-turn traces (`v3_h8_w1024`, `v3_h8_w512`), `FREETOKEN_SPEC_PREDICTOR=auto` HF loading, and **+11.3% to +23.7%** across 200 zero-leakage non-coding single/multi-turn prompts |
 
 Three principles guide every change in this repo:
 
-1. **Watch the experts, not guesses:** Across dozens of MoE layers and thousands of experts, which experts fire next depends strongly on your coding harness, language, and the draft model's hidden states.
+1. **Watch the experts, not guesses:** Across dozens of MoE layers and thousands of experts, which experts fire next depends strongly on your harness, domain, and the draft model's hidden states.
 2. **Separate engine wins from ML wins:** Every ablation compares **Engine Only (Plain LRU)** against **Engine + Learned Predictor** at the exact same VRAM and cache slot count, with paired bootstrap 95% confidence intervals.
-3. **Report what failed:** Under `hybrid` mode on both **Inkling 2 Mini** (`-3.5%`) and **Qwen4-35B-A3B** (`-6.6%` ungated; `-10.1%` even with `victim_keep = max(future, p_now)` + admission-gated prefetch at **88.9% precision**), async prefetch slowed decode down because `hybrid` already overflows excess misses cheaply to CPU (`+30%` to `+52%` total H2D traffic). On Qwen4, `v2_h8` (`future_steps=8`, 6k traces, `CosineAnnealingLR`) pure learned eviction + admission beat every `SpecDec++` combination while keeping zero AL loss.
+3. **Report what failed:** Under `hybrid` mode on both **Inkling 2 Mini** (`-3.5%`) and **Qwen4-35B-A3B** (`-6.6%` ungated; `-10.1%` even with `victim_keep = max(future, p_now)` + admission-gated prefetch at **88.9% precision**), async prefetch slowed decode down because `hybrid` already overflows excess misses cheaply to CPU (`+30%` to `+52%` total H2D traffic). On Qwen4, pure learned eviction + admission (`future_steps=8`, `conf_stop=0`) beat every `SpecDec++` combination while keeping zero AL loss.
 
 ---
 
 ## 3. How Augur Works
 
-Augur trains lightweight neural predictors on your real routing traces to learn **eviction**, **prefetch**, and **draft-pruning** patterns. Because different MoE models have different expert sizes and PCIe bottlenecks, Augur treats each policy as a toggle, benchmarks what helps for that model, and enables only the options that beat Plain LRU:
+Augur trains lightweight neural predictors on real routing traces to learn **eviction**, **prefetch**, and **draft-pruning** patterns. Because different MoE models have different expert sizes and PCIe bottlenecks, Augur treats each policy as a toggle, benchmarks what helps for that model, and enables only the options that beat Plain LRU:
 
 ```text
-[1. Speculative Draft]          [2. Learned Trace Predictor]          [3. Per-Model Policy Toggle]
-DFlash2 or DSpark drafts 7  --> Scores future expert reuse        --> Qwen4-35B-A3B NVFP4: v3 / v2_h8 Eviction + Admit Gate (0 AL loss, Prefetch off)
-tokens + hidden states          (eviction + prefetch) & predicts      Qwen3.6 FP8: v13 Eviction + Prefetch + 3-Way CPU
-                                which draft rows will reject          Inkling 2 Mini: v17 Eviction + Admit Gate + SpecDec++ (Prefetch off)
+[1. Speculative Draft]       [2. Trace Predictor]       [3. Per-Model Policy]
+DFlash2 / DSpark drafts  --> Scores future expert   --> Qwen4 NVFP4:   v3 Evict + Admit
+7 tokens + hidden states     reuse & predicts draft     Qwen3.6 FP8:   v13 Evict + Prefetch
+                             row acceptance             Inkling 2:     v17 Evict + SpecDec++
 ```
 
 ---
 
 ## 4. Detailed Benchmarks (RTX 4080 16 GB)
 
-### A. Qwen4-35B-A3B NVFP4 + DFlash2: Live Coding Demos & Untouched 3-Suite Confirmation
+### A. Qwen4-35B-A3B NVFP4 + DFlash2: Live Coding Demos & Zero-Leakage Multi-Domain Confirmation
 
-On `RadixArk/Qwen4-35B-A3B-NVFP4` (`43.7 GiB`, 40 MoE layers × 256 experts = 10,240 experts, NVFP4 QSA KV `0.14 GiB` for 24k ctx via `--num-pages 384`, FP8 PLE pinned in 64 GB RAM), we fixed two day-0 `DFlash2` bugs — causal GQA masking (`a814a1d`) and 1-stream HC-mixed `block_input` tapping (`0a90eba`, GSM8K `AL 3.69 → 5.54`) — collected **6,000 traces** across OpenCode, Pi, and No-Harness (including multi-turn tool-output trajectories), and trained our unified `v2_h8` (`future_steps=8`, `CosineAnnealingLR`) global eviction + admission predictor.
+On `RadixArk/Qwen4-35B-A3B-NVFP4` (`43.7 GiB`, 40 MoE layers × 256 experts = 10,240 experts, NVFP4 QSA KV `0.14 GiB` for 24k ctx via `--num-pages 384`, FP8 PLE pinned in 64 GB RAM), we fixed two day-0 `DFlash2` bugs, causal GQA masking (`a814a1d`) and 1-stream HC-mixed `block_input` tapping (`0a90eba`, GSM8K `AL 3.69 → 5.54`), and collected **9,000 traces (`729.6k` verify steps)** across OpenCode, Pi, and No-Harness (including long `1,024`-token and live 4-turn conversations) to train our `v2_h8` and `v3` (`future_steps=8`) global eviction + admission predictors.
 
 Click any preview below to open the full 1080p 3-way comparison MP4 (hosted on the [`demo-videos-v2-qwen4`](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v2-qwen4) release):
 
@@ -84,46 +90,49 @@ Click any preview below to open the full 1080p 3-way comparison MP4 (hosted on t
 | **Pi 24k Snake** | `83.6s` · 54.8 dec · 46.8 E2E | `64.8s` · 99.2 dec · 75.0 E2E | **`38.3s` · 121.2 dec · 101.3 E2E** | **2.21x** | **2.16x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way_web.mp4) |
 | **OpenCode 4-Turn Particle Sim** | `156.6s` · 49.5 dec · 40.2 E2E | `101.0s` · 96.5 dec · 69.8 E2E | **`73.9s` · 103.5 dec · 70.1 E2E** | **2.09x** | **1.74x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way_web.mp4) |
 
-#### Controlled Pure ML Gain vs. Plain LRU (72 Completely Untouched Requests, Identical 3,800 Slots)
-
-Zero overlap with the 6,000 training traces or `dev16` selection; identical VRAM, `hybrid f=2`, `--moe-cache-size 3800`, `temperature=0.0`, `max_tokens=192`:
-
-| Untouched Suite (24 reqs each) | Plain LRU (`conf_stop=0`) | `v1` Evict-Only (3k, `h=3`, `conf_stop=0`) | `v1` + Admit(`-0.05`) + SpecDec++ | **`v2_h8` Evict-Only (6k, `h=8`, `conf_stop=0`, 0 AL loss)** |
-| :--- | :---: | :---: | :---: | :---: |
-| **OpenCode Holdout** | 71.13 / 73.34 | 82.21 / 81.99 (`+11.9%`) | 84.03 / 87.39 (`+17.9%`) | **86.68 med / 87.62 tot** (**+19.5%** agg vs LRU) |
-| **Pi Agent** | 66.97 / 63.59 | 85.60 / 76.14 (`+18.7%`) | 79.79 / 76.45 (`+16.5%`) | **83.23 med / 76.76 tot** (**+20.7%** agg vs LRU) |
-| **No-Harness Tier 1** | 91.68 / 89.80 | 105.58 / 104.86 (`+17.4%`) | 108.60 / 105.12 (`+16.0%`) | **111.11 med / 108.89 tot** (**+21.3%** agg vs LRU) |
-
 #### Generalization Beyond Coding: 278-Request Zero-Leakage Multi-Domain & Multi-Turn Suite (Identical 3,800 Slots)
 
-To check whether Augur's predictor only memorizes coding traces or genuinely generalizes to everyday prompts, we built a **200-request non-coding suite** covering Math (`MATH-500` + `GSM8K` test), Open Questions (`WildBench v2`), Science/STEM (`MMLU-Pro`), Humanities & Logic (`MMLU-Pro` + `WildBench`), Writing & Editing (`WildBench` + `IFEval`), live 2-turn chat (`MT-Bench`, 7 non-coding categories with live KV reuse), and deep 3-to-9-turn conversations (`WildBench`), and ran it alongside our `78` coding/long-build requests (`278` paired requests total, `~90.7k` tokens per arm).
+To test whether Augur generalizes beyond coding traces, we built a **200-request non-coding suite** covering Math (`MATH-500` + `GSM8K` test), Open Questions (`WildBench v2`), Science/STEM (`MMLU-Pro`), Humanities & Logic (`MMLU-Pro` + `WildBench`), Writing & Editing (`WildBench` + `IFEval`), live 2-turn chat (`MT-Bench`, 7 non-coding categories with live KV reuse), and deep 3-to-9-turn conversations (`WildBench`), plus our `78` coding & long `1,024`-token build requests (`278` paired requests, `~90.7k` tokens per arm).
 
-- **Zero training leakage:** Every candidate prompt was scanned against **`502,740` training and local documents** (`100%` of MetaMathQA, Alpaca, Dolly-15k, and SWE-bench, plus CodeFeedback and all local prompt files). `16` overlapping items were caught and dropped before sampling (including an exact `MATH-500` leak into MetaMathQA), leaving **`0` exact or substring matches** and max 5-gram overlap `0.235`.
-- **Same-session hardware control:** Plain LRU, `v2_h8` (`6k` traces, width `512`), and `v3_h8_w1024` (`9k` traces including long `1,024`-token + 4-turn runs, width `1024`) ran sequentially in one idle session (`1.70` to `1.76 GiB` free VRAM after CUDA graphs, identical prefill TTFT `2.14` to `2.22s`, `0` errors, `--moe-cache-size 3800`, `hybrid f=2`, `temperature=0.0`, `conf_stop=0`, `PREFETCH=0`).
-- **How to read `dc/step`:** `dc/step` is **demand copies per speculative verify step** (how many missed experts had to be copied over PCIe from host RAM into GPU VRAM on each 8-token verify step across all 40 MoE layers, max `80`). Lower `dc/step` means fewer PCIe transfers and less cache churn, and it is **hardware-invariant** (immune to host CPU clock drift).
+- **Zero training leakage:** Every candidate was audited against **`502,740` training/local docs** (`100%` of MetaMathQA, Alpaca, Dolly-15k, SWE-bench, plus CodeFeedback and all local prompt files); `16` overlaps were dropped (including an exact `MATH-500` leak into MetaMathQA), leaving **`0` exact/substring matches** and max 5-gram overlap `0.235`.
+- **How to read `dc/step`:** Demand copies per speculative verify step (missed experts copied over PCIe from RAM into GPU cache across 40 layers, max `80`). Lower `dc/step` means fewer PCIe transfers and is **hardware-invariant** (immune to host CPU drift).
+- **Same-session hardware control:** Plain LRU, `v2_h8` (`6k` traces, `w=512`), and `v3_h8_w1024` (`9k` traces, `w=1024`) ran sequentially in one idle session (`1.70` to `1.76 GiB` free VRAM, identical prefill TTFT `2.14` to `2.22s`, `--moe-cache-size 3800`, `hybrid f=2`, `temperature=0.0`, `conf_stop=0`, `PREFETCH=0`).
 
-| Category / Workload (`n` reqs) | Plain LRU *(med / tot)* | Augur `v2_h8` *(med / tot)* | Augur `v3_h8_w1024` *(med / tot)* | `v2_h8` vs. LRU *[95% CI]* | `v3_h8_w1024` vs. LRU *[95% CI]* |
+| Category (`n` reqs) | Plain LRU *(med / tot tok/s)* | `v2_h8` *(med / tot · vs LRU)* | `v3_h8_w1024` *(med / tot · vs LRU)* | `v3_h8_w512`* *(med / tot tok/s)* | `dc/step` *(v2 / w512 / w1024)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Math** (`20`, `MATH-500` + `GSM8K` test) | 125.4 / 121.0 tok/s | 151.1 / 142.3 tok/s | **157.4 / 150.1 tok/s** | +18.3% `[+13.9, +23.1]` (19/20) | **+23.7%** `[+20.9, +27.0]` (**20/20**) |
-| **Open Questions** (`20`, `WildBench` Info/Advice/Brainstorm) | 69.4 / 67.6 tok/s | 75.5 / 75.1 tok/s | **79.8 / 77.6 tok/s** | +12.2% `[+9.0, +15.6]` (20/20) | **+14.3%** `[+9.3, +19.2]` (17/20) |
-| **Science / STEM** (`20`, `MMLU-Pro` Phys/Chem/Bio/Eng/Health) | 96.6 / 91.0 tok/s | 106.0 / 100.3 tok/s | **104.5 / 103.0 tok/s** | +9.3% `[+4.2, +14.4]` (17/20) | **+13.3%** `[+7.6, +18.8]` (18/20) |
-| **Humanities & Logic** (`20`, `MMLU-Pro` + `WildBench` Reason/Plan) | 69.9 / 70.1 tok/s | 79.4 / 78.3 tok/s | **81.0 / 78.8 tok/s** | +10.1% `[+5.0, +15.1]` (16/20) | **+11.5%** `[+5.5, +16.8]` (19/20) |
-| **Writing & Editing** (`20`, `WildBench` + `IFEval` non-coding) | 72.7 / 72.4 tok/s | **81.6 / 79.5 tok/s** | 78.5 / 77.4 tok/s | **+11.4%** `[+5.6, +17.1]` (17/20) | +8.1% `[+2.4, +14.0]` (15/20) |
-| **All Diverse Single-Turn (`100`)** | 76.9 / 80.0 tok/s | 85.8 / 89.1 tok/s | **86.5 / 90.5 tok/s** | +12.8% `[+10.6, +15.2]` (89/100) | **+15.2%** `[+12.6, +17.7]` (**89/100**) |
-| **MT-Bench Live 2-Turn (`70`, 7 non-coding cats)** | 78.7 / 75.9 tok/s | **87.1 / 85.0 tok/s** | 81.7 / 81.8 tok/s | **+11.6%** `[+8.7, +14.6]` (57/70) | +7.6% `[+4.7, +10.7]` (51/70) |
-| &nbsp;&nbsp;↳ *Turn 1 (`35`) → Turn 2 (`35`, live KV reuse)* | 76.5 → 75.3 tok/s | **84.8 → 85.1 tok/s** | 81.6 → 81.9 tok/s | **+10.3% → +13.0%** | **+6.3% → +9.1%** |
-| **WildBench Deep Multi-Turn (`30`, 3 to 9 turns)** | 71.8 / 72.2 tok/s | **79.1 / 78.4 tok/s** | 73.4 / 75.5 tok/s | **+9.1%** `[+4.8, +13.6]` (24/30) | +5.6% `[+0.8, +10.5]` (19/30) |
-| **Coding & Long 1,024-tok Builds (`78`)** | 75.9 / 77.0 tok/s | 89.4 / 88.4 tok/s | **89.5 / 90.0 tok/s** | +15.0% `[+11.9, +18.1]` (72/78) | **+17.5%** `[+14.3, +20.8]` (71/78) |
-| **Grand Total (`278` paired reqs, ~90.7k tok/arm)** | 76.0 / 77.2 tok/s | 85.4 / 86.3 tok/s | **84.8 / 85.8 tok/s** | +12.8% `[+11.2, +14.3]` (242/278) | **+12.9%** `[+11.2, +14.6]` (230/278) |
+| **Math** (`20`, MATH-500 + GSM8K) | 125.4 / 121.0 | 151.1 / 142.3<br/>+18.3% `[+13.9, +23.1]` | **157.4 / 150.1**<br/>**+23.7%** `[+20.9, +27.0]` | 142.7 / 135.9 | 58.7 / 58.1 / **57.6** |
+| **Open Questions** (`20`, WildBench) | 69.4 / 67.6 | 75.5 / 75.1<br/>+12.2% `[+9.0, +15.6]` | **79.8 / 77.6**<br/>**+14.3%** `[+9.3, +19.2]` | 76.6 / 76.3 | 39.2 / 39.4 / **36.7** |
+| **Science / STEM** (`20`, MMLU-Pro) | 96.6 / 91.0 | 106.0 / 100.3<br/>+9.3% `[+4.2, +14.4]` | **104.5 / 103.0**<br/>**+13.3%** `[+7.6, +18.8]` | 107.8 / 105.7 | 57.0 / **54.7** / 55.2 |
+| **Humanities & Logic** (`20`) | 69.9 / 70.1 | 79.4 / 78.3<br/>+10.1% `[+5.0, +15.1]` | **81.0 / 78.8**<br/>**+11.5%** `[+5.5, +16.8]` | 79.9 / 78.7 | 50.3 / **48.0** / 48.7 |
+| **Writing & Editing** (`20`, IFEval/WB) | 72.7 / 72.4 | **81.6 / 79.5**<br/>**+11.4%** `[+5.6, +17.1]` | 78.5 / 77.4<br/>+8.1% `[+2.4, +14.0]` | 84.3 / 85.4 | 49.5 / **47.1** / 47.7 |
+| **All Diverse Single-Turn (`100`)** | 76.9 / 80.0 | 85.8 / 89.1<br/>+12.8% `[+10.6, +15.2]` | **86.5 / 90.5**<br/>**+15.2%** `[+12.6, +17.7]` | 89.7 / 91.5 | *w512 best on 3/5* |
+| **MT-Bench Live 2-Turn (`70`)** | 78.7 / 75.9 | **87.1 / 85.0**<br/>**+11.6%** `[+8.7, +14.6]` | 81.7 / 81.8<br/>+7.6% `[+4.7, +10.7]` | 93.5 / 92.5 | 45.3 / 44.5 / **44.4** |
+| &nbsp;&nbsp;↳ *Turn 1 (`35`) → Turn 2 (`35`)* | 76.5 → 75.3 | **84.8 → 85.1**<br/>**+10.3% → +13.0%** | 81.6 → 81.9<br/>**+6.3% → +9.1%** | 93.3 → 91.8 | *live KV reuse* |
+| **WildBench Deep MT (`30`, 3–9t)** | 71.8 / 72.2 | **79.1 / 78.4**<br/>**+9.1%** `[+4.8, +13.6]` | 73.4 / 75.5<br/>+5.6% `[+0.8, +10.5]` | 82.0 / 81.8 | 44.3 / 44.8 / **43.7** |
+| **Coding & 1k Builds (`78`)** | 75.9 / 77.0 | 89.4 / 88.4<br/>+15.0% `[+11.9, +18.1]` | **89.5 / 90.0**<br/>**+17.5%** `[+14.3, +20.8]` | 93.9 / 90.6 | *w512 best on 3/4* |
+| **Grand Total (`278` reqs)** | 76.0 / 77.2 | 85.4 / 86.3<br/>+12.8% `[+11.2, +14.3]` | **84.8 / 85.8**<br/>**+12.9%** `[+11.2, +14.6]` | 90.7 / 90.2 | *9/11 v3 < v2* |
 
-**What we learned from comparing `v2_h8`, `v3_h8_w1024`, and `v3_h8_w512`:**
+*\*Honesty note on `v3_h8_w512`*: `v3_h8_w512` (same 9k Round-3 traces, faster `w=512` MLP with ~4x fewer predictor FLOPs/step than `w=1024`) ran in a separate daytime session where host prefill TTFT was ~11% faster (`1.91s` vs `2.14` to `2.22s` overnight). Because of that session difference, we omit a cross-session `% vs LRU` CI for `v3_h8_w512` and instead compare it directly on hardware-invariant **`dc/step`**, where **`v3_h8_w512` beat `v2_h8` on 8/11 buckets and even beat `v3_h8_w1024` on 6/11 buckets** (`64.7` OpenCode, `62.8` Pi, `56.7` No-Harness, `54.7` Science/STEM, `48.0` Humanities, `47.1` Writing, plus `63.4` Pi Snake).
 
-1. **Every non-coding domain improved:** `100%` of categories beat Plain LRU with strictly positive 95% confidence intervals, peaking at **+23.7% (`20/20` wins, `157.4 tok/s` med)** on unseen Math.
-2. **Multi-turn gains grow on Turn 2:** On live 2-turn MT-Bench, speedups rose by ~2.7 percentage points from Turn 1 to Turn 2 (`+10.3% → +13.0%` for `v2_h8`, `+6.3% → +9.1%` for `v3_h8_w1024`) because learned eviction preserves warm topic experts across prefill instead of flushing them like LRU.
-3. **Why `v3_h8_w1024` vs. `v2_h8` split between coding and short chat:** `v3_h8_w1024` cut cache misses (`dc/step`) below `v2_h8` on **9 of 11** live buckets (and swept all `3/3` live demos in the same session: `105.7 / 112.8 / 105.0 tok/s` vs `v2_h8` `103.6 / 111.7 / 94.0` and LRU `98.1 / 93.4 / 82.2`), winning clearly on coding (`+17.5%`, long 1,024-tok builds `+18.7%`) and single-turn diverse (`+15.2%`). On short non-coding multi-turn chat where misses are already low (`~44 dc/step`), `w=1024`'s wider MLP (`~4x` more FLOPs/step than `w=512`) costs slightly more per step than the `~0.7 dc/step` it saves.
-4. **Follow-up test with `v3_h8_w512` (same 9k traces, fast `w=512` MLP):** To test removing that `w=1024` compute tax, we also evaluated `v3_h8_w512` across the exact same `278` requests + `3` live demos. On the hardware-invariant `dc/step` metric, **`v3_h8_w512` beat `v2_h8` on 8/11 buckets and even beat `v3_h8_w1024` on 6/11 buckets** (`64.7` OpenCode, `62.8` Pi, `56.7` No-Harness, `54.7` Science/STEM, `48.0` Humanities, `47.1` Writing; plus `63.4 dc/step` on Pi Snake), achieving `90.7 med / 90.2 tot tok/s` overall (`116.9 / 116.1 / 109.0 tok/s` across the 3 live demos). *(Honesty note: `v3_h8_w512` ran in a separate daytime session where host prefill TTFT was ~11% faster at `1.91s` vs `2.14` to `2.22s` overnight, so we report its cross-session `tok/s` separately rather than mixing it into the strictly same-session paired CIs above.)*
+**Key takeaways:**
+1. **Generalizes across every non-coding domain:** `100%` of categories beat Plain LRU with strictly positive 95% CIs (`242/278` wins for `v2_h8`, `230/278` for `v3_h8_w1024`), peaking at **+23.7% (`20/20` wins)** on unseen Math.
+2. **Multi-turn KV reuse amplifies the win:** On live 2-turn MT-Bench, gains rose by ~2.7 percentage points from Turn 1 to Turn 2 (`+10.3% → +13.0%` for `v2_h8`, `+6.3% → +9.1%` for `v3_h8_w1024`) because learned eviction keeps warm topic experts resident across prefill.
+3. **Choosing between `v3_h8_w1024`, `v3_h8_w512`, and `v2_h8`:** `v3_h8_w1024` swept all `3/3` live coding demos in the same session (`105.7 / 112.8 / 105.0 tok/s` vs `v2_h8` `103.6 / 111.7 / 94.0` and LRU `98.1 / 93.4 / 82.2`) and leads on coding (`+17.5%`, long 1,024-tok builds `+18.7%`) and math (`+23.7%`); `v3_h8_w512` combines the 9k-trace miss reduction with zero extra MLP compute (`116.9 / 116.1 / 109.0 tok/s` across the 3 live demos). All three checkpoints are on [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) (`FREETOKEN_SPEC_PREDICTOR=auto`).
 
-All three pretrained Qwen4 checkpoints (`v3_h8_w1024_base.pt`, `v3_h8_w512_base.pt`, `v2_h8_base.pt`) are hosted on [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) and auto-download via `FREETOKEN_SPEC_PREDICTOR=auto`. Full Qwen4 ablations (9-arm factorial decomposition, 6k-trace `h=8` vs `h=3` study, gated-prefetch negative result, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
+<details>
+<summary><b>Click to expand: Earlier Qwen4 v1 → v2_h8 Progression (72 Untouched Requests, max_tokens=192)</b></summary>
+
+Zero overlap with training traces or `dev16` selection; identical VRAM, `hybrid f=2`, `--moe-cache-size 3800`, `temperature=0.0`, `max_tokens=192`:
+
+| Untouched Suite (24 reqs each) | Plain LRU (`conf_stop=0`) | `v1` Evict-Only (3k, `h=3`) | `v1` + Admit(`-0.05`) + SpecDec++ | **`v2_h8` Evict-Only (6k, `h=8`, 0 AL loss)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **OpenCode Holdout** | 71.1 / 73.3 tok/s | 82.2 / 82.0 (`+11.9%`) | 84.0 / 87.4 (`+17.9%`) | **86.7 med / 87.6 tot** (**+19.5%** agg vs LRU) |
+| **Pi Agent** | 67.0 / 63.6 tok/s | 85.6 / 76.1 (`+18.7%`) | 79.8 / 76.5 (`+16.5%`) | **83.2 med / 76.8 tot** (**+20.7%** agg vs LRU) |
+| **No-Harness Tier 1** | 91.7 / 89.8 tok/s | 105.6 / 104.9 (`+17.4%`) | 108.6 / 105.1 (`+16.0%`) | **111.1 med / 108.9 tot** (**+21.3%** agg vs LRU) |
+
+</details>
+
+Full Qwen4 ablations (9-arm factorial decomposition, 6k-trace `h=8` vs `h=3` study, gated-prefetch negative result, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
 
 ### B. Inkling 2 Mini: 6 Live Coding Demos vs. Strata 0.1.72 SQ-20
 
@@ -148,7 +157,7 @@ Click any preview below to open the full 1080p side-by-side MP4 (hosted on the [
 
 ### C. Inkling 2 Mini: Controlled Pure ML Gain vs. Plain LRU (Same Engine & VRAM)
 
-| Held-Out Agent Suite | Cache Slots | Med Decode | Tot Decode | Pure ML Gain (vs. LRU) |
+| Held-Out Agent Suite | Cache Slots | Med Decode (tok/s) | Tot Decode (tok/s) | Pure ML Gain (vs. LRU) |
 | :--- | :---: | :---: | :---: | :---: |
 | OpenCode 64k (12 GB-Class): Plain LRU | 1,100 | 47.14 | 47.47 | baseline |
 | OpenCode 64k: `v17` Eviction + O(1) Queue + Admit Gate | 1,100 | 50.42 | 49.97 | `+5.28%` `[+2.2%, +8.4%]` (29/36 wins) |
@@ -197,11 +206,13 @@ Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, pick the mat
 
 | GPU VRAM | Recommended Model | Context | Recommended Augur Mode |
 | :--- | :--- | :---: | :--- |
-| **8 GB** (RTX 3070 / 4060) | `Inkling-2-Mini` (20.2 GB) | 16k - 24k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
-| **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini` (20.2 GB) | 24k - 64k | Hybrid + Eviction + Admit Gate + SpecDec++ (`PREFETCH=0`) |
-| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit (`conf_stop=0`) \| Inkling: Eviction + Admit + SpecDec++ \| Qwen3.6: Eviction + Prefetch + 3-Way CPU |
-| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU *(Inkling fits mostly in 24 GB already)* |
-| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v2_h8` Eviction + Admit \| Qwen3.6: Eviction + Paced Prefetch + 3-Way CPU |
+| **8 GB** (RTX 3070 / 4060) | `Inkling-2-Mini` (20.2 GB, best default) or `Qwen3.6-35B-A3B-FP8` (`sm_89+` RTX 4060, 48-64 GB RAM) | 8k - 24k | Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen3.6: `v13` Evict + Prefetch + 3-Way CPU |
+| **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini`, `Qwen4-35B-A3B-NVFP4` (48-64 GB RAM), or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Prefetch |
+| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Admit (`conf_stop=0`) \| Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen3.6: `v13` Evict + Prefetch |
+| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Paced Prefetch *(Inkling fits mostly in 24 GB already)* |
+| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Paced Prefetch |
+
+*Note on 8 GB GPUs: `Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache base (`~2.5-3.2 GiB` left for expert cache on 8 GB `sm_89+`), whereas `Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base and really wants **12 GB+** to avoid Windows WDDM spill. See [AGENTS.md](AGENTS.md) for exact memory flags.*
 
 ### Pretrained Predictors (Auto-Downloaded from Hugging Face)
 
