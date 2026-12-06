@@ -259,7 +259,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--tool-call-parser", "qwen3_coder",
         ),
         policy_summary={
-            "eviction": "on (v3_h8_w1024 learned global eviction trained on 8,993 traces / 729.6k verify steps incl. 1024-tok & live 4-turn multi-turn, future_steps=8, width=1024 + O(1) victim queue)",
+            "eviction": "on (v3_h8_w512 learned global eviction trained on 8,993 traces / 729.6k verify steps incl. 1024-tok & live 4-turn multi-turn, future_steps=8, width=512 + O(1) victim queue; beat v3_h8_w1024 by +4.65% live across 278 paired reqs due to ~4x lower MLP step cost)",
             "admission_gate": "on (admit_margin=0.0; cold misses execute on CPU hybrid lane with zero PCIe stall)",
             "specdec_pruning": "off by default with v3/v2_h8 (pure learned eviction + admit beats SpecDec++ across all suites with 0 AL loss)",
             "prefetch": "off (even admission-gated prefetch at 88.9% precision regressed -10.1% under hybrid f=2 by converting free CPU-lane misses into +30% H2D traffic)",
@@ -301,7 +301,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         ),
         notes="qsa_sparse uses page_size=64 (384 pages = 24,576 tokens = 0.14 GiB NVFP4 KV). DFlash2 (0.75 GiB) beats built-in MTP (1.72 GiB) by +22% on 16 GB.",
         predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
-        default_predictor_file="predictor_dflash2_k7_qwen4_v3_h8_w1024_base.pt",
+        default_predictor_file="predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt",
         default_accept_head_file="",
     ),
 }
