@@ -15,7 +15,7 @@ Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, 
 ### Headline Results (RTX 4080 16 GB, 64 GB RAM, 100% Lossless)
 
 - **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **103.5 to 121.2 tok/s live agentic decode** (**101.3 tok/s E2E** on Pi Snake in `38.3s`, **2.09x to 2.21x faster decode** / **1.74x to 2.16x faster E2E** vs. FreeToken built-in MTP `k=3` offload) across 3 live OpenCode & Pi coding demos — enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
-- **Qwen4-35B-A3B Pure ML Gain (`v2_h8`, 6,000 traces, `future_steps=8`, identical 3,800-slot cache vs. Plain LRU, 72 untouched requests):** **87.6 tok/s OpenCode (+19.5% agg)**, **76.8 tok/s Pi (+20.7% agg)**, and **108.9 tok/s No-Harness Tier 1 (111.1 med, +21.3% agg)** from pure learned eviction + admission alone (`conf_stop=0`, **zero AL loss**, no acceptance head required).
+- **Qwen4-35B-A3B Pure ML Gain (`v2_h8` / `v3`, identical 3,800-slot cache vs. Plain LRU):** **+19.5% to +21.3%** across untouched OpenCode (`87.6 tok/s`), Pi (`76.8 tok/s`), and No-Harness (`108.9 tok/s`) coding suites, plus **+12.8% to +12.9%** across **278 zero-leakage multi-domain single-turn & multi-turn requests** (peaking at **+23.7% / `157.4 tok/s` med** on unseen competition Math; `0` overlap across `502,740` audited training docs) from pure learned eviction + admission (`conf_stop=0`, **zero AL loss**).
 - **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8 precision):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` faster E2E) across 6 live agentic coding demos (OpenCode & Pi, 24k & 64k, single-turn & 4-turn).
 - **Inkling 2 Mini Pure ML Gain (same engine & VRAM vs. Plain LRU):** **+15.04%** on controlled 64k OpenCode (`[+12.4%, +17.7%]` 95% CI, `33/36` wins) and **+21.7% med / +21.9% tot** on Pi (`pi-adapted` LoRA, `-33.1s` wall).
 - **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, and **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF) on OpenCode (`+41%` to `+45%` over upstream FreeToken DFlash 2).
@@ -59,9 +59,9 @@ Augur trains lightweight neural predictors on your real routing traces to learn 
 
 ```text
 [1. Speculative Draft]          [2. Learned Trace Predictor]          [3. Per-Model Policy Toggle]
-DSpark or DFlash2 drafts 7  --> Scores future expert reuse        --> Qwen4-35B-A3B NVFP4: v2_h8 Eviction + Admit Gate (0 AL loss, Prefetch off)
-tokens + hidden states          (eviction + prefetch) & predicts      Qwen3.6 FP8: Eviction + Prefetch + 3-Way CPU
-                                which draft rows will reject          Inkling 2 Mini: Eviction + Admit Gate + SpecDec++ (Prefetch off)
+DFlash2 or DSpark drafts 7  --> Scores future expert reuse        --> Qwen4-35B-A3B NVFP4: v3 / v2_h8 Eviction + Admit Gate (0 AL loss, Prefetch off)
+tokens + hidden states          (eviction + prefetch) & predicts      Qwen3.6 FP8: v13 Eviction + Prefetch + 3-Way CPU
+                                which draft rows will reject          Inkling 2 Mini: v17 Eviction + Admit Gate + SpecDec++ (Prefetch off)
 ```
 
 ---
@@ -94,7 +94,36 @@ Zero overlap with the 6,000 training traces or `dev16` selection; identical VRAM
 | **Pi Agent** | 66.97 / 63.59 | 85.60 / 76.14 (`+18.7%`) | 79.79 / 76.45 (`+16.5%`) | **83.23 med / 76.76 tot** (**+20.7%** agg vs LRU) |
 | **No-Harness Tier 1** | 91.68 / 89.80 | 105.58 / 104.86 (`+17.4%`) | 108.60 / 105.12 (`+16.0%`) | **111.11 med / 108.89 tot** (**+21.3%** agg vs LRU) |
 
-Full Qwen4 ablations (9-arm factorial decomposition, 6k-trace `h=8` vs `h=3` study, gated-prefetch negative result, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
+#### Generalization Beyond Coding: 278-Request Zero-Leakage Multi-Domain & Multi-Turn Suite (Identical 3,800 Slots)
+
+To check whether Augur's predictor only memorizes coding traces or genuinely generalizes to everyday prompts, we built a **200-request non-coding suite** covering Math (`MATH-500` + `GSM8K` test), Open Questions (`WildBench v2`), Science/STEM (`MMLU-Pro`), Humanities & Logic (`MMLU-Pro` + `WildBench`), Writing & Editing (`WildBench` + `IFEval`), live 2-turn chat (`MT-Bench`, 7 non-coding categories with live KV reuse), and deep 3-to-9-turn conversations (`WildBench`), and ran it alongside our `78` coding/long-build requests (`278` paired requests total, `~90.7k` tokens per arm).
+
+- **Zero training leakage:** Every candidate prompt was scanned against **`502,740` training and local documents** (`100%` of MetaMathQA, Alpaca, Dolly-15k, and SWE-bench, plus CodeFeedback and all local prompt files). `16` overlapping items were caught and dropped before sampling (including an exact `MATH-500` leak into MetaMathQA), leaving **`0` exact or substring matches** and max 5-gram overlap `0.235`.
+- **Same-session hardware control:** Plain LRU, `v2_h8` (`6k` traces, width `512`), and `v3_h8_w1024` (`9k` traces including long `1,024`-token + 4-turn runs, width `1024`) ran sequentially in one idle session (`1.70` to `1.76 GiB` free VRAM after CUDA graphs, identical prefill TTFT `2.14` to `2.22s`, `0` errors, `--moe-cache-size 3800`, `hybrid f=2`, `temperature=0.0`, `conf_stop=0`, `PREFETCH=0`).
+- **How to read `dc/step`:** `dc/step` is **demand copies per speculative verify step** (how many missed experts had to be copied over PCIe from host RAM into GPU VRAM on each 8-token verify step across all 40 MoE layers, max `80`). Lower `dc/step` means fewer PCIe transfers and less cache churn, and it is **hardware-invariant** (immune to host CPU clock drift).
+
+| Category / Workload (`n` reqs) | Plain LRU *(med / tot)* | Augur `v2_h8` *(med / tot)* | Augur `v3_h8_w1024` *(med / tot)* | `v2_h8` vs. LRU *[95% CI]* | `v3_h8_w1024` vs. LRU *[95% CI]* |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Math** (`20`, `MATH-500` + `GSM8K` test) | 125.4 / 121.0 tok/s | 151.1 / 142.3 tok/s | **157.4 / 150.1 tok/s** | +18.3% `[+13.9, +23.1]` (19/20) | **+23.7%** `[+20.9, +27.0]` (**20/20**) |
+| **Open Questions** (`20`, `WildBench` Info/Advice/Brainstorm) | 69.4 / 67.6 tok/s | 75.5 / 75.1 tok/s | **79.8 / 77.6 tok/s** | +12.2% `[+9.0, +15.6]` (20/20) | **+14.3%** `[+9.3, +19.2]` (17/20) |
+| **Science / STEM** (`20`, `MMLU-Pro` Phys/Chem/Bio/Eng/Health) | 96.6 / 91.0 tok/s | 106.0 / 100.3 tok/s | **104.5 / 103.0 tok/s** | +9.3% `[+4.2, +14.4]` (17/20) | **+13.3%** `[+7.6, +18.8]` (18/20) |
+| **Humanities & Logic** (`20`, `MMLU-Pro` + `WildBench` Reason/Plan) | 69.9 / 70.1 tok/s | 79.4 / 78.3 tok/s | **81.0 / 78.8 tok/s** | +10.1% `[+5.0, +15.1]` (16/20) | **+11.5%** `[+5.5, +16.8]` (19/20) |
+| **Writing & Editing** (`20`, `WildBench` + `IFEval` non-coding) | 72.7 / 72.4 tok/s | **81.6 / 79.5 tok/s** | 78.5 / 77.4 tok/s | **+11.4%** `[+5.6, +17.1]` (17/20) | +8.1% `[+2.4, +14.0]` (15/20) |
+| **All Diverse Single-Turn (`100`)** | 76.9 / 80.0 tok/s | 85.8 / 89.1 tok/s | **86.5 / 90.5 tok/s** | +12.8% `[+10.6, +15.2]` (89/100) | **+15.2%** `[+12.6, +17.7]` (**89/100**) |
+| **MT-Bench Live 2-Turn (`70`, 7 non-coding cats)** | 78.7 / 75.9 tok/s | **87.1 / 85.0 tok/s** | 81.7 / 81.8 tok/s | **+11.6%** `[+8.7, +14.6]` (57/70) | +7.6% `[+4.7, +10.7]` (51/70) |
+| &nbsp;&nbsp;↳ *Turn 1 (`35`) → Turn 2 (`35`, live KV reuse)* | 76.5 → 75.3 tok/s | **84.8 → 85.1 tok/s** | 81.6 → 81.9 tok/s | **+10.3% → +13.0%** | **+6.3% → +9.1%** |
+| **WildBench Deep Multi-Turn (`30`, 3 to 9 turns)** | 71.8 / 72.2 tok/s | **79.1 / 78.4 tok/s** | 73.4 / 75.5 tok/s | **+9.1%** `[+4.8, +13.6]` (24/30) | +5.6% `[+0.8, +10.5]` (19/30) |
+| **Coding & Long 1,024-tok Builds (`78`)** | 75.9 / 77.0 tok/s | 89.4 / 88.4 tok/s | **89.5 / 90.0 tok/s** | +15.0% `[+11.9, +18.1]` (72/78) | **+17.5%** `[+14.3, +20.8]` (71/78) |
+| **Grand Total (`278` paired reqs, ~90.7k tok/arm)** | 76.0 / 77.2 tok/s | 85.4 / 86.3 tok/s | **84.8 / 85.8 tok/s** | +12.8% `[+11.2, +14.3]` (242/278) | **+12.9%** `[+11.2, +14.6]` (230/278) |
+
+**What we learned from comparing `v2_h8`, `v3_h8_w1024`, and `v3_h8_w512`:**
+
+1. **Every non-coding domain improved:** `100%` of categories beat Plain LRU with strictly positive 95% confidence intervals, peaking at **+23.7% (`20/20` wins, `157.4 tok/s` med)** on unseen Math.
+2. **Multi-turn gains grow on Turn 2:** On live 2-turn MT-Bench, speedups rose by ~2.7 percentage points from Turn 1 to Turn 2 (`+10.3% → +13.0%` for `v2_h8`, `+6.3% → +9.1%` for `v3_h8_w1024`) because learned eviction preserves warm topic experts across prefill instead of flushing them like LRU.
+3. **Why `v3_h8_w1024` vs. `v2_h8` split between coding and short chat:** `v3_h8_w1024` cut cache misses (`dc/step`) below `v2_h8` on **9 of 11** live buckets (and swept all `3/3` live demos in the same session: `105.7 / 112.8 / 105.0 tok/s` vs `v2_h8` `103.6 / 111.7 / 94.0` and LRU `98.1 / 93.4 / 82.2`), winning clearly on coding (`+17.5%`, long 1,024-tok builds `+18.7%`) and single-turn diverse (`+15.2%`). On short non-coding multi-turn chat where misses are already low (`~44 dc/step`), `w=1024`'s wider MLP (`~4x` more FLOPs/step than `w=512`) costs slightly more per step than the `~0.7 dc/step` it saves.
+4. **Follow-up test with `v3_h8_w512` (same 9k traces, fast `w=512` MLP):** To test removing that `w=1024` compute tax, we also evaluated `v3_h8_w512` across the exact same `278` requests + `3` live demos. On the hardware-invariant `dc/step` metric, **`v3_h8_w512` beat `v2_h8` on 8/11 buckets and even beat `v3_h8_w1024` on 6/11 buckets** (`64.7` OpenCode, `62.8` Pi, `56.7` No-Harness, `54.7` Science/STEM, `48.0` Humanities, `47.1` Writing; plus `63.4 dc/step` on Pi Snake), achieving `90.7 med / 90.2 tot tok/s` overall (`116.9 / 116.1 / 109.0 tok/s` across the 3 live demos). *(Honesty note: `v3_h8_w512` ran in a separate daytime session where host prefill TTFT was ~11% faster at `1.91s` vs `2.14` to `2.22s` overnight, so we report its cross-session `tok/s` separately rather than mixing it into the strictly same-session paired CIs above.)*
+
+All three pretrained Qwen4 checkpoints (`v3_h8_w1024_base.pt`, `v3_h8_w512_base.pt`, `v2_h8_base.pt`) are hosted on [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) and auto-download via `FREETOKEN_SPEC_PREDICTOR=auto`. Full Qwen4 ablations (9-arm factorial decomposition, 6k-trace `h=8` vs `h=3` study, gated-prefetch negative result, and exact serve flags) are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
 
 ### B. Inkling 2 Mini: 6 Live Coding Demos vs. Strata 0.1.72 SQ-20
 
