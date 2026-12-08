@@ -5,6 +5,7 @@ import importlib
 import os
 import pathlib
 import re
+import sys
 from functools import cache
 from typing import TYPE_CHECKING, Iterator, List, NamedTuple, Tuple, TypeAlias, Union
 
@@ -19,10 +20,46 @@ DISABLE_KERNEL_CACHE_VERSION_CHECK_ENV = "FREETOKEN_DISABLE_KERNEL_CACHE_VERSION
 DISABLE_JIT_ENV = "FREETOKEN_DISABLE_JIT"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 DEFAULT_INCLUDE = [str(KERNEL_PATH / "include")]
-DEFAULT_CFLAGS = ["-std=c++20", "-O3"]
+DEFAULT_CFLAGS = ["/std:c++20", "/O2", "/utf-8"] if sys.platform == "win32" else ["-std=c++20", "-O3"]
 DEFAULT_CUDA_CFLAGS = ["-std=c++20", "-O3", "--expt-relaxed-constexpr"]
 DEFAULT_HIP_CFLAGS = ["-std=c++20", "-O3"]
 DEFAULT_LDFLAGS = []
+
+
+def _patch_tvm_ffi_windows() -> None:
+    """Fix apache-tvm-ffi<=0.1.13 Windows nvcc `-Xcompiler /std:c++17 /O2` quoting bug."""
+    if sys.platform != "win32":
+        return
+    import tvm_ffi.cpp.extension as _ext
+
+    if getattr(_ext, "_freetoken_win_patched", False):
+        return
+    _orig = _ext._generate_ninja_build
+
+    def _wrapped(*args, **kwargs):
+        out = _orig(*args, **kwargs)
+        out = out.replace("-Xcompiler /std:c++17 /O2", "-Xcompiler /std:c++20,/O2,/MD,/utf-8")
+        return out
+
+    _ext._generate_ninja_build = _wrapped
+    _ext._freetoken_win_patched = True
+
+
+@cache
+def _win_cuda_link_flags() -> List[str]:
+    if sys.platform != "win32":
+        return []
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    ch = os.getenv("CUDA_HOME") or CUDA_HOME
+    if not ch:
+        return []
+    p = pathlib.Path(ch)
+    for sub in ("lib/x64", "lib"):
+        d = p / sub
+        if (d / "cudart.lib").exists():
+            return [f"/LIBPATH:{d}", "cudart.lib"]
+    return []
 
 
 CUDA_ARCH_LIST_ENV = "TVM_FFI_CUDA_ARCH_LIST"
@@ -87,7 +124,12 @@ def _cuda_cflags(extra: List[str], arch_list: List[str]) -> List[str]:
             return int(major) * 100 + int(minor)
 
         cc = max(arch_list, key=_rank).rstrip("a").replace(".", "")
-        flags = flags + [f"-gencode=arch=compute_{cc},code=compute_{cc}"]
+        if sys.platform == "win32":
+            # tvm_ffi skips _get_cuda_target() on Windows; emit native SASS (sm_XX) directly
+            # so kernels load without PTX toolchain mismatch against older display drivers.
+            flags = flags + [f"-gencode=arch=compute_{cc},code=sm_{cc}"]
+        else:
+            flags = flags + [f"-gencode=arch=compute_{cc},code=compute_{cc}"]
     return flags
 
 
@@ -250,22 +292,44 @@ def _kernel_cache_dir() -> pathlib.Path | None:
 
 
 def _load_prebuilt(name: str) -> Module | None:
-    cache_dir = _kernel_cache_dir()
+    disable_jit = _env_enabled(DISABLE_JIT_ENV)
+    try:
+        cache_dir = _kernel_cache_dir()
+    except RuntimeError as exc:
+        if disable_jit:
+            raise
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Prebuilt kernel cache unavailable (%s); falling back to JIT compilation for %r", exc, name
+        )
+        return None
     if cache_dir is None:
-        if _env_enabled(DISABLE_JIT_ENV):
+        if disable_jit:
             raise RuntimeError(
                 "JIT compilation is disabled by FREETOKEN_DISABLE_JIT, "
                 f"but no prebuilt kernel cache is configured for {name!r}"
             )
         return None
 
-    so_path = cache_dir / name / f"{name}.so"
+    so_ext = ".pyd" if sys.platform == "win32" else ".so"
+    so_path = cache_dir / name / f"{name}{so_ext}"
     if so_path.exists():
         import tvm_ffi
 
-        return tvm_ffi.load_module(str(so_path))
+        try:
+            return tvm_ffi.load_module(str(so_path))
+        except Exception as exc:
+            if disable_jit:
+                raise
+            import logging
 
-    if _env_enabled(DISABLE_JIT_ENV):
+            logging.getLogger(__name__).warning(
+                "Failed to load prebuilt kernel %s (%s); falling back to JIT compilation", so_path, exc
+            )
+            return None
+
+    if disable_jit:
         raise RuntimeError(
             "JIT compilation is disabled by FREETOKEN_DISABLE_JIT, "
             f"but prebuilt kernel {name!r} was not found at {so_path}"
@@ -379,6 +443,8 @@ def load_jit(
 
     from tvm_ffi.cpp import load_inline
 
+    _patch_tvm_ffi_windows()
+
     cpp_files = cpp_files or []
     cuda_files = cuda_files or []
     cpp_wrappers = cpp_wrappers or []
@@ -390,12 +456,12 @@ def load_jit(
 
     # include cpp files
     cpp_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cpp_files]
-    cpp_sources = [f'#include "{path}"' for path in cpp_paths]
+    cpp_sources = [f'#include "{path.as_posix()}"' for path in cpp_paths]
     cpp_sources += [_make_wrapper(tup) for tup in cpp_wrappers]
 
     # include cuda files
     cuda_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cuda_files]
-    cuda_sources = [f'#include "{path}"' for path in cuda_paths]
+    cuda_sources = [f'#include "{path.as_posix()}"' for path in cuda_paths]
     cuda_sources += [_make_wrapper(tup) for tup in cuda_wrappers]
 
     if is_rocm:
@@ -404,7 +470,7 @@ def load_jit(
         arch_list_env = ROCM_ARCH_LIST_ENV
     else:
         cuda_cflags = _cuda_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = []
+        runtime_ldflags = _win_cuda_link_flags()
         arch_list_env = CUDA_ARCH_LIST_ENV
 
     with _pin_tvm_ffi_arch_ctx(arch_list, arch_list_env):

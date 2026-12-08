@@ -3,6 +3,10 @@
 #include <freetoken/hip_compat.h>
 #include <freetoken/utils.h>
 
+#if defined(_WIN32) && !defined(__always_inline)
+#define __always_inline __forceinline__
+#endif
+
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/extra/c_env_api.h>
 

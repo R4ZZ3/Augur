@@ -56,7 +56,7 @@ def _decode_mxfp8_moe_kernel(
     w_ptr,        # [S, N, K] e4m3 (uint8 view before sm_89)
     s_ptr,        # [S, N, K // 32] uint8
     c_ptr,        # [M, TOP_K, N] output
-    topk_weights_ptr, topk_ids_ptr,
+    topk_weights_ptr, topk_ids_ptr, route_mask_ptr,
     total_routes, N, K,
     stride_am, stride_ak,
     stride_we, stride_wn, stride_wk,
@@ -65,6 +65,7 @@ def _decode_mxfp8_moe_kernel(
     stride_twm, stride_twk, stride_tidm, stride_tidk,
     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     TOP_K: tl.constexpr, A_ROW_IS_ROUTE: tl.constexpr, MUL_ROUTED_WEIGHT: tl.constexpr,
+    MASK_MODE: tl.constexpr,
     compute_type: tl.constexpr,
 ):
     KG: tl.constexpr = BLOCK_K // 32
@@ -80,8 +81,17 @@ def _decode_mxfp8_moe_kernel(
     c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
     if slot < 0:
         # Both GEMMs must clear inactive routes before activation/reduction, including graph replay.
-        tl.store(c_ptrs, 0, mask=(route_id < total_routes) & n_mask)
+        if MASK_MODE != 2:
+            tl.store(c_ptrs, 0, mask=(route_id < total_routes) & n_mask)
         return
+    if MASK_MODE == 1:
+        is_res = tl.load(route_mask_ptr + route_id, mask=route_id < total_routes, other=0)
+        if is_res == 0:
+            return
+    elif MASK_MODE == 2:
+        is_res = tl.load(route_mask_ptr + route_id, mask=route_id < total_routes, other=1)
+        if is_res != 0:
+            return
     a_row = route_id if A_ROW_IS_ROUTE else token_id
     a_base = a_ptr + a_row * stride_am
     w_slot = w_ptr + slot * stride_we
@@ -117,15 +127,18 @@ def _decode_mxfp8_moe_kernel(
     tl.store(c_ptrs, acc.to(compute_type), mask=(route_id < total_routes) & n_mask)
 
 
-def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is_route):
+def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is_route, route_mask=None, mask_mode: int = 0):
     M, top_k = topk_ids.shape
     N, K = w.shape[1], w.shape[2]
     total_routes = M * top_k
     w = e4m3_kernel_view(w)
+    if route_mask is None:
+        route_mask = topk_ids
+        mask_mode = 0
     BLOCK_N = 16
     grid = (total_routes, triton.cdiv(N, BLOCK_N))
     _decode_mxfp8_moe_kernel[grid](
-        a, w, s, c, topk_weights, topk_ids, total_routes, N, K,
+        a, w, s, c, topk_weights, topk_ids, route_mask, total_routes, N, K,
         a.stride(0), a.stride(1),
         w.stride(0), w.stride(1), w.stride(2),
         s.stride(0), s.stride(1), s.stride(2),
@@ -133,6 +146,7 @@ def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is
         topk_weights.stride(0), topk_weights.stride(1), topk_ids.stride(0), topk_ids.stride(1),
         BLOCK_N=BLOCK_N, BLOCK_K=128, TOP_K=top_k,
         A_ROW_IS_ROUTE=a_row_is_route, MUL_ROUTED_WEIGHT=mul_routed_weight,
+        MASK_MODE=mask_mode,
         compute_type=_TL.get(c.dtype, tl.bfloat16), num_warps=4,
     )
 
@@ -157,6 +171,44 @@ def fused_experts_decode_mxfp8(
     gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
     ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
     _decode_gemm(ic2, down, down_scale, ic3, topk_weights, topk_ids, True, True)
+    out = torch.empty_like(hidden_states)
+    moe_sum_reduce_triton(ic3, out)
+    return out
+
+
+def fused_experts_decode_mxfp8_split(
+    hidden_states, gate_up, gate_up_scale, down, down_scale,
+    topk_weights, topk_ids, resident_mask, begin_copy_fn,
+    activation="silu", act_alpha=1.0, act_limit=float("inf"),
+) -> torch.Tensor:
+    """Bit-exact 2-pass MXFP8 decode overlapping Pass-1 resident GEMMs with PCIe copy."""
+    from freetoken.kernel import moe_sum_reduce_triton
+    from freetoken.layers import gated_act_and_mul
+
+    M, H = hidden_states.shape
+    top_k = topk_ids.shape[1]
+    two_i = gate_up.shape[1]
+    inter = two_i // 2
+    dev, dt = hidden_states.device, hidden_states.dtype
+
+    ic1 = torch.empty((M, top_k, two_i), device=dev, dtype=dt)
+    ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
+    ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
+    mask_flat = resident_mask.reshape(-1)
+
+    # Pass 1: resident routes only (concurrent with PCIe copy + CPU lane)
+    _decode_gemm(hidden_states, gate_up, gate_up_scale, ic1, topk_weights, topk_ids, False, False, route_mask=mask_flat, mask_mode=1)
+    gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
+    _decode_gemm(ic2, down, down_scale, ic3, topk_weights, topk_ids, True, True, route_mask=mask_flat, mask_mode=1)
+
+    # Wait for PCIe fetched slots
+    begin_copy_fn()
+
+    # Pass 2: fetched routes only
+    _decode_gemm(hidden_states, gate_up, gate_up_scale, ic1, topk_weights, topk_ids, False, False, route_mask=mask_flat, mask_mode=2)
+    gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
+    _decode_gemm(ic2, down, down_scale, ic3, topk_weights, topk_ids, True, True, route_mask=mask_flat, mask_mode=2)
+
     out = torch.empty_like(hidden_states)
     moe_sum_reduce_triton(ic3, out)
     return out

@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""One-command lossless A/B benchmark for Augur (Windows Native, WSL2, and Linux).
+
+Compares Plain LRU (Engine Only) against Augur (Learned Eviction + Track 1 Lossless)
+at matched VRAM / MoE slot budgets on a built-in 12-prompt coding, math, and reasoning
+suite (greedy temperature=0.0, ~5 minutes end-to-end).
+
+Examples:
+    python scripts/bench_ab.py --preset qwen4 --model /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-DFlash
+    python scripts/bench_ab.py --preset inkling2 --model thinkingmachines/Inkling-2-Mini
+    python scripts/bench_ab.py --preset qwen36 --model Qwen/Qwen3.6-35B-A3B-FP8 --draft /path/to/Qwen3.6-DFlash
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import random
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+PROMPTS: list[tuple[str, str, int]] = [
+    ("code_lru", "Write a thread-safe generic LRU cache in Python with O(1) get/put and TTL expiration. Keep it clean and complete.", 384),
+    ("code_sql", "Write a single SQL query using CTEs and window functions to compute a 7-day rolling revenue average and MoM growth per region from an orders(id, region, created_at, amount) table.", 320),
+    ("code_ts", "Implement a TypeScript async rate limiter (token bucket) with burst capacity, AbortSignal support, and zero external dependencies.", 384),
+    ("code_rust", "Write a Rust function that parses a CSV line handling quoted fields, escaped quotes, and embedded commas without external crates.", 384),
+    ("code_debug", "Explain why an async Python worker pool sharing a single aiohttp session can deadlock on shutdown if tasks are cancelled mid-await, and show the exact fix using asyncio.TaskGroup.", 320),
+    ("code_algo", "Implement Dijkstra's shortest path algorithm in C++20 using std::priority_queue with path reconstruction and unreachable node handling.", 384),
+    ("math_comb", "How many 5-digit positive integers have strictly increasing digits from left to right? Show the combinatorial proof cleanly.", 256),
+    ("math_prob", "Two fair dice are rolled repeatedly until the sum is either 7 or 9. What is the exact probability that a sum of 9 appears before a sum of 7? Derive step by step.", 256),
+    ("math_nt", "Find the remainder when 3^2026 is divided by 17. Show each step using Fermat's Little Theorem.", 256),
+    ("math_geo", "A right triangle has legs of length 9 and 12. Find the exact radius of its inscribed circle and circumscribed circle.", 256),
+    ("sys_arch", "Compare ring-buffer SPSC queues vs lock-free MPSC queues for low-latency telemetry. Cover cache-line false sharing, memory ordering, and backpressure.", 320),
+    ("reason_logic", "Three boxes are labeled Apples, Oranges, and Mixed, and every label is wrong. You may pick one fruit from one box. Which box do you pick from and how do you relabel all three? Prove it.", 256),
+]
+
+OFF_TRACK1_ENV = {
+    "FREETOKEN_SPEC_PREDICTOR": "",
+    "FREETOKEN_SPEC_ACCEPT_HEAD": "",
+    "FREETOKEN_SPEC_PREFETCH": "0",
+    "FREETOKEN_SPEC_EVICT": "0",
+    "FREETOKEN_NVFP4_SKIP_INACTIVE": "0",
+    "FREETOKEN_OVERLAP_RESIDENT": "0",
+    "FREETOKEN_SPEC_ROW_WEIGHT": "0",
+    "FREETOKEN_SPEC_FETCH_SCRATCH": "0",
+    "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "0",
+    "FREETOKEN_SPEC_MAX_FETCH": "0",
+    "FREETOKEN_SPEC_FETCH_FRAC": "0",
+    "FREETOKEN_DFLASH_PRUNE_VOCAB": "0",
+    "FREETOKEN_DFLASH_MLP_FP8": "0",
+    "FREETOKEN_DSPARK_PRUNE_VOCAB": "0",
+    "FREETOKEN_DSPARK_MLP_FP8": "0",
+}
+
+
+def detect_platform() -> str:
+    if sys.platform == "win32":
+        return "Windows Native"
+    if "microsoft" in platform.release().lower():
+        return "WSL2"
+    return "Linux"
+
+
+def query_gpu() -> tuple[str, int, int, str]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,compute_cap", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=10,
+        ).strip().splitlines()[0]
+        name, tot, used, cc = [x.strip() for x in out.split(",")]
+        return name, int(tot), int(used), f"sm_{cc.replace('.', '')}"
+    except Exception:
+        return "Unknown GPU", 0, 0, "sm_??"
+
+
+def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    ratio = args.memory_ratio
+    if ratio is None:
+        if detect_platform() in ("Windows Native", "WSL2"):
+            ratio = 0.84 if gpu_mib and gpu_mib <= 12800 else 0.86
+        else:
+            ratio = 0.88
+
+    common_env: dict[str, str] = {}
+    if args.pin_budget_gb is not None:
+        common_env["FREETOKEN_PIN_BUDGET_GB"] = str(args.pin_budget_gb)
+
+    if args.preset == "qwen4":
+        if not args.draft:
+            raise SystemExit("--preset qwen4 requires --draft <path_or_hf_repo_for_DFlash2>")
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--kv-cache-dtype", "nvfp4", "--qsa-indexer-dtype", "fp8",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--num-pages", str(args.num_pages or 384),
+            "--max-seq-len-override", str(args.max_seq_len or 24576),
+            "--ple-backend", "pinned", "--embed-weights", "host",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-cache-scope", "unified",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "dflash", "--speculative-num-steps", "7",
+            "--speculative-draft-model-path", args.draft,
+        ]
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_NVFP4_SKIP_INACTIVE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_DFLASH_PRUNE_VOCAB": "1",
+            "FREETOKEN_DFLASH_MLP_FP8": "1",
+        }
+    elif args.preset == "inkling2":
+        common_env["FREETOKEN_DSPARK_CUDAGRAPH"] = "1"
+        pages = args.num_pages or (24284 if gpu_mib and gpu_mib <= 12800 else 65536)
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--kv-cache-dtype", "fp8_per_token_head",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--num-pages", str(pages),
+            "--max-seq-len-override", str(args.max_seq_len or pages),
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
+            "--moe-cache-scope", "unified", "--embed-weights", "host",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "dspark", "--speculative-num-steps", "7",
+        ]
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_ACCEPT_HEAD": "auto",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.25",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "2",
+            "FREETOKEN_NVFP4_SKIP_INACTIVE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_DSPARK_PRUNE_VOCAB": "1",
+            "FREETOKEN_DSPARK_MLP_FP8": "1",
+        }
+    else:  # qwen36
+        if not args.draft:
+            raise SystemExit("--preset qwen36 requires --draft <path_or_hf_repo_for_DFlash2>")
+        pages = args.num_pages or (16384 if gpu_mib and gpu_mib <= 10000 else 24448)
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--num-pages", str(pages),
+            "--max-seq-len-override", str(args.max_seq_len or pages),
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
+            "--moe-cache-scope", "unified", "--embed-weights", "host",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "dflash", "--speculative-num-steps", "7",
+            "--speculative-draft-model-path", args.draft,
+        ]
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREFETCH": "1",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+        }
+    return base_cmd, common_env, augur_env
+
+
+def stream_one(port: int, model_id: str, prompt: str, max_tokens: int) -> dict[str, Any]:
+    body = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    first_t = last_t = None
+    comp = 0
+    chunks: list[str] = []
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            ds = line[5:].strip()
+            if ds == "[DONE]":
+                break
+            obj = json.loads(ds)
+            now = time.perf_counter()
+            u = obj.get("usage") or {}
+            if u.get("completion_tokens") is not None:
+                comp = int(u["completion_tokens"])
+            ch = obj.get("choices") or []
+            if ch:
+                d = ch[0].get("delta") or {}
+                txt = d.get("content") or d.get("reasoning_content") or ""
+                if txt:
+                    if first_t is None:
+                        first_t = now
+                    last_t = now
+                    chunks.append(txt)
+    wall = time.perf_counter() - t0
+    dec = (last_t - first_t) if (first_t and last_t and last_t > first_t) else max(wall, 1e-3)
+    ttft = (first_t - t0) if first_t else wall
+    return {
+        "tokens": comp,
+        "dec_s": dec,
+        "wall_s": wall,
+        "ttft_s": ttft,
+        "decode_tps": comp / max(dec, 1e-6),
+        "head": "".join(chunks)[:120],
+    }
+
+
+def stop_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            proc.terminate()
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=20)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    time.sleep(3)
+
+
+def run_arm(name: str, cmd: list[str], port: int, env_extra: dict[str, str], log_path: Path, prompts: list[tuple[str, str, int]]) -> dict[str, Any]:
+    full_cmd = [c.format(port=port) for c in cmd]
+    env = {**os.environ, **env_extra}
+    print(f"\n=== [{name}] starting on port {port} ===", flush=True)
+    t_boot = time.perf_counter()
+    popen_kw: dict[str, Any] = {"env": env, "stderr": subprocess.STDOUT}
+    if sys.platform != "win32":
+        popen_kw["start_new_session"] = True
+    with log_path.open("w", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(full_cmd, stdout=log, **popen_kw)
+        try:
+            deadline = time.monotonic() + 600
+            ready = False
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as r:
+                        if json.loads(r.read()).get("status") in ("ok", "healthy", "ready"):
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(2)
+            if not ready:
+                tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+                raise RuntimeError(f"{name} failed to start (rc={proc.poll()}):\n{tail}")
+            boot_s = round(time.perf_counter() - t_boot, 1)
+            log_txt = log_path.read_text(encoding="utf-8", errors="replace")
+            m_slots = re.search(r"resolved moe_cache_size=(\d+)", log_txt)
+            m_fixed = re.search(r"moe_cache_size=(\d+)", log_txt)
+            slots = int(m_slots.group(1)) if m_slots else (int(m_fixed.group(1)) if m_fixed else 0)
+            _, _, vram_used, _ = query_gpu()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
+                model_id = json.loads(r.read())["data"][0]["id"]
+            # Warmup (excluded from timing)
+            stream_one(port, model_id, "Say ok.", 8)
+            rows = []
+            for i, (pid, text, max_tok) in enumerate(prompts, 1):
+                r = stream_one(port, model_id, text, max_tok)
+                r["id"] = pid
+                rows.append(r)
+                print(f"  [{name}] {i:2d}/{len(prompts)} {pid:12s}: {r['decode_tps']:6.1f} tok/s (ttft {r['ttft_s']:.2f}s, {r['tokens']} tok)", flush=True)
+            tot_tok = sum(r["tokens"] for r in rows)
+            tot_dec = sum(r["dec_s"] for r in rows)
+            tot_wall = sum(r["wall_s"] for r in rows)
+            return {
+                "arm": name,
+                "boot_s": boot_s,
+                "slots": slots,
+                "vram_mib": vram_used,
+                "med_decode_tps": round(statistics.median(r["decode_tps"] for r in rows), 2),
+                "tot_decode_tps": round(tot_tok / max(tot_dec, 1e-6), 2),
+                "e2e_tps": round(tot_tok / max(tot_wall, 1e-6), 2),
+                "wall_s": round(tot_wall, 1),
+                "med_ttft_s": round(statistics.median(r["ttft_s"] for r in rows), 3),
+                "rows": rows,
+            }
+        finally:
+            stop_proc(proc)
+
+
+def paired_ci(rows_b: list[dict[str, Any]], rows_a: list[dict[str, Any]], n_boot: int = 4000) -> dict[str, Any]:
+    ma = {r["id"]: r for r in rows_a}
+    ratios, wins, exact = [], 0, 0
+    for rb in rows_b:
+        ra = ma.get(rb["id"])
+        if not ra or ra["decode_tps"] <= 0 or rb["decode_tps"] <= 0:
+            continue
+        ratios.append(rb["decode_tps"] / ra["decode_tps"])
+        if rb["decode_tps"] > ra["decode_tps"]:
+            wins += 1
+        if ra["head"] and rb["head"] == ra["head"]:
+            exact += 1
+    rng = random.Random(42)
+    n = len(ratios)
+    boots = sorted(((sum(ratios[rng.randrange(n)] for _ in range(n)) / n) - 1.0) * 100.0 for _ in range(n_boot))
+    return {
+        "delta_pct": round(((sum(ratios) / n) - 1.0) * 100.0, 2),
+        "ci95": [round(boots[int(0.025 * n_boot)], 2), round(boots[int(0.975 * n_boot)], 2)],
+        "wins": f"{wins}/{n}",
+        "exact_head": f"{exact}/{n}",
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="One-command Augur lossless A/B benchmark (Plain LRU vs. Augur).")
+    ap.add_argument("--preset", choices=("qwen4", "inkling2", "qwen36"), required=True)
+    ap.add_argument("--model", required=True, help="Local checkpoint path or Hugging Face repo ID")
+    ap.add_argument("--draft", default=None, help="DFlash2 draft path/repo (required for qwen4 and qwen36)")
+    ap.add_argument("--predictor", default="auto", help="Predictor checkpoint path or 'auto' (default: auto)")
+    ap.add_argument("--slots", type=int, default=0, help="Pin explicit MoE cache slots (0 = auto-size Arm A and match Arm B)")
+    ap.add_argument("--auto-slots-b", action="store_true", help="Let Arm B also use --moe-cache-auto (captures Track 1 freed VRAM)")
+    ap.add_argument("--memory-ratio", type=float, default=None, help="Override --memory-ratio")
+    ap.add_argument("--num-pages", type=int, default=None)
+    ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--pin-budget-gb", type=float, default=None)
+    ap.add_argument("--num-prompts", type=int, default=len(PROMPTS), help="Number of built-in prompts to run (1..12)")
+    ap.add_argument("--port", type=int, default=30850)
+    ap.add_argument("--out-dir", type=Path, default=Path("bench_ab_results"))
+    args = ap.parse_args()
+
+    gpu_name, gpu_tot, _, sm = query_gpu()
+    plat = detect_platform()
+    print(f"[Augur A/B] {gpu_name} ({gpu_tot} MiB, {sm}) | {plat} | preset={args.preset}", flush=True)
+    base_cmd, common_env, augur_env = build_preset(args, gpu_tot)
+    prompts = PROMPTS[: max(1, min(args.num_prompts, len(PROMPTS)))]
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd_a = base_cmd + (["--moe-cache-size", str(args.slots)] if args.slots > 0 else ["--moe-cache-auto"])
+    arm_a = run_arm("plain_lru", cmd_a, args.port, {**common_env, **OFF_TRACK1_ENV}, args.out_dir / "arm_a_lru.log", prompts)
+
+    matched_slots = args.slots if args.slots > 0 else arm_a["slots"]
+    if args.auto_slots_b or matched_slots <= 0:
+        cmd_b = base_cmd + ["--moe-cache-auto"]
+    else:
+        cmd_b = base_cmd + ["--moe-cache-size", str(matched_slots)]
+    arm_b = run_arm("augur_track1", cmd_b, args.port + 10, {**common_env, **augur_env}, args.out_dir / "arm_b_augur.log", prompts)
+
+    ci = paired_ci(arm_b["rows"], arm_a["rows"])
+    summary = {"platform": plat, "gpu": gpu_name, "gpu_mib": gpu_tot, "sm": sm, "preset": args.preset, "arm_a": arm_a, "arm_b": arm_b, "paired": ci}
+    out_json = args.out_dir / f"bench_ab_{args.preset}.json"
+    out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print("\n### Augur Local Benchmark Result")
+    print(f"- **GPU / OS:** {gpu_name} ({gpu_tot / 1024:.1f} GB, {sm}) | {plat}")
+    print(f"- **Model:** `{args.model}` | Workload: {len(prompts)} prompts, greedy `temperature=0.0`")
+    print()
+    print("| Arm | Slots | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Delta vs. LRU |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+    print(f"| Plain LRU (Engine Only) | {arm_a['slots']} | {arm_a['vram_mib']} | {arm_a['med_decode_tps']} | {arm_a['tot_decode_tps']} | {arm_a['e2e_tps']} | {arm_a['wall_s']} | baseline |")
+    print(f"| **Augur Track 1 (Lossless)** | {arm_b['slots']} | {arm_b['vram_mib']} | **{arm_b['med_decode_tps']}** | **{arm_b['tot_decode_tps']}** | **{arm_b['e2e_tps']}** | **{arm_b['wall_s']}** | **{ci['delta_pct']:+.2f}%** `[{ci['ci95'][0]:+.2f}, {ci['ci95'][1]:+.2f}]` ({ci['wins']} wins) |")
+    print(f"\nSaved JSON -> {out_json}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

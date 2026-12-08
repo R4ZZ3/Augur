@@ -22,6 +22,8 @@ import triton
 import triton.language as tl
 from safetensors import safe_open
 
+from freetoken.kernel.triton.fp8_pertensor_linear import fp8_pertensor_linear
+from freetoken.models.dflash.model import _quantize_fp8_rows
 from freetoken.models.loader import iter_weight_files
 
 _LOG2E = 1.4426950408889634
@@ -271,7 +273,7 @@ def _build_rope(max_pos: int, head_dim: int, theta: float, device: torch.device)
 
 
 class _DSparkLayer:
-    def __init__(self, weights: dict[str, torch.Tensor], idx: int, cfg: Inkling2DSparkConfig) -> None:
+    def __init__(self, weights: dict[str, torch.Tensor], idx: int, cfg: Inkling2DSparkConfig, *, mlp_fp8: bool = False) -> None:
         p = f"layers.{idx}."
         self.is_local = idx in cfg.local_layer_ids
         self.window = cfg.sliding_window_size
@@ -279,6 +281,7 @@ class _DSparkLayer:
         self.num_heads = cfg.num_heads
         self.num_kv_heads = cfg.num_kv_heads
         self.head_dim = cfg.head_dim
+        self.mlp_fp8 = mlp_fp8
         self.dflare_norm = weights[p + "dflare_norm.weight"]
         self.input_ln = weights[p + "input_layernorm.weight"]
         self.post_ln = weights[p + "post_attention_layernorm.weight"]
@@ -291,11 +294,31 @@ class _DSparkLayer:
         self.q_norm = weights[p + "self_attn.q_norm.weight"]
         self.k_norm = weights[p + "self_attn.k_norm.weight"]
         self.k_norm_ctx = weights[p + "self_attn.k_norm_ctx.weight"]
-        self.gate_proj = weights[p + "mlp.gate_proj.weight"]
-        self.up_proj = weights[p + "mlp.up_proj.weight"]
-        self.down_proj = weights[p + "mlp.down_proj.weight"]
+        if mlp_fp8:
+            self.gate_proj, self.gate_scale = _quantize_fp8_rows(weights.pop(p + "mlp.gate_proj.weight"))
+            self.up_proj, self.up_scale = _quantize_fp8_rows(weights.pop(p + "mlp.up_proj.weight"))
+            self.down_proj, self.down_scale = _quantize_fp8_rows(weights.pop(p + "mlp.down_proj.weight"))
+            self._mlp_bytes = (
+                self.gate_proj.nbytes + self.gate_scale.nbytes
+                + self.up_proj.nbytes + self.up_scale.nbytes
+                + self.down_proj.nbytes + self.down_scale.nbytes
+            )
+        else:
+            self.gate_proj = weights[p + "mlp.gate_proj.weight"]
+            self.up_proj = weights[p + "mlp.up_proj.weight"]
+            self.down_proj = weights[p + "mlp.down_proj.weight"]
+            self.gate_scale = self.up_scale = self.down_scale = None
+            self._mlp_bytes = 0
         self.splits = 4 if self.is_local else 8
         self._sm_scale = self.head_dim**-0.5
+
+    def _mlp(self, h2: torch.Tensor) -> torch.Tensor:
+        if self.mlp_fp8:
+            g = fp8_pertensor_linear(h2, self.gate_proj, self.gate_scale, None).float()
+            u = fp8_pertensor_linear(h2, self.up_proj, self.up_scale, None).float()
+            return fp8_pertensor_linear((F.silu(g) * u).to(h2.dtype), self.down_proj, self.down_scale, None)
+        mlp = F.silu(F.linear(h2, self.gate_proj).float()) * F.linear(h2, self.up_proj).float()
+        return F.linear(mlp.to(h2.dtype), self.down_proj)
 
     def project_ctx_kv(self, ctx: torch.Tensor, positions: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         k = F.linear(ctx, self.k_proj_ctx).view(-1, self.num_kv_heads, self.head_dim)
@@ -336,8 +359,7 @@ class _DSparkLayer:
         x = x + F.linear(attn_out, self.o_proj)
 
         h2 = _rmsnorm(x, self.post_ln, self.eps)
-        mlp = F.silu(F.linear(h2, self.gate_proj).float()) * F.linear(h2, self.up_proj).float()
-        x = x + F.linear(mlp.to(x.dtype), self.down_proj)
+        x = x + self._mlp(h2)
         return x
 
     def forward_slab(
@@ -385,8 +407,7 @@ class _DSparkLayer:
         x = x + F.linear(attn_out, self.o_proj)
 
         h2 = _rmsnorm(x, self.post_ln, self.eps)
-        mlp = F.silu(F.linear(h2, self.gate_proj).float()) * F.linear(h2, self.up_proj).float()
-        x = x + F.linear(mlp.to(x.dtype), self.down_proj)
+        x = x + self._mlp(h2)
         return x
 
 
@@ -397,7 +418,8 @@ class Inkling2DSparkDraftModel:
         self.config = config
         self.device = device
         self.dtype = dtype
-        self.layers = [_DSparkLayer(weights, i, config) for i in range(config.num_layers)]
+        mlp_fp8 = os.environ.get("FREETOKEN_DSPARK_MLP_FP8", "0") == "1"
+        self.layers = [_DSparkLayer(weights, i, config, mlp_fp8=mlp_fp8) for i in range(config.num_layers)]
         self.norm = weights["norm.weight"]
         self.mask_embed = weights["mask_embed"]
         self.fuse_alpha = torch.softmax(weights["fuse_weight"].float(), dim=-1).contiguous()
@@ -413,7 +435,19 @@ class Inkling2DSparkDraftModel:
         self._lm_head = target_model.lm_head
         self.fold_weight: torch.Tensor | None = None
         self.fold_bias: torch.Tensor | None = None
-        self._fold_markov_head()
+        # Optional pruned 32K+1K FP8 draft vocab head (100% lossless: target verify stays full vocab)
+        self._draft_vocab_ids: torch.Tensor | None = None
+        self._draft_lm_w: torch.Tensor | None = None
+        self._draft_lm_s: torch.Tensor | None = None
+        self._draft_base_count: int = 0
+        self._draft_dyn_cap: int = 0
+        self._draft_dyn_cursor: int = 0
+        self._draft_id_set: set[int] = set()
+        self._draft_dyn_ring: list[int] = []
+        if os.environ.get("FREETOKEN_DSPARK_PRUNE_VOCAB", "0") == "1":
+            self._init_pruned_draft_head()
+        else:
+            self._fold_markov_head()
         # Pre-allocate RoPE up to 32768 so CUDA-graphed draft_one never reallocates cos/sin
         self.cos, self.sin = _build_rope(32768, config.head_dim, config.rope_theta, device)
         self._blk_arange = torch.arange(config.block_size, dtype=torch.int32, device=device)
@@ -424,9 +458,93 @@ class Inkling2DSparkDraftModel:
         self._use_cudagraph = os.environ.get("FREETOKEN_DSPARK_CUDAGRAPH", "1") != "0"
         self._graph_cache: dict[tuple[int, ...], tuple[torch.cuda.CUDAGraph, dict[str, torch.Tensor]]] = {}
         self._meta_cpu = torch.empty((2,), dtype=torch.int32, pin_memory=True)
-        self._bytes = sum(t.nbytes for t in weights.values()) + (
-            (self.fold_weight.nbytes + self.fold_bias.nbytes) if self.fold_weight is not None else 0
-        )
+        extra_bytes = sum(l._mlp_bytes for l in self.layers)
+        if self.fold_weight is not None and self.fold_bias is not None:
+            extra_bytes += self.fold_weight.nbytes + self.fold_bias.nbytes
+        if self._draft_lm_w is not None and self._draft_lm_s is not None:
+            extra_bytes += self._draft_lm_w.nbytes + self._draft_lm_s.nbytes
+        self._bytes = sum(t.nbytes for t in weights.values()) + extra_bytes
+
+    @torch.no_grad()
+    def _init_pruned_draft_head(self) -> None:
+        lm_w = self._lm_head.weight  # [V, H]
+        V_eff = min(int(self.config.unpadded_vocab_size), int(lm_w.shape[0]))
+        base_n = min(int(os.environ.get("FREETOKEN_DSPARK_BASE_VOCAB", "32768")), max(V_eff - 1024, 1024))
+        dyn_n = min(1024, max(V_eff - base_n, 0))
+        vocab_file = Path(__file__).resolve().parents[2] / "spec" / "dspark" / "inkling2_draft_vocab_32k.pt"
+        if vocab_file.exists():
+            raw_ids = [int(i) for i in torch.load(vocab_file, map_location="cpu").tolist() if 0 <= int(i) < V_eff]
+            seen = set(raw_ids)
+            for tid in range(V_eff):
+                if len(raw_ids) >= base_n + dyn_n:
+                    break
+                if tid not in seen:
+                    raw_ids.append(tid)
+                    seen.add(tid)
+            ids_list = raw_ids[: base_n + dyn_n]
+        else:
+            # BPE / o200k-style merge-ordered vocabulary: low token IDs are highest-frequency tokens.
+            ids_list = list(range(base_n + dyn_n))
+        self._draft_base_count = base_n
+        self._draft_dyn_cap = dyn_n
+        self._draft_dyn_cursor = 0
+        self._draft_id_set = set(ids_list)
+        self._draft_dyn_ring = list(ids_list[base_n:])
+        self._draft_vocab_ids = torch.tensor(ids_list, dtype=torch.int64, device=self.device)
+        sub_w = lm_w.index_select(0, self._draft_vocab_ids)
+        self._draft_lm_w, self._draft_lm_s = _quantize_fp8_rows(sub_w)
+        # Fold Markov head ONLY for the 33,792 active draft rows (16.5 MiB vs 98.2 MiB!)
+        proj = self.hidden_out_w.double()
+        bias = self.hidden_out_b.double()
+        n_rows = sub_w.shape[0]
+        r = self.config.markov_rank
+        self.fold_weight = lm_w.new_empty((n_rows, r))
+        self.fold_bias = lm_w.new_empty((n_rows,))
+        for start in range(0, n_rows, 4096):
+            sl = slice(start, min(start + 4096, n_rows))
+            hw = sub_w[sl].double()
+            self.fold_weight[sl].copy_(hw @ proj)
+            self.fold_bias[sl].copy_(hw @ bias)
+
+    @torch.no_grad()
+    def update_draft_context_tokens(self, token_ids: list[int] | tuple[int, ...]) -> None:
+        if self._draft_vocab_ids is None or self._draft_dyn_cap <= 0:
+            return
+        V_eff = min(int(self.config.unpadded_vocab_size), int(self._lm_head.weight.shape[0]))
+        new_ids: list[int] = []
+        id_set = self._draft_id_set
+        for tid in token_ids:
+            it = int(tid)
+            if 0 <= it < V_eff and it not in id_set:
+                new_ids.append(it)
+                id_set.add(it)
+        if not new_ids:
+            return
+        if len(new_ids) > self._draft_dyn_cap:
+            for dropped in new_ids[:-self._draft_dyn_cap]:
+                id_set.discard(dropped)
+            new_ids = new_ids[-self._draft_dyn_cap:]
+        slots: list[int] = []
+        for it in new_ids:
+            pos = self._draft_dyn_cursor
+            old = self._draft_dyn_ring[pos]
+            if old != it:
+                id_set.discard(old)
+            self._draft_dyn_ring[pos] = it
+            slots.append(self._draft_base_count + pos)
+            self._draft_dyn_cursor = (pos + 1) % self._draft_dyn_cap
+        s_idx = torch.tensor(slots, dtype=torch.int64, device=self.device)
+        t_idx = torch.tensor(new_ids, dtype=torch.int64, device=self.device)
+        sub_w = self._lm_head.weight.index_select(0, t_idx)
+        wq, sc = _quantize_fp8_rows(sub_w)
+        assert self._draft_lm_w is not None and self._draft_lm_s is not None
+        assert self.fold_weight is not None and self.fold_bias is not None
+        self._draft_vocab_ids.index_copy_(0, s_idx, t_idx)
+        self._draft_lm_w.view(torch.uint8).index_copy_(0, s_idx, wq.view(torch.uint8))
+        self._draft_lm_s.index_copy_(0, s_idx, sc)
+        hw = sub_w.float()
+        self.fold_weight.index_copy_(0, s_idx, (hw @ self.hidden_out_w.float()).to(self.fold_weight.dtype))
+        self.fold_bias.index_copy_(0, s_idx, (hw @ self.hidden_out_b.float()).to(self.fold_bias.dtype))
 
     @torch.no_grad()
     def _fold_markov_head(self) -> None:
@@ -516,7 +634,12 @@ class Inkling2DSparkDraftModel:
         out_hidden.copy_(hidden)
 
         pred_h = hidden[1:]  # [k, H]
-        base_logits = F.linear(pred_h, self._lm_head.weight)  # [k, V]
+        pruned = self._draft_vocab_ids is not None
+        if pruned:
+            assert self._draft_lm_w is not None and self._draft_lm_s is not None
+            base_logits = fp8_pertensor_linear(pred_h, self._draft_lm_w, self._draft_lm_s, None)  # [k, V_sub]
+        else:
+            base_logits = F.linear(pred_h, self._lm_head.weight)  # [k, V]
 
         f_rnn = self.mix(last_features.view(1, -1), -1, self.markov_dflare_norm)  # [1, H]
         ctx_in = torch.cat([pred_h, f_rnn.expand(k, -1)], dim=-1)  # [k, 2H]
@@ -535,10 +658,13 @@ class Inkling2DSparkDraftModel:
             raw = torch.addmm(rnn_ctx[step : step + 1], rec_in, rnn_w_rec.T, out_dtype=torch.float32)
             _markov_gate_kernel[(1,)](raw, state, new_state, latent, R=r, num_warps=2)
             state, new_state = new_state, state
-            bias = torch.addmm(self.fold_bias, latent, self.fold_weight.T)  # [1, V] bf16
-            raw_logits = (base_logits[step : step + 1] + bias)[:, : cfg.unpadded_vocab_size]
+            bias = torch.addmm(self.fold_bias, latent, self.fold_weight.T)  # [1, V_sub or V] bf16
+            if pruned:
+                raw_logits = base_logits[step : step + 1] + bias
+            else:
+                raw_logits = (base_logits[step : step + 1] + bias)[:, : cfg.unpadded_vocab_size]
             top_vals, top_idx = torch.topk(raw_logits, 16, dim=-1)
-            tok = top_idx[:, 0]
+            tok = self._draft_vocab_ids.index_select(0, top_idx[:, 0]) if pruned else top_idx[:, 0]
             tv = top_vals.float()
             if softcap > 0:
                 tv = torch.tanh(tv / softcap) * softcap
@@ -640,7 +766,12 @@ class Inkling2DSparkDraftModel:
 
         # Base logits for prediction slots 1..k
         pred_h = hidden[1:]  # [k, H]
-        base_logits = F.linear(pred_h, self._lm_head.weight)  # [k, V]
+        pruned = self._draft_vocab_ids is not None
+        if pruned:
+            assert self._draft_lm_w is not None and self._draft_lm_s is not None
+            base_logits = fp8_pertensor_linear(pred_h, self._draft_lm_w, self._draft_lm_s, None)  # [k, V_sub]
+        else:
+            base_logits = F.linear(pred_h, self._lm_head.weight)  # [k, V]
 
         # Markov RNN head
         f_rnn = self.mix(last_features.view(1, -1), -1, self.markov_dflare_norm)  # [1, H]
@@ -663,11 +794,14 @@ class Inkling2DSparkDraftModel:
             raw = torch.addmm(rnn_ctx[step : step + 1], rec_in, rnn_w_rec.T, out_dtype=torch.float32)
             _markov_gate_kernel[(1,)](raw, state, new_state, latent, R=r, num_warps=2)
             state, new_state = new_state, state
-            bias = torch.addmm(self.fold_bias, latent, self.fold_weight.T)  # [1, V] bf16
-            raw_logits = (base_logits[step : step + 1] + bias)[:, : cfg.unpadded_vocab_size]
+            bias = torch.addmm(self.fold_bias, latent, self.fold_weight.T)  # [1, V_sub or V] bf16
+            if pruned:
+                raw_logits = base_logits[step : step + 1] + bias
+            else:
+                raw_logits = (base_logits[step : step + 1] + bias)[:, : cfg.unpadded_vocab_size]
             if greedy:
                 top_vals, top_idx = torch.topk(raw_logits, 16, dim=-1)
-                tok = top_idx[:, 0]
+                tok = self._draft_vocab_ids.index_select(0, top_idx[:, 0]) if pruned else top_idx[:, 0]
                 tv = top_vals.float()
                 if softcap > 0:
                     tv = torch.tanh(tv / softcap) * softcap
@@ -677,8 +811,9 @@ class Inkling2DSparkDraftModel:
                 if softcap > 0:
                     logits = torch.tanh(logits / softcap) * softcap
                 p_dist = torch.softmax(logits / max(temperature, 1e-5), dim=-1)
-                tok = torch.multinomial(p_dist, 1).squeeze(-1)
-                p = p_dist.gather(-1, tok.unsqueeze(-1)).squeeze(-1)
+                idx_s = torch.multinomial(p_dist, 1).squeeze(-1)
+                p = p_dist.gather(-1, idx_s.unsqueeze(-1)).squeeze(-1)
+                tok = self._draft_vocab_ids.index_select(0, idx_s) if pruned else idx_s
             tokens[step] = tok[0]
             probs[step] = p[0]
             prev_tok = tok

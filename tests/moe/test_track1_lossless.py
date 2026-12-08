@@ -145,3 +145,83 @@ def test_dflash_int8_codebooks_and_fp8_pruned_head():
     idx_test = torch.tensor([3, 7], device=dev, dtype=torch.int64)
     wf.view(torch.uint8).index_copy_(0, idx_test, wf[:2].clone().view(torch.uint8))
     assert torch.equal(wf[3].view(torch.uint8), wf[0].view(torch.uint8))
+
+
+def test_mxfp8_split_bit_exact():
+    from freetoken.kernel.triton.mxfp8_moe import (
+        fused_experts_decode_mxfp8,
+        fused_experts_decode_mxfp8_split,
+    )
+
+    torch.manual_seed(2)
+    dev = torch.device("cuda")
+    M, top_k, H, inter, S = 8, 8, 2048, 512, 32
+    x = torch.randn(M, H, device=dev, dtype=torch.bfloat16)
+    gu_w = torch.randn(S, 2 * inter, H, device=dev).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+    gu_s = torch.randint(120, 132, (S, 2 * inter, H // 32), device=dev, dtype=torch.uint8)
+    dn_w = torch.randn(S, H, inter, device=dev).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+    dn_s = torch.randint(120, 132, (S, H, inter // 32), device=dev, dtype=torch.uint8)
+
+    slots = torch.randint(0, S, (M, top_k), device=dev, dtype=torch.int32)
+    weights = torch.softmax(torch.randn(M, top_k, device=dev, dtype=torch.float32), dim=-1)
+    is_cpu = torch.rand(M, top_k, device=dev) < 0.40
+    is_fetched = (~is_cpu) & (torch.rand(M, top_k, device=dev) < 0.20)
+    resident = ((~is_cpu) & (~is_fetched)).reshape(-1).to(torch.int32)
+    slots_neg = torch.where(is_cpu, torch.full_like(slots, -1), slots)
+    weights_gpu = torch.where(is_cpu, torch.zeros_like(weights), weights)
+
+    ref = fused_experts_decode_mxfp8(x, gu_w, gu_s, dn_w, dn_s, weights_gpu, slots_neg)
+    called = [0]
+
+    def _copy():
+        called[0] += 1
+
+    out_split = fused_experts_decode_mxfp8_split(
+        x, gu_w, gu_s, dn_w, dn_s, weights_gpu, slots_neg, resident, _copy,
+    )
+    assert called[0] == 1
+    assert torch.equal(ref, out_split)
+
+
+def test_nvcc_preflight_and_kernel_cache_fallback(monkeypatch):
+    from freetoken.kernel import _toolchain, utils as kutils
+
+    # 1. Missing nvcc raises actionable >= 13.0 message
+    _toolchain.check_nvcc_matches_torch.cache_clear()
+    monkeypatch.delenv(_toolchain.ALLOW_MISMATCH_ENV, raising=False)
+    monkeypatch.setattr(_toolchain, "_is_rocm", lambda: False)
+    monkeypatch.setattr(_toolchain, "torch_cuda_major", lambda: 13)
+    monkeypatch.setattr(_toolchain, "_nvcc_path", lambda: None)
+    with pytest.raises(RuntimeError, match=r"nvcc >= 13\.0"):
+        _toolchain.check_nvcc_matches_torch()
+
+    # 2. CUDA 12 nvcc raises actionable >= 13.0 message
+    _toolchain.check_nvcc_matches_torch.cache_clear()
+    monkeypatch.setattr(_toolchain, "_nvcc_path", lambda: "/usr/bin/nvcc")
+    monkeypatch.setattr(_toolchain, "nvcc_release", lambda _: (12, 4))
+    with pytest.raises(RuntimeError, match=r"nvcc >= 13\.0"):
+        _toolchain.check_nvcc_matches_torch()
+    _toolchain.check_nvcc_matches_torch.cache_clear()
+
+    # 3. Prebuilt kernel cache mismatch falls back to None (JIT) unless DISABLE_JIT=1
+    monkeypatch.delenv(kutils.DISABLE_JIT_ENV, raising=False)
+    monkeypatch.setattr(kutils, "_kernel_cache_dir", lambda: (_ for _ in ()).throw(RuntimeError("version mismatch")))
+    assert kutils._load_prebuilt("dummy_kernel") is None
+
+    monkeypatch.setenv(kutils.DISABLE_JIT_ENV, "1")
+    with pytest.raises(RuntimeError, match="version mismatch"):
+        kutils._load_prebuilt("dummy_kernel")
+
+
+def test_spec_hooks_extra_reserved_bytes(monkeypatch):
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    hooks = SpecRouteHooks(
+        num_layers=4, num_experts=16, stripes=1, top_k=2, rows=8,
+        record_dir=None, predictor_path=None,
+    )
+    monkeypatch.setenv("FREETOKEN_SPEC_FETCH_SCRATCH", "4")
+    assert hooks.extra_reserved_bytes(2 * (1 << 20)) == 8 * (1 << 20)
+    hooks.model = {"dummy": torch.zeros(1)}
+    assert hooks.extra_reserved_bytes(2 * (1 << 20)) == 40 * (1 << 20)
+

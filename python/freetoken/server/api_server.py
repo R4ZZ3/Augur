@@ -1157,4 +1157,11 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         _serve_and_run_shell(host, port, config.api_key)
         return
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
-    uvicorn.run(app, host=host, port=port)
+    import sys
+
+    if sys.platform == "win32":
+        # pyzmq asyncio sockets require add_reader/add_writer, unsupported by Windows ProactorEventLoop.
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, loop="none"))
+        asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        uvicorn.run(app, host=host, port=port)

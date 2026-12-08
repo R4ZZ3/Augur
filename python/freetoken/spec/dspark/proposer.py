@@ -86,6 +86,7 @@ class DSparkProposer(Proposer):
         self._ctx_kv: Dict[int, tuple[list[tuple[torch.Tensor, torch.Tensor]], int]] = {}
         self._last_feat: Dict[int, torch.Tensor] = {}
         self._req_uid: Dict[int, int] = {}
+        self._vocab_synced_len: Dict[int, int] = {}
         # Paged host-RAM DSpark KV store for swa_radix prefix reuse (0 MB GPU VRAM)
         self.page_table: torch.Tensor | None = None
         self._paged_kv_host: torch.Tensor | None = None
@@ -127,6 +128,7 @@ class DSparkProposer(Proposer):
         self._ctx_kv.clear()
         self._last_feat.clear()
         self._req_uid.clear()
+        self._vocab_synced_len.clear()
         if hasattr(self.draft, "_graph_cache"):
             self.draft._graph_cache.clear()
         super().detach(keep_kv=keep_kv)
@@ -135,6 +137,7 @@ class DSparkProposer(Proposer):
         self._ctx_kv.pop(req.table_idx, None)
         self._last_feat.pop(req.table_idx, None)
         self._req_uid.pop(req.table_idx, None)
+        self._vocab_synced_len.pop(req.table_idx, None)
 
     def _ensure_slab(self, row: int, needed: int, keep_len: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
         prev = self._ctx_kv.get(row)
@@ -215,9 +218,15 @@ class DSparkProposer(Proposer):
             uid = req.uid
             if self._req_uid.get(row) != uid:
                 self._req_uid[row] = uid
+                self._vocab_synced_len[row] = 0
                 if s > 0:
                     # Radix prefix-cache hit: restore DSpark's [0..s) context KV from paged host store
                     self._restore_paged(row, s)
+            if hasattr(self.draft, "update_draft_context_tokens") and getattr(self.draft, "_draft_vocab_ids", None) is not None:
+                prev_n = self._vocab_synced_len.get(row, 0)
+                if len(req.input_ids) > prev_n:
+                    self.draft.update_draft_context_tokens(req.input_ids[prev_n:])
+                    self._vocab_synced_len[row] = len(req.input_ids)
             feats = sink.aux[off : off + m]
             pos = torch.arange(s, e, dtype=torch.int32, device=self.device)
             self._append_ctx(row, feats, pos, keep_len=s)
@@ -234,6 +243,11 @@ class DSparkProposer(Proposer):
                 tokens_list.append(torch.zeros((self.k,), dtype=torch.int64, device=self.device))
                 continue
             bufs, clen = ctx_entry
+            if hasattr(self.draft, "update_draft_context_tokens") and getattr(self.draft, "_draft_vocab_ids", None) is not None:
+                prev_n = self._vocab_synced_len.get(row, 0)
+                if len(req.input_ids) > prev_n:
+                    self.draft.update_draft_context_tokens(req.input_ids[prev_n:])
+                    self._vocab_synced_len[row] = len(req.input_ids)
             greedy = req.sampling_params.is_greedy
             temp = max(req.sampling_params.temperature, 1e-5)
             toks, hid, probs = self.draft.draft_one_slab(pending[i], req.cached_len, bufs, clen, last_f, temp, greedy)

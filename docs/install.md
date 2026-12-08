@@ -1,58 +1,85 @@
-# Install
+# Install Augur (Windows Native, WSL2, and Linux)
 
-AMD users: see the [AMD ROCm installation guide (WIP)](install_amd.md).
+Augur runs natively on **Windows 11 (CUDA 13 + MSVC)**, **WSL2**, and **Linux x86_64**.
+
+> **Using a coding agent?** Point your agent at [`AGENTS.md`](../AGENTS.md) and it will check your GPU, pick the right tier, install dependencies, and run an apples-to-apples benchmark automatically.
+
+---
 
 ## Requirements
 
-- Linux x86_64, NVIDIA GPU, driver r580+ (CUDA 13)
-- Python >= 3.10, with [uv](https://docs.astral.sh/uv/) recommended (plain
-  `pip` + `venv` works too)
+- **GPU:** NVIDIA RTX / datacenter GPU, driver r580+ (CUDA 13)
+- **CUDA Toolkit:** `nvcc >= 13.0` on `PATH` (or `CUDA_HOME` set) for JIT CUDA kernels
+- **Python:** 3.10 to 3.13 (3.12 recommended)
+- **Host RAM:** 32 GB+ for Inkling 2 Mini; 48 to 64 GB+ for Qwen4-35B-A3B-NVFP4 or Qwen3.6-35B-A3B-FP8
 
-## Method 1: Install from PyPI
+---
 
-```bash
-uv venv && source .venv/bin/activate
-uv pip install "freetoken[accel]"
+## Option A: Native Windows (Zero WSL2, Recommended on Windows)
+
+Native Windows runs the full Track 1 lossless stack with `triton-windows` and MSVC-compiled AVX-512/AVX2 CPU MoE kernels (no `flashinfer` or `sgl_kernel` required, and faster than WSL2 in our RTX 4080 benchmarks).
+
+1. Install **Visual Studio 2022/2026 Build Tools** ("Desktop development with C++") and **Miniconda / Miniforge**.
+2. Create a clean Python 3.12 environment with CUDA 13 `nvcc` and PyTorch cu130:
+
+```powershell
+conda create -y -p E:\envs\augur-win python=3.12
+conda activate E:\envs\augur-win
+conda install -y -c nvidia/label/cuda-13.0.0 cuda-nvcc cuda-cudart-dev
+pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130
+pip install "triton-windows>=3.6,<3.10" flashlib==0.4.0 apache-tvm-ffi==0.1.13.post3
 ```
 
-CUDA kernels are JIT-compiled on first use, need a CUDA 13 toolkit with `nvcc` on PATH.
+3. Build and install Augur from an **x64 Native Tools Command Prompt for VS** (or after running `vcvars64.bat`):
 
-## Method 2: Install from source
+```cmd
+git clone https://github.com/R4ZZ3/Augur.git && cd Augur
+set DISTUTILS_USE_SDK=1
+pip install --no-build-isolation -e .
+```
+
+4. Verify:
+
+```powershell
+python -m freetoken.cli --version
+```
+
+---
+
+## Option B: Linux / WSL2
 
 ```bash
-git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
-uv venv && source .venv/bin/activate
+git clone https://github.com/R4ZZ3/Augur.git && cd Augur
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e ".[accel]"
 ```
 
-## Method 3: Nightly wheels
-
-Every night `main` is built into a wheel pair on the rolling
-[`nightly` release](https://github.com/FlashML-org/FreeToken/releases/tag/nightly):
-the `freetoken` runtime (CPython 3.12, Linux x86_64) and the matching
-`freetoken-kernel-cache` with FreeToken's own CUDA kernels prebuilt.
-Install both from the URLs on that release page:
+If you use conda/pip instead of `uv`:
 
 ```bash
-uv pip install \
-  "freetoken[accel] @ https://github.com/FlashML-org/FreeToken/releases/download/nightly/<runtime wheel>" \
-  "https://github.com/FlashML-org/FreeToken/releases/download/nightly/<kernel-cache wheel>"
+conda create -y -n augur python=3.12 && conda activate augur
+conda install -y -c nvidia/label/cuda-13.0.0 cuda-nvcc cuda-cudart-dev
+pip install --no-build-isolation -e ".[accel]"
 ```
 
-Filenames carry a `+g<sha>` build stamp and change every night, and the `nightly`
-tag moves with them. Pin a wheel URL, never the tag. A local copy of the tag goes
-stale: `git fetch` leaves it alone and `git fetch --tags` refuses to overwrite it;
-refresh it with `git fetch --force origin tag nightly`. `engine-linux_x86_64.json`
-next to the wheels names the current pair for scripts.
+### WSL2 / Windows Notes
 
-## Verify
+- **Check `nvcc --version`:** Ubuntu's default `apt` toolkit is CUDA 12.x, which will fail Augur's CUDA 13 preflight check. Ensure CUDA 13 `nvcc` is first on `PATH` (or set `CUDA_HOME`).
+- **WDDM VRAM safety:** Augur automatically detects Windows and WSL2 and caps `--moe-cache-auto` at `0.86` (`0.84` on `<= 12 GB` GPUs) to avoid silent WDDM shared-RAM paging. Set `FREETOKEN_ALLOW_WDDM_OVERCOMMIT=1` only if you want to override this.
+- **Pinned host RAM:** On 64 GB RAM machines running Qwen4-35B-A3B-NVFP4 with `--ple-backend pinned`, set `FREETOKEN_PIN_BUDGET_GB=44` (`32` for Inkling 2 Mini or Qwen3.6; `18` on 32 GB RAM machines).
+- **Disk cache on WSL2:** Set `HF_HUB_CACHE=/mnt/e/hf_cache` (or another spacious drive) so 40 GB checkpoints do not fill `C:`.
+
+---
+
+## Reproduce in 5 Minutes (One-Command A/B)
+
+Once installed, run a matched Plain LRU vs. Augur Track 1 benchmark with one command:
 
 ```bash
-source .venv/bin/activate
-ft --version
-ft serve --model ~/path/to/Qwen3.6-35B-A3B
-curl http://127.0.0.1:1919/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen3.6-35B-A3B","messages":[{"role":"user","content":"hi"}]}'
+python scripts/bench_ab.py \
+  --preset qwen4 \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --draft RadixArk/Qwen4-35B-A3B-DFlash
 ```
 
-Then head to [quickstart.md](quickstart.md).
+Pretrained predictors (`FREETOKEN_SPEC_PREDICTOR=auto`) download and cache automatically from Hugging Face. See [`AGENTS.md`](../AGENTS.md) for GPU-tier launch commands (8 GB to 32 GB+).

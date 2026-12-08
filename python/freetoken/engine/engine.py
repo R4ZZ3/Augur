@@ -6,6 +6,7 @@ import errno
 import gc
 import math
 import os
+import sys
 from datetime import timedelta
 from typing import Any, Dict, Iterable, NamedTuple, Tuple
 
@@ -850,10 +851,28 @@ class Engine:
             # min_reserve stays a floor (DSV4 adds its working set and drift slack there)
             kv_reserve_tokens = max(config.num_page_override * page_tokens, min_reserve)
         per_expert_bytes = expert_bytes_per_slot(banks.sources)
+        if self.decode_hooks is not None:
+            hooks_extra = self.decode_hooks.extra_reserved_bytes(per_expert_bytes)
+            if hooks_extra > 0:
+                fixed_cache_size += hooks_extra
+                logger.info_rank0(
+                    f"decode hooks: +{hooks_extra / 2**20:.1f} MiB reserved for predictor scratch/graphs before auto-sizing"
+                )
+        memory_ratio = config.memory_ratio
+        if _is_wddm_platform() and os.getenv("FREETOKEN_ALLOW_WDDM_OVERCOMMIT", "0") != "1":
+            total_vram = torch.cuda.get_device_properties(self.device).total_memory
+            wddm_cap = 0.84 if total_vram <= int(12.5 * 2**30) else 0.86
+            if memory_ratio > wddm_cap:
+                logger.info_rank0(
+                    f"WDDM (Windows/WSL2) detected on {total_vram / 2**30:.1f} GiB GPU: "
+                    f"capping --moe-cache-auto memory_ratio {memory_ratio:.2f} -> {wddm_cap:.2f} "
+                    f"to prevent shared-RAM paging (set FREETOKEN_ALLOW_WDDM_OVERCOMMIT=1 to override)"
+                )
+                memory_ratio = wddm_cap
         return resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
-            memory_ratio=config.memory_ratio,
+            memory_ratio=memory_ratio,
             cache_per_page=cache_per_page,
             fixed_cache_size=fixed_cache_size,
             per_expert_bytes=per_expert_bytes,
@@ -1986,12 +2005,51 @@ def _cpu_moe_executor_viable(model_config) -> bool:
     return fmt == "mxfp4" or fmt in _cpu_moe.weight_formats()
 
 
+def _is_wddm_platform() -> bool:
+    """True on Native Windows or WSL2 (both run behind Windows WDDM GPU memory management)."""
+    if sys.platform == "win32":
+        return True
+    return hasattr(os, "uname") and "microsoft" in os.uname().release.lower()
+
+
+def _win_total_ram_bytes() -> int | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class _MemStat(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemStat(dwLength=ctypes.sizeof(_MemStat))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+    except Exception:
+        return None
+    return None
+
+
 def _pin_budget_bytes(reserved: int = 0) -> int | None:
     """Bytes this process can still safely cudaHostRegister, or None when the platform does not cap pinning (plain Linux).
 
-    WSL's WDDM-backed CUDA caps pinning near half of RAM, shared across processes -- budget 40%. FREETOKEN_PIN_BUDGET_GB overrides anywhere. ``reserved`` subtracts host bytes already pinned outside the expert banks (qwen4_exp's PLE table)."""
+    WSL's WDDM-backed CUDA caps pinning near half of RAM, shared across processes -- budget 40%. Native Windows budgets 55% of physical RAM unless FREETOKEN_PIN_BUDGET_GB overrides anywhere. ``reserved`` subtracts host bytes already pinned outside the expert banks (qwen4_exp's PLE table)."""
     if env := os.environ.get("FREETOKEN_PIN_BUDGET_GB"):
         cap = int(float(env) * 2**30)
+    elif sys.platform == "win32":
+        total_ram = _win_total_ram_bytes()
+        if not total_ram:
+            return None
+        cap = int(total_ram * 0.55)
     elif not hasattr(os, "uname") or "microsoft" not in os.uname().release.lower():  # WSL kernel tag
         return None
     else:

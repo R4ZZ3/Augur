@@ -9,17 +9,27 @@
 #include <new>
 #include <vector>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+static inline float _cvtsh_ss(uint16_t h) {
+  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+}
+#endif
 #define CPU_MOE_X86 1
 #else
 #define CPU_MOE_X86 0
 #endif
 
 // Each SIMD kernel is compiled for its own ISA and picked at runtime (pick_isa), so the build sets no global -march.
+#if defined(_MSC_VER)
+#define CPU_MOE_TARGET(...)
+#else
 #define CPU_MOE_TARGET(...) __attribute__((target(__VA_ARGS__)))
+#endif
 
-#if CPU_MOE_X86 && ((defined(__GNUC__) && __GNUC__ >= 10) || defined(__clang__))
+#if CPU_MOE_X86 && ((defined(__GNUC__) && __GNUC__ >= 10) || defined(__clang__) || defined(_MSC_VER))
 #define CPU_MOE_HAS_AVX512BF16 1
 #define CPU_MOE_HAS_AVX512VNNI 1
 #endif
@@ -131,6 +141,34 @@ inline __m256 e2m1_decode8(__m256i codes, __m256 mag8) {
 // avx512bf16 tier maps to their avx512 kernel).
 enum IsaTier { ISA_SCALAR = 0, ISA_AVX2 = 1, ISA_AVX512 = 2, ISA_AVX512BF16 = 3 };
 
+#if CPU_MOE_X86 && defined(_MSC_VER)
+inline bool cpu_feature_supported(const char* feat) {
+  int info[4] = {0, 0, 0, 0};
+  __cpuid(info, 0);
+  const int max_leaf = info[0];
+  if (max_leaf < 7) return false;
+  __cpuid(info, 1);
+  const bool osxsave = (info[2] & (1 << 27)) != 0;
+  const bool has_fma = (info[2] & (1 << 12)) != 0;
+  const bool has_avx = (info[2] & (1 << 28)) != 0;
+  if (!osxsave || !has_avx) return false;
+  const uint64_t xcr0 = _xgetbv(0);
+  const bool ymm_ok = (xcr0 & 0x6) == 0x6;
+  const bool zmm_ok = ymm_ok && ((xcr0 & 0xE0) == 0xE0);
+  int leaf7[4] = {0, 0, 0, 0};
+  __cpuidex(leaf7, 7, 0);
+  int leaf7_1[4] = {0, 0, 0, 0};
+  if (leaf7[0] >= 1) __cpuidex(leaf7_1, 7, 1);
+  if (!std::strcmp(feat, "avx2")) return ymm_ok && ((leaf7[1] & (1 << 5)) != 0);
+  if (!std::strcmp(feat, "fma")) return ymm_ok && has_fma;
+  if (!std::strcmp(feat, "avx512f")) return zmm_ok && ((leaf7[1] & (1 << 16)) != 0);
+  if (!std::strcmp(feat, "avx512vnni")) return zmm_ok && ((leaf7[2] & (1 << 11)) != 0);
+  if (!std::strcmp(feat, "avx512bf16")) return zmm_ok && ((leaf7_1[0] & (1 << 5)) != 0);
+  if (!std::strcmp(feat, "avxvnni")) return ymm_ok && ((leaf7_1[0] & (1 << 4)) != 0);
+  return false;
+}
+#endif
+
 // Best tier the CPU+build supports, optionally capped DOWN by
 // FREETOKEN_CPU_MOE_ISA={scalar,avx2,avx512,avx512bf16} (A/B testing on a machine
 // that supports more). FREETOKEN_CPU_MOE_SCALAR=1 forces scalar (legacy alias).
@@ -138,10 +176,18 @@ inline IsaTier pick_isa() {
 #if CPU_MOE_X86
   if (getenv("FREETOKEN_CPU_MOE_SCALAR")) return ISA_SCALAR;
   IsaTier best = ISA_SCALAR;
+#if defined(_MSC_VER)
+  if (cpu_feature_supported("avx2") && cpu_feature_supported("fma")) best = ISA_AVX2;
+  if (best >= ISA_AVX2 && cpu_feature_supported("avx512f")) best = ISA_AVX512;
+#ifdef CPU_MOE_HAS_AVX512BF16
+  if (best >= ISA_AVX512 && cpu_feature_supported("avx512bf16")) best = ISA_AVX512BF16;
+#endif
+#else
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) best = ISA_AVX2;
   if (best >= ISA_AVX2 && __builtin_cpu_supports("avx512f")) best = ISA_AVX512;
 #ifdef CPU_MOE_HAS_AVX512BF16
   if (best >= ISA_AVX512 && __builtin_cpu_supports("avx512bf16")) best = ISA_AVX512BF16;
+#endif
 #endif
   if (const char* f = getenv("FREETOKEN_CPU_MOE_ISA")) {
     IsaTier want = best;
@@ -175,7 +221,11 @@ inline bool cpu_has_avxvnni() {
 #if CPU_MOE_X86
   const char* no = getenv("FREETOKEN_CPU_MOE_NO_VNNI");
   if (no && no[0] && no[0] != '0') return false;  // ignore unset/empty/"0"
+#if defined(_MSC_VER)
+  return cpu_feature_supported("avx2") && cpu_feature_supported("avxvnni");
+#else
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("avxvnni");
+#endif
 #else
   return false;
 #endif
@@ -192,7 +242,11 @@ inline bool cpu_has_avx512vnni() {
   if (no && no[0] && no[0] != '0') return false;
   const char* no_vnni = getenv("FREETOKEN_CPU_MOE_NO_VNNI");
   if (no_vnni && no_vnni[0] && no_vnni[0] != '0') return false;
+#if defined(_MSC_VER)
+  return cpu_feature_supported("avx512vnni");
+#else
   return __builtin_cpu_supports("avx512vnni");
+#endif
 #else
   return false;
 #endif

@@ -205,7 +205,8 @@ class HostBank:
         For buffers that are done being read (the converter). No-op for born-pinned banks: registered pages cannot be dropped."""
         if self._pinned:
             return
-        self._buf.madvise(mmap.MADV_DONTNEED)
+        if hasattr(self._buf, "madvise"):
+            self._buf.madvise(mmap.MADV_DONTNEED)
 
     def lock(self) -> None:
         """mlock the (now-filled) buffer: resident without CUDA pin quota, but with no device address, so the GPU cannot gather its rows.
@@ -231,6 +232,15 @@ _os_lock_failed = False  # sticky: once over quota, later (bigger-total) locks f
 
 def _os_lock(addr: int, nbytes: int) -> None:
     global _os_locked_total
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.VirtualLock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        kernel32.VirtualLock.restype = ctypes.c_int
+        if not kernel32.VirtualLock(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes)):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"VirtualLock({nbytes / 2**30:.1f} GiB) failed with Win32 error {err}")
+        _os_locked_total += nbytes
+        return
     import resource
 
     # grow the soft RLIMIT_MEMLOCK (defaults to a few MiB); the hard limit needs privilege, past it mlock fails below
@@ -486,19 +496,66 @@ class LayerCompletionTracker:
             self._on_layer(layer_id, {name: per[layer_id] for name, per in self._banks.items()})
 
 
+def _read_range_portable(mv: memoryview, path: str, file_offset: int, nbytes: int, dest_offset: int,
+                         workers: int, chunk: int) -> int:
+    """Portable multi-threaded range reader for platforms without O_DIRECT/preadv (e.g. Windows)."""
+    offs = list(range(0, nbytes, chunk))
+    handles: list = []
+    hlock = threading.Lock()
+    local = threading.local()
+
+    def _get_f():
+        f = getattr(local, "f", None)
+        if f is None:
+            f = open(path, "rb", buffering=0)
+            local.f = f
+            with hlock:
+                handles.append(f)
+        return f
+
+    def rd(i: int) -> None:
+        f = _get_f()
+        n = min(chunk, nbytes - i)
+        f.seek(file_offset + i)
+        dst = dest_offset + i
+        got = 0
+        while got < n:
+            r = f.readinto(mv[dst + got : dst + n])
+            if not r:
+                raise OSError(f"short read: {got} of {n} bytes at {file_offset + i}")
+            got += r
+
+    try:
+        if len(offs) <= 1:
+            for o in offs:
+                rd(o)
+        else:
+            with ThreadPoolExecutor(workers) as ex:
+                list(ex.map(rd, offs))
+    finally:
+        for f in handles:
+            try:
+                f.close()
+            except OSError:
+                pass
+    return nbytes
+
+
 def read_file_into(buf: memoryview | mmap.mmap, path: str, *, workers: int = 8,
                    chunk: int = _DEFAULT_CHUNK, drop_cache: bool = True) -> int:
     """Chunked multi-threaded O_DIRECT read of the whole file ``path`` into ``buf``
     (page-aligned). Returns the file size. The buffer must be >= the rounded-up file size."""
     size = os.path.getsize(path)
-    if drop_cache:
+    mv = (buf if isinstance(buf, memoryview) else memoryview(buf)).cast("B")
+    if not (hasattr(os, "O_DIRECT") and hasattr(os, "preadv")):
+        return _read_range_portable(mv, path, 0, size, 0, workers, chunk)
+    if drop_cache and hasattr(os, "posix_fadvise"):
         try:
             fd0 = os.open(path, os.O_RDONLY)
             os.posix_fadvise(fd0, 0, 0, os.POSIX_FADV_DONTNEED)
             os.close(fd0)
         except OSError:
             pass
-    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     offs = list(range(0, size, chunk))
 
@@ -541,8 +598,10 @@ def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int,
     mv = (buf if isinstance(buf, memoryview) else memoryview(buf)).cast("B")
     if dest_offset + nbytes > len(mv):
         raise ValueError(f"destination holds {len(mv)} bytes, need {dest_offset + nbytes}")
+    if not (hasattr(os, "O_DIRECT") and hasattr(os, "preadv")):
+        return _read_range_portable(mv, path, file_offset, nbytes, dest_offset, workers, chunk)
     base = ctypes.addressof(ctypes.c_char.from_buffer(mv))
-    if drop_cache:
+    if drop_cache and hasattr(os, "posix_fadvise"):
         try:
             fd0 = os.open(path, os.O_RDONLY)
             os.posix_fadvise(fd0, file_offset, nbytes, os.POSIX_FADV_DONTNEED)

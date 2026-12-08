@@ -123,6 +123,17 @@ class SpecRouteHooks(StripedDemandHooks):
 
     # -- setup -----------------------------------------------------------------------
 
+    def extra_reserved_bytes(self, per_slot_bytes: int) -> int:
+        """Reserve VRAM for Track 1 fetch_scratch slots and predictor CUDA graphs before auto-sizing."""
+        extra = 0
+        scratch_slots = max(0, int(os.environ.get("FREETOKEN_SPEC_FETCH_SCRATCH", "0") or "0"))
+        if scratch_slots > 0 and per_slot_bytes > 0:
+            extra += scratch_slots * per_slot_bytes
+        if self.model is not None:
+            # Predictor + after-verify CUDA graph pools and intermediate score buffers
+            extra += 32 * (1 << 20)
+        return extra
+
     def reserve(self, engine) -> None:
         super().reserve(engine)
         dev, L, E = engine.device, self.num_layers, self.num_experts

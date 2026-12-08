@@ -68,10 +68,15 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
             "because it links against the CUDA runtime API."
         )
     cuda_home = Path(CUDA_HOME)
-    library_dirs = [str(cuda_home / "lib64")]
-    if (cuda_home / "lib").exists():
-        library_dirs.append(str(cuda_home / "lib"))
-    return [str(cuda_home / "include")], library_dirs
+    include_dirs = [str(cuda_home / "include")]
+    library_dirs = []
+    for sub in ("lib64", "lib/x64", "lib"):
+        d = cuda_home / sub
+        if d.exists():
+            library_dirs.append(str(d))
+    if not library_dirs:
+        library_dirs.append(str(cuda_home / "lib64"))
+    return include_dirs, library_dirs
 
 
 IS_ROCM = _is_rocm()
@@ -89,12 +94,17 @@ else:
     runtime_include_dirs, runtime_library_dirs = _cuda_runtime_paths()
     runtime_lib = "cudart"
     runtime_link_args = []
-    extra_compile = ["-O3", "-std=c++20"]
+    if sys.platform == "win32":
+        extra_compile = ["/O2", "/std:c++20", "/utf-8", "/D_CRT_SECURE_NO_WARNINGS"]
+    else:
+        extra_compile = ["-O3", "-std=c++20"]
     # Device sources (.cu, built by nvcc): SASS for each major arch, which also runs on the newer minors of that major,
     # plus PTX for the oldest arch nvcc 13 supports, which the driver builds for any other GPU at load.
     # Naming archs also stops torch from picking them, which fails on a build machine without a GPU.
     device_compile = ["-O3", "-std=c++20"] + [f"-gencode=arch=compute_{a},code=sm_{a}" for a in (75, 80, 90, 100, 120)]
     device_compile.append("-gencode=arch=compute_75,code=compute_75")
+    if sys.platform == "win32":
+        device_compile = ["-Xcompiler=/utf-8", *device_compile]
 
 _check_toolchain()
 
@@ -279,7 +289,7 @@ setup(
             include_dirs=[KERNEL_INCLUDE, *runtime_include_dirs, str(ROOT / GGML_DIR / "freetoken")],
             library_dirs=runtime_library_dirs,
             libraries=[runtime_lib],
-            extra_compile_args={"cxx": extra_compile + ["-pthread"], "nvcc": device_compile},
+            extra_compile_args={"cxx": extra_compile + ([] if sys.platform == "win32" else ["-pthread"]), "nvcc": device_compile},
             extra_link_args=runtime_link_args,
         ),
         # disk-backed row store (PLE / Engram tables); Linux-only until the TableFile/BatchReader seams grow Windows bodies

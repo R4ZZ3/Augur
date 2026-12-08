@@ -16,6 +16,7 @@ With kernel IO, a publish kernel does the D2H and the doorbell, and skips the st
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 import weakref
@@ -86,18 +87,60 @@ def compiled_extension_supports(activation: str) -> bool:
     return _ACT_IDS[activation] <= getattr(_cpu_moe, "max_generic_act_id", lambda: 2)()
 
 
+def _process_allowed_cpus() -> list[int]:
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except AttributeError:
+        return list(range(os.cpu_count() or 1))
+
+
+def _win_physical_core_cpus() -> list[int]:
+    """Return one logical CPU index per physical core on Windows via GetLogicalProcessorInformationEx."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    RelationProcessorCore = 0
+    buf_len = wintypes.DWORD(0)
+    kernel32.GetLogicalProcessorInformationEx(RelationProcessorCore, None, ctypes.byref(buf_len))
+    if buf_len.value == 0:
+        return []
+    buf = (ctypes.c_ubyte * buf_len.value)()
+    if not kernel32.GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ctypes.byref(buf_len)):
+        return []
+    # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header: DWORD Relationship, DWORD Size;
+    # PROCESSOR_RELATIONSHIP (offset 8): BYTE Flags, BYTE EfficiencyClass, BYTE Reserved[20],
+    # WORD GroupCount (offset 30), GROUP_AFFINITY GroupMask[1] (offset 32: KAFFINITY Mask [8B], WORD Group, WORD Res[3])
+    reps: list[int] = []
+    off = 0
+    raw = bytes(buf)
+    while off + 8 <= buf_len.value:
+        rel = int.from_bytes(raw[off : off + 4], "little")
+        size = int.from_bytes(raw[off + 4 : off + 8], "little")
+        if size < 48 or off + size > buf_len.value:
+            break
+        if rel == RelationProcessorCore:
+            mask = int.from_bytes(raw[off + 32 : off + 40], "little")
+            group = int.from_bytes(raw[off + 40 : off + 42], "little")
+            if mask:
+                lsb = (mask & -mask).bit_length() - 1
+                reps.append(group * 64 + lsb)
+        off += size
+    return sorted(set(reps))
+
+
 def physical_core_cpus() -> list[int]:
     """One logical CPU per physical core, restricted to this process's affinity.
 
     MoE decode is memory-bandwidth-bound, so SMT siblings only contend for the
     same core's load ports without adding bandwidth. Picking one logical CPU per
     physical core (and pinning to it) gives the best, most stable bandwidth.
-    Falls back to the full affinity set when sysfs topology is unavailable.
+    Falls back to the full affinity set when topology is unavailable.
     """
-    try:
-        allowed = sorted(os.sched_getaffinity(0))
-    except AttributeError:
-        allowed = list(range(os.cpu_count() or 1))
+    allowed = _process_allowed_cpus()
+    if sys.platform == "win32":
+        reps = [c for c in _win_physical_core_cpus() if c in set(allowed)]
+        return reps or allowed or [0]
     reps: list[int] = []
     seen: set[str] = set()
     for cpu in allowed:
@@ -115,12 +158,14 @@ def physical_core_cpus() -> list[int]:
 
 def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
     """Spin only if each pool thread owns a distinct CPU and two CPUs stay free for the main and CUDA callback threads."""
-    if not _SPIN_WAIT or not hasattr(os, "sched_getaffinity"):
+    if not _SPIN_WAIT:
+        return False
+    if sys.platform != "win32" and not hasattr(os, "sched_getaffinity"):
         return False
     pool = list(core_ids) + ([coord_core] if coord_core >= 0 else [])
     if len(set(pool)) != len(pool):
         return False
-    spare = set(os.sched_getaffinity(0)) - set(pool)
+    spare = set(_process_allowed_cpus()) - set(pool)
     return len(spare) >= 2
 
 

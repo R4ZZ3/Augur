@@ -60,6 +60,16 @@ class TritonMxfp8MoEKernel(MoEKernel):
             return fused_experts_mxfp8(x, *banks, topk_weights, topk_ids, n, layer.activation, alpha, limit)
         return fused_experts_decode_mxfp8(x, *banks, topk_weights, topk_ids, layer.activation, alpha, limit)
 
+    def apply_split(self, layer, x, topk_weights, topk_ids, view: ExpertView, resident_mask, begin_copy_fn):
+        from freetoken.kernel.triton.mxfp8_moe import fused_experts_decode_mxfp8_split
+
+        t = view.tensors
+        banks = (t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"])
+        alpha, limit = float(layer.alpha), limit_or_inf(layer)
+        return fused_experts_decode_mxfp8_split(
+            x, *banks, topk_weights, topk_ids, resident_mask, begin_copy_fn, layer.activation, alpha, limit
+        )
+
 
 @register_method(QuantKind.MXFP8, LayerKind.MOE)
 class Mxfp8MoEMethod(MoEMethod):

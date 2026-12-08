@@ -1,25 +1,39 @@
 # AGENTS.md: Setup & Benchmark Guide for Coding Agents
 
-If a user asked you to clone, set up, and benchmark **Augur** on their NVIDIA GPU, follow this guide step by step. Do not guess flags or VRAM budgets. Always inspect the hardware first, pick the matching tier below, and run an apples-to-apples comparison (Plain LRU vs. Augur at the exact same VRAM and cache slot budget).
+If a user asked you to clone, set up, and benchmark **Augur** on their NVIDIA GPU, follow this guide step by step. Do not guess flags or VRAM budgets. Always inspect the OS and hardware first, install cleanly for **Native Windows, WSL2, or Linux**, pick the matching GPU tier below, and run an apples-to-apples comparison (Plain LRU vs. Augur at the exact same VRAM and cache slot budget).
+
+**What Augur currently is:** 100% lossless acceleration relative to the **checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, `Qwen/Qwen3.6-35B-A3B-FP8`, or `FP8`/`BF16` models). Augur does **not** add extra quantization or drop target model experts.
 
 ---
 
 ## 1. Check the Machine First
 
-Run these read-only checks before downloading models or starting a server:
+Run these read-only checks before installing or downloading models:
 
+**Linux / WSL2:**
 ```bash
+uname -a
 nvidia-smi --query-gpu=name,memory.total,memory.free,compute_cap --format=csv,noheader
 free -g
 df -h .
 nvcc --version || true
 ```
 
+**Windows (PowerShell):**
+```powershell
+nvidia-smi --query-gpu=name,memory.total,memory.free,compute_cap --format=csv,noheader
+Get-CimInstance Win32_ComputerSystem | Select-Object @{n='RAM_GB';e={[math]::Round($_.TotalPhysicalMemory/1GB)}}
+Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='Free_GB';e={[math]::Round($_.Free/1GB,1)}}
+nvcc --version
+```
+
 Record:
-- **GPU model & total VRAM** (8 GB, 12 GB, 16 GB, 24 GB, 32 GB+)
-- **Free VRAM right now** (on Windows + WSL2, desktop apps can hold 1 to 3 GB; if free VRAM is below 85% of total, either close heavy GPU apps or lower `--memory-ratio` to avoid slow WDDM shared-memory spill)
-- **Host RAM** (need at least 32 GB RAM for Inkling 2 Mini offloading, 48 to 64 GB RAM for Qwen3.6-35B-A3B-FP8 or Qwen4-35B-A3B-NVFP4 with pinned PLE)
-- **Disk space** (need ~25 GB free for Inkling 2 Mini, ~40 GB free for Qwen3.6-35B-A3B-FP8, ~45 GB free for Qwen4-35B-A3B-NVFP4 + DFlash2; on WSL2, put `HF_HUB_CACHE` on a spacious drive rather than a full `C:` drive)
+- **Platform:** Native Windows (zero WSL2, recommended on Windows), WSL2, or Linux
+- **GPU model, total VRAM, and compute capability** (8 GB, 12 GB, 16 GB, 24 GB, 32 GB+)
+- **CUDA toolkit:** `nvcc >= 13.0` is required for JIT CUDA kernels (Augur checks this at startup and fails fast with a clear message if missing or `< 13.0`)
+- **Free VRAM right now:** On Windows / WSL2, desktop apps can hold 1 to 3 GB. Augur automatically detects Windows/WSL2 WDDM and caps `--moe-cache-auto` at `0.86` (`0.84` on `<= 12 GB` GPUs) to prevent slow shared-RAM paging.
+- **Host RAM:** Need at least 32 GB RAM for Inkling 2 Mini; 48 to 64 GB RAM for Qwen4-35B-A3B-NVFP4 (`--ple-backend pinned`) or Qwen3.6-35B-A3B-FP8.
+- **Disk space:** ~25 GB free for Inkling 2 Mini, ~40 GB for Qwen3.6-35B-A3B-FP8, ~45 GB for Qwen4-35B-A3B-NVFP4 + DFlash2. Put `HF_HUB_CACHE` on a spacious drive rather than a tight `C:` drive.
 
 Set `FREETOKEN_PIN_BUDGET_GB` safely based on available host RAM:
 - 32 GB RAM: `FREETOKEN_PIN_BUDGET_GB=18`
@@ -28,57 +42,119 @@ Set `FREETOKEN_PIN_BUDGET_GB` safely based on available host RAM:
 
 ---
 
-## 2. Pick the Model & Flags by GPU VRAM
+## 2. Install (Native Windows, WSL2, or Linux)
 
-Augur speeds up **offloaded MoE models** (models whose experts do not all fit in VRAM). If the entire model already fits in VRAM, expert eviction has nothing to offload. Pick the tier that matches the user's GPU:
+See [`docs/install.md`](docs/install.md) for full details. Quick summary:
 
-| GPU VRAM | Example Cards | Recommended Benchmark Model | Context (`--num-pages` / `--max-seq-len-override`) | Memory / Cache Flags | Augur Policy |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB, best default) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, `sm_89+` RTX 4060 + 48-64 GB RAM) | Inkling: `16384` (16k) or `24284` (24k)<br/>Qwen3.6: `8448` (8k) or `16384` (16k) | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | **Inkling:** `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`)<br/>**Qwen3.6 FP8:** `v13` Eviction + Paced Prefetch + 3-Way CPU |
-| **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini` (20.2 GB), `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 48-64 GB RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, `sm_89+`, 48-64 GB RAM) | Inkling: `24284` (24k) or `65536` (64k)<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` (24k) | `--memory-ratio 0.86 --moe-cache-auto --embed-weights host` (Inkling strict 64k A/B: pin `--moe-cache-size 1000`; Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Inkling:** `v17` Eviction + Victim Queue + Admit Gate + SpecDec++ (`PREFETCH=0`)<br/>**Qwen4:** DFlash2 + `v3` Eviction + Track 1 Lossless (`conf_stop=0`, `PREFETCH=0`)<br/>**Qwen3.6 FP8:** `v13` Eviction + Paced Prefetch + 3-Way CPU |
-| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, 24k) | Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` (Qwen4 uses `--memory-ratio 0.86` on Win/WSL2 + `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + `v3` Eviction + Track 1 Lossless (3-way NVFP4 overlap, row-aware `fetch_scratch`, pruned FP8 draft head + MLP FP8)<br/>**Inkling:** `v17` Eviction + Queue + Admit + SpecDec++ (`PREFETCH=0`)<br/>**Qwen3.6 FP8:** `v13` Eviction + Paced Prefetch + 3-Way CPU |
-| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini fits mostly in 24 GB VRAM already)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.88 --moe-cache-auto --embed-weights host` | Qwen4: DFlash2 + `v3` Eviction + Track 1 Lossless \| Qwen3.6: `v13` Eviction + Paced Prefetch + 3-Way CPU |
-| **32 GB+** | RTX 5090, A6000 48 GB | `RadixArk/Qwen4-35B-A3B-NVFP4` (128k) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) | Qwen4: `--num-pages 2048` (128k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Qwen4: DFlash2 + `v3` Eviction + Track 1 Lossless \| Qwen3.6: `v13` Eviction + Paced Prefetch + 3-Way CPU |
-
-**Honest note for 8 GB cards:** `Qwen/Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache GPU base (with `--embed-weights host` + DFlash2), leaving `~2.5-3.2 GiB` (`~800-1,050` expert slots) on an 8 GB `sm_89+` GPU such as an RTX 4060 (needs 48-64 GB host RAM). `RadixArk/Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` non-cache GPU base (including `754 MiB` DFlash2 + `0.61 GiB` linear state), which leaves almost no MoE cache headroom on 8 GB Windows/WSL2 and risks WDDM spill; use **12 GB+** for Qwen4 (or headless Linux with `--linear-state-cache-ratio 1.0` / smaller context if experimenting on 8 GB).
-
-**Honest note for 24 GB+ cards:** Tell the user up front that `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, so MoE cache eviction will show a much smaller delta there than on 8 to 16 GB cards. For 24 GB cards, benchmark `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) so offloading is actually exercised.
+- **Native Windows (recommended on Windows, zero WSL2):**
+  1. Create a Python 3.12 conda env with `cuda-nvcc` + `cuda-cudart-dev` (`nvidia/label/cuda-13.0.0`), `torch==2.14.1` (`cu130`), `triton-windows`, `flashlib==0.4.0`, and `apache-tvm-ffi==0.1.13.post3`.
+  2. From an x64 VS Build Tools shell (`vcvars64.bat`), run `set DISTUTILS_USE_SDK=1` and `pip install --no-build-isolation -e .`.
+  3. No `flashinfer` or `sgl_kernel` needed on Windows.
+- **Linux / WSL2:**
+  1. Ensure CUDA 13 `nvcc` is first on `PATH` (not Ubuntu `apt`'s CUDA 12).
+  2. Run `uv venv --python 3.12 && source .venv/bin/activate && uv pip install -e ".[accel]"`.
 
 ---
 
-## 3. Exact Server Launch Commands
+## 3. Pick the Model & Flags by GPU VRAM
 
-### Inkling 2 Mini: Arm A (Plain LRU Baseline)
+Augur speeds up **offloaded MoE models** (models whose experts do not all fit in VRAM). If the entire model already fits in VRAM, expert eviction has nothing to offload. Pick the tier that matches the user's GPU:
+
+| GPU VRAM | Example Cards | Recommended Native Model | Context (`--num-pages` / `--max-seq-len-override`) | Memory / Cache Flags | Augur Lossless Policy |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB, best default) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, `sm_89+` + 48-64 GB RAM) | Inkling: `16384` or `24284`<br/>Qwen3.6: `8448` or `16384` | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | **Inkling:** `v17` Evict + SpecDec++ + Track 1 (`PREFETCH=0`)<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch + 3-Way CPU |
+| **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini`, `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 48-64 GB RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` | Inkling: `24284` or `65536`<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` | `--memory-ratio 0.84` (Win/WSL2) or `0.86` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless (`conf_stop=0`, `PREFETCH=0`)<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
+| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (24k) | Qwen4: `--num-pages 384` (24k)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
+| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | Qwen4: DFlash2 + `v3` + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
+| **32 GB+** | RTX 5090, A6000 48 GB | `RadixArk/Qwen4-35B-A3B-NVFP4` (128k) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) | Qwen4: `--num-pages 2048` (128k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Qwen4: DFlash2 + `v3` + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
+
+**Honest note for 8 GB cards:** `Qwen/Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache GPU base, leaving `~2.5 to 3.2 GiB` (`~800 to 1,050` expert slots) on an 8 GB `sm_89+` GPU (needs 48-64 GB host RAM). `RadixArk/Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base, so use **12 GB+** for Qwen4 to avoid WDDM spill.
+
+**Honest note for 24 GB+ cards:** Tell the user up front that `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, so MoE cache eviction will show a much smaller delta there than on 8 to 16 GB cards. Benchmark `Qwen4-35B-A3B-NVFP4` or `Qwen3.6-35B-A3B-FP8` on 24 GB+ cards.
+
+---
+
+## 4. Fastest Way to Benchmark (~5 Minutes, One Command)
+
+Run the built-in cross-platform A/B harness [`scripts/bench_ab.py`](scripts/bench_ab.py). It launches **Plain LRU** first, captures its resolved GPU slot count, runs **Augur Track 1 + Learned Predictor** at the exact same slots (or `--auto-slots-b` to also include Track 1's freed VRAM), runs 12 greedy coding/math/reasoning prompts, and prints the Markdown report table automatically:
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0
-export FREETOKEN_PIN_BUDGET_GB=32
-export FREETOKEN_DSPARK_CUDAGRAPH=1
+# Qwen4-35B-A3B-NVFP4 + DFlash2 (works identically on Windows PowerShell, WSL2, or Linux)
+python scripts/bench_ab.py \
+  --preset qwen4 \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --draft RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --pin-budget-gb 44
+
+# Inkling 2 Mini (DSpark)
+python scripts/bench_ab.py \
+  --preset inkling2 \
+  --model thinkingmachines/Inkling-2-Mini \
+  --pin-budget-gb 32
+```
+
+Add `--auto-slots-b` to also measure the extra slots freed by Track 1's pruned FP8 draft head + MLP FP8 (~189 to 235 MiB VRAM freed).
+
+---
+
+## 5. Manual Server Launch Commands
+
+### Qwen4-35B-A3B-NVFP4 + DFlash2 (Augur `v3` + Track 1 Lossless)
+
+Pretrained predictors download automatically via `FREETOKEN_SPEC_PREDICTOR=auto`:
+
+```bash
+export FREETOKEN_PIN_BUDGET_GB=44
+export FREETOKEN_SPEC_PREDICTOR=auto
+export FREETOKEN_SPEC_PREFETCH=0
+export FREETOKEN_SPEC_EVICT=1
+export FREETOKEN_SPEC_EVICT_GLOBAL=1
+export FREETOKEN_SPEC_PREDICT_GRAPH=1
+export FREETOKEN_SPEC_AFTER_GRAPH=1
+export FREETOKEN_SPEC_TOKEN_GPU_TOPK=2048
+export FREETOKEN_SPEC_HYBRID_3WAY=1
+export FREETOKEN_SPEC_ADMIT_GATE=1
+export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
+export FREETOKEN_SPEC_VICTIM_QUEUE=1
+export FREETOKEN_SPEC_CONF_STOP=0.0
+export FREETOKEN_SPEC_CONF_MIN_ROWS=1
+# Track 1 (100% lossless)
+export FREETOKEN_NVFP4_SKIP_INACTIVE=1
+export FREETOKEN_OVERLAP_RESIDENT=1
+export FREETOKEN_SPEC_ROW_WEIGHT=1.0
+export FREETOKEN_SPEC_FETCH_SCRATCH=4
+export FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2
+export FREETOKEN_SPEC_MAX_FETCH=4
+export FREETOKEN_SPEC_FETCH_FRAC=0.30
+export FREETOKEN_DFLASH_PRUNE_VOCAB=1
+export FREETOKEN_DFLASH_MLP_FP8=1
 
 python -m freetoken.cli serve \
-  --model thinkingmachines/Inkling-2-Mini \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
   --host 127.0.0.1 --port 30255 \
   --text-model-only --cache-type radix \
-  --kv-cache-dtype fp8_per_token_head \
-  --memory-ratio 0.88 \
-  --num-pages 65536 --max-seq-len-override 65536 \
+  --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
+  --memory-ratio 0.86 \
+  --num-pages 384 --max-seq-len-override 24576 \
+  --ple-backend pinned --embed-weights host \
   --expert-load bounded --pretouch-host-banks \
   --moe-strategy hybrid --moe-hybrid-max-fetch 2 \
   --moe-cache-scope unified --moe-cache-auto \
-  --embed-weights host \
-  --speculative-algorithm dspark --speculative-num-steps 7 \
+  --speculative-algorithm dflash --speculative-num-steps 7 \
+  --speculative-draft-model-path RadixArk/Qwen4-35B-A3B-Dflash2 \
   --max-running-requests 1 --cuda-graph-max-bs 1 \
-  --tool-call-parser inkling2
+  --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
 
-### Inkling 2 Mini: Arm B (Augur Full)
-
-Use the **exact same command as Arm A**, adding only these environment variables (`auto` automatically downloads & caches the matching pretrained predictor and acceptance head from Hugging Face, or pass `hf://<org>/<repo>/<file.pt>` / a local `.pt` path):
+### Inkling 2 Mini + DSpark (Augur `v17` + Track 1 Lossless)
 
 ```bash
+export FREETOKEN_PIN_BUDGET_GB=32
+export FREETOKEN_DSPARK_CUDAGRAPH=1
 export FREETOKEN_SPEC_PREDICTOR=auto
 export FREETOKEN_SPEC_ACCEPT_HEAD=auto
 export FREETOKEN_SPEC_PREFETCH=0
+export FREETOKEN_SPEC_EVICT=1
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
 export FREETOKEN_SPEC_PREDICT_GRAPH=1
 export FREETOKEN_SPEC_AFTER_GRAPH=1
@@ -89,51 +165,68 @@ export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
 export FREETOKEN_SPEC_VICTIM_QUEUE=1
 export FREETOKEN_SPEC_CONF_STOP=0.25
 export FREETOKEN_SPEC_CONF_MIN_ROWS=2
+# Track 1 (100% lossless)
+export FREETOKEN_NVFP4_SKIP_INACTIVE=1
+export FREETOKEN_OVERLAP_RESIDENT=1
+export FREETOKEN_SPEC_ROW_WEIGHT=1.0
+export FREETOKEN_SPEC_FETCH_SCRATCH=4
+export FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2
+export FREETOKEN_SPEC_MAX_FETCH=4
+export FREETOKEN_SPEC_FETCH_FRAC=0.30
+export FREETOKEN_DSPARK_PRUNE_VOCAB=1
+export FREETOKEN_DSPARK_MLP_FP8=1
+
+python -m freetoken.cli serve \
+  --model thinkingmachines/Inkling-2-Mini \
+  --host 127.0.0.1 --port 30255 \
+  --text-model-only --cache-type radix \
+  --kv-cache-dtype fp8_per_token_head \
+  --memory-ratio 0.86 \
+  --num-pages 65536 --max-seq-len-override 65536 \
+  --expert-load bounded --pretouch-host-banks \
+  --moe-strategy hybrid --moe-hybrid-max-fetch 2 \
+  --moe-cache-scope unified --moe-cache-auto \
+  --embed-weights host \
+  --speculative-algorithm dspark --speculative-num-steps 7 \
+  --max-running-requests 1 --cuda-graph-max-bs 1 \
+  --tool-call-parser inkling2
 ```
 
-**Important for fair A/B tests:** Check the startup log line `MoE slot pools: ... slots` for both Arm A and Arm B. If free VRAM fluctuated between runs, pass an explicit `--moe-cache-size N` (matching Arm A's auto slot count) to both arms so both have the exact same GPU expert capacity.
+*(On Windows PowerShell, set the same variables with `$env:FREETOKEN_... = "..."` before running `python -m freetoken.cli serve ...`.)*
 
 ---
 
-## 4. Benchmark Protocol (What to Measure & Report)
+## 6. Benchmark Protocol (What to Measure & Report)
 
-1. **Wait for `/health`** to return ready, then send 1 tiny warmup request (`max_tokens=8`, `temperature=0.0`) so CUDA graphs and JIT kernels are compiled before timing starts.
-2. **Keep decoding greedy** (`temperature=0.0`) so both arms generate comparable outputs and you can verify lossless output quality.
-3. **Run the benchmark suite** (e.g. 20 to 36 real coding/agent prompts, or the repo's built-in harness replay script) against Arm A (Plain LRU), stop the server cleanly, verify GPU memory returns to idle via `nvidia-smi`, then run the exact same suite against Arm B (Augur Full).
-4. **Never report only peak single-request speed.** Report:
+1. **Wait for `/health`** to return ready, then send 1 warmup request (`max_tokens=8`, `temperature=0.0`) before timing.
+2. **Keep decoding greedy** (`temperature=0.0`) so both arms are comparable and you can check lossless parity.
+3. **Verify GPU returns to idle** between arms (`nvidia-smi`), and match `--moe-cache-size` for pure ML A/B (or report both matched-slots and `--moe-cache-auto`).
+4. **Never report only peak single-request speed.** Always report:
    - **Median decode tok/s** and **Total decode tok/s** (`sum(completion_tokens) / sum(decode_seconds)`)
-   - **End-to-end tok/s** and **Total wall time (s)** (includes prefill / TTFT)
-   - **Paired speedup and 95% bootstrap CI** (Arm B vs. Arm A on the same requests, plus win count e.g. `33/36`)
-   - **GPU VRAM used (MiB)** and **Hot GPU cache slots** (e.g. `1,606 / 3,072`)
+   - **End-to-end tok/s** and **Total wall time (s)**
+   - **Paired speedup and 95% bootstrap CI** plus win count (e.g. `12/12`)
+   - **GPU VRAM used (MiB)** and **Hot GPU cache slots**
 
 ### Standard Report Format (Give This Back to the User)
 
 ```markdown
 ### Augur Local Benchmark Result
-- **GPU / RAM:** <GPU name> (<VRAM> GB, sm_XX) | <Host RAM> GB RAM | <OS / WSL2>
-- **Model & Context:** <model> | <24k / 64k> | Hot GPU Cache: <N>/3,072 experts (<pct>%)
+- **GPU / RAM / OS:** <GPU name> (<VRAM> GB, sm_XX) | <Host RAM> GB RAM | <Windows Native / WSL2 / Linux>
+- **Model & Context:** <model> | <24k / 64k> | Hot GPU Cache: <N> slots
 - **Workload:** <suite name, N requests, temperature=0.0>
 
-| Arm | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Delta vs. LRU |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Plain LRU (Engine Only) | ... | ... | ... | ... | ... | baseline |
-| Augur Full (Learned) | ... | ... | ... | ... | ... | +X.X% [CI] (W/N wins) |
+| Arm | Slots | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Delta vs. LRU |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain LRU (Engine Only) | ... | ... | ... | ... | ... | ... | baseline |
+| Augur Track 1 (Lossless) | ... | ... | ... | ... | ... | ... | +X.X% [CI] (W/N wins) |
 ```
 
 ---
 
-## 5. Optional: Train a Predictor on the User's Own Traces (~30s)
+## 7. Common Troubleshooting Checklist
 
-If the user uses a different coding harness, language, or LoRA adapter and wants to adapt Augur to their own traffic:
-1. Run the server with trace capture enabled during normal coding sessions (disk-capped, zero impact on output quality).
-2. Fine-tune the cache predictor and `310 KB` acceptance head on the captured traces (takes ~30 seconds on one consumer GPU).
-3. Re-run the exact Step 4 A/B comparison on held-out requests from the user's workload. Only keep the new checkpoint if it beats Plain LRU on the held-out split.
-
----
-
-## 6. Common Troubleshooting Checklist
-
-- **Sudden 2x to 5x slowdown on Windows/WSL2:** Check `nvidia-smi`. If `memory.used` is within ~300 MiB of total VRAM, Windows WDDM spilled buffers into system RAM. Lower `--memory-ratio` by `0.03` (e.g. `0.88` -> `0.85`) or set `--moe-cache-size` explicitly.
-- **Out of host RAM or OOM killer during startup:** Lower `FREETOKEN_PIN_BUDGET_GB` (leave at least 8 to 12 GB unpinned for the OS and WSL2).
-- **Tool-call JSON truncation in agent demos:** Use `max_tokens >= 4096` (6144 recommended for full HTML/code writes) and validate JSON before appending `tool_calls` to conversation history.
-- **Comparing against another engine (e.g., Strata or llama.cpp):** Always verify decode tok/s against the engine's own server log when tool calls are present, because some servers buffer tool-call JSON into a single SSE chunk (which inflates client-side SSE decode timing).
+- **`nvcc` missing or `< 13.0`:** Augur checks `nvcc >= 13.0` before JIT compilation. Install CUDA 13 (`conda install -c nvidia/label/cuda-13.0.0 cuda-nvcc cuda-cudart-dev`) and ensure its `bin/` directory is first on `PATH` (or set `CUDA_HOME`).
+- **Sudden 2x to 5x slowdown on Windows/WSL2:** Check `nvidia-smi`. If `memory.used` is within ~300 MiB of total VRAM, Windows WDDM spilled buffers into system RAM. Lower `--memory-ratio` by `0.03` (e.g. `0.86` -> `0.83`) or set `--moe-cache-size` explicitly.
+- **Out of host RAM or OOM killer during startup:** Lower `FREETOKEN_PIN_BUDGET_GB` (leave at least 8 to 12 GB unpinned for the OS).
+- **Tool-call JSON truncation in agent demos:** Use `max_tokens >= 4096` (6144 recommended for full HTML/code writes) and validate JSON before appending `tool_calls`.
+- **Comparing against another engine (e.g., Strata or llama.cpp):** Always verify decode tok/s against the engine's own server log when tool calls are present, because some servers buffer tool-call JSON into a single SSE chunk.

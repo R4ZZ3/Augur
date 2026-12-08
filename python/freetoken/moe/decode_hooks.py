@@ -25,6 +25,10 @@ class DecodeHooks:
     def reserve(self, engine) -> None:
         """Allocate device memory before the cache is sized; the engine charges the bytes."""
 
+    def extra_reserved_bytes(self, per_slot_bytes: int) -> int:
+        """Extra device bytes allocated later (e.g. fetch_scratch or predictor CUDA graphs)."""
+        return 0
+
     def bind(self, engine, cache: OffloadMoeCache) -> None:
         """Called after the offload cache exists and again before every CUDA graph recapture
         (after any cache rebuild), each time before the capture. Graph warmup and capture call ``observe`` and ``copy_missing``
@@ -73,10 +77,15 @@ def charge_reservation(engine, hooks: DecodeHooks) -> int:
     """Run ``hooks.reserve`` and add the device bytes it took to the engine's weight bytes.
 
     The cache budget is computed from free memory after the weights, so memory a hook holds
-    must be counted as weights; otherwise the auto-sized cache would overcommit.
+    must be counted as weights; otherwise the auto-sized cache would overcommit. Measures
+    both ``cudaMemGetInfo`` delta and ``torch.cuda.memory_allocated`` delta so allocations
+    satisfied out of PyTorch's caching allocator are still fully charged.
     """
     before = engine._sync_get_memory()[0]
+    alloc_before = torch.cuda.memory_allocated(engine.device)
     hooks.reserve(engine)
-    charged = max(before - engine._sync_get_memory()[0], 0)
+    after = engine._sync_get_memory()[0]
+    alloc_after = torch.cuda.memory_allocated(engine.device)
+    charged = max(before - after, alloc_after - alloc_before, 0)
     engine._weights_bytes += charged
     return charged

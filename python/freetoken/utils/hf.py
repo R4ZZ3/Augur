@@ -35,7 +35,7 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:
@@ -60,7 +60,7 @@ def load_image_processor(model_path: str) -> Any:
         return get_image_processor_class_from_name(config["image_processor_type"]).from_dict(config)
     from transformers import AutoImageProcessor
 
-    return AutoImageProcessor.from_pretrained(model_path)
+    return AutoImageProcessor.from_pretrained(model_path, trust_remote_code=True)
 
 
 def load_eos_token_ids(
