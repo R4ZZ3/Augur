@@ -82,6 +82,57 @@ def fused_experts_decode_nvfp4_marlin(
     )
 
 
+def fused_experts_decode_nvfp4_marlin_split(
+    hidden_states: torch.Tensor,
+    gate_up_packed: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    gate_up_global: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scale: torch.Tensor,
+    down_global: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    resident: torch.Tensor,
+    join,
+    activation: str = "silu",
+    apply_router_weight_on_input: bool = False,
+    act_alpha: float = 1.702,
+    act_limit: float = 7.0,
+) -> torch.Tensor:
+    """Two-pass Marlin NVFP4 decode for 3-way overlap (Pass-1 resident || PCIe fetch || CPU -> Pass-2 fetched).
+
+    Bit-identical to :func:`fused_experts_decode_nvfp4_marlin`: Pass 1 runs routes where
+    ``resident != 0`` while the async PCIe copy runs, ``join()`` waits for the copy, and
+    Pass 2 runs routes where ``resident == 0`` (skipping CPU-assigned ``slot < 0`` routes).
+    """
+    M, H = hidden_states.shape
+    top_k = topk_ids.shape[1]
+    two_i = gate_up_packed.shape[1]
+    inter = two_i // 2
+    dev, dt = hidden_states.device, hidden_states.dtype
+
+    ic1 = torch.empty((M, top_k, two_i), device=dev, dtype=dt)
+    ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
+    ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
+    for mode in (1, 2):
+        if mode == 2:
+            join()
+        nvfp4_moe.decode_gemm_marlin(
+            hidden_states, gate_up_packed, gate_up_scale, gate_up_global,
+            ic1, topk_weights, topk_ids, apply_router_weight_on_input, False,
+            route_mask=resident, mask_mode=mode,
+        )
+        gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
+        nvfp4_moe.decode_gemm_marlin(
+            ic2, down_packed, down_scale, down_global,
+            ic3, topk_weights, topk_ids, not apply_router_weight_on_input, True,
+            route_mask=resident, mask_mode=mode,
+        )
+    out = torch.empty_like(hidden_states)
+    moe_sum_reduce_triton(ic3, out)
+    return out
+
+
 def fused_experts_decode_nvfp4_serial(
     hidden_states: torch.Tensor,
     gate_up_packed: torch.Tensor,
@@ -213,6 +264,7 @@ def fused_experts_nvfp4_w4a4(
 
 __all__ = [
     "fused_experts_decode_nvfp4_marlin",
+    "fused_experts_decode_nvfp4_marlin_split",
     "fused_experts_decode_nvfp4_serial",
     "fused_experts_nvfp4",
     "fused_experts_nvfp4_w4a4",

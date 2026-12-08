@@ -305,6 +305,11 @@ class SpecRouteHooks(StripedDemandHooks):
                 admit_gate=os.environ.get("FREETOKEN_SPEC_ADMIT_GATE", "1") == "1",
                 admit_margin=float(os.environ.get("FREETOKEN_SPEC_ADMIT_MARGIN", "0.0")),
                 use_victim_queue=os.environ.get("FREETOKEN_SPEC_VICTIM_QUEUE", "1") == "1",
+                row_weight=float(os.environ.get("FREETOKEN_SPEC_ROW_WEIGHT", "0.0")),
+                scratch_slots=int(os.environ.get("FREETOKEN_SPEC_FETCH_SCRATCH", "0")),
+                scratch_min_rows=int(os.environ.get("FREETOKEN_SPEC_SCRATCH_MIN_ROWS", "2")),
+                fetch_frac=float(os.environ.get("FREETOKEN_SPEC_FETCH_FRAC", "0.0")),
+                max_fetch_override=int(os.environ.get("FREETOKEN_SPEC_MAX_FETCH", "0")),
             )
         logger.info("spec routes: predictor %s, prefetch %s (p >= %.2f, at most %d per layer), learned eviction %s",
                     self.predictor_path, self.prefetch, self.threshold, M, self.evict)

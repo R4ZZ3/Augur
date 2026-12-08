@@ -1,0 +1,147 @@
+"""Regression tests for Track 1 (100% lossless Basalt + Augur systems stack)."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+import pytest
+import torch
+
+_bin = str(Path(sys.executable).parent)
+if _bin not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = _bin + os.pathsep + os.environ.get("PATH", "")
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def test_nvfp4_marlin_skip_and_split_bit_exact():
+    from freetoken.moe.fused_nvfp4 import (
+        fused_experts_decode_nvfp4_marlin,
+        fused_experts_decode_nvfp4_marlin_split,
+    )
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    M, top_k, H, inter, S = 8, 8, 2048, 512, 64
+    x = torch.randn(M, H, device=dev, dtype=torch.bfloat16)
+    gu_p = torch.randint(0, 256, (S, 2 * inter, H // 2), device=dev, dtype=torch.uint8)
+    gu_s = torch.randn(S, 2 * inter, H // 16, device=dev).abs().clamp(0.01, 4.0).to(torch.float8_e4m3fn)
+    gu_g = torch.randn(S, 2 * inter, device=dev, dtype=torch.float32).abs().clamp(0.01, 1.0)
+    dn_p = torch.randint(0, 256, (S, H, inter // 2), device=dev, dtype=torch.uint8)
+    dn_s = torch.randn(S, H, inter // 16, device=dev).abs().clamp(0.01, 4.0).to(torch.float8_e4m3fn)
+    dn_g = torch.randn(S, H, device=dev, dtype=torch.float32).abs().clamp(0.01, 1.0)
+
+    slots = torch.randint(0, S, (M, top_k), device=dev, dtype=torch.int32)
+    weights = torch.softmax(torch.randn(M, top_k, device=dev, dtype=torch.float32), dim=-1)
+    is_cpu = torch.rand(M, top_k, device=dev) < 0.42
+    is_fetched = (~is_cpu) & (torch.rand(M, top_k, device=dev) < 0.15)
+    resident = ((~is_cpu) & (~is_fetched)).reshape(-1).to(torch.int32)
+
+    slots_clamped = torch.where(is_cpu, torch.zeros_like(slots), slots)
+    slots_neg = torch.where(is_cpu, torch.full_like(slots, -1), slots)
+    weights_gpu = torch.where(is_cpu, torch.zeros_like(weights), weights)
+
+    ref = fused_experts_decode_nvfp4_marlin(x, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g, weights_gpu, slots_clamped)
+    out_skip = fused_experts_decode_nvfp4_marlin(x, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g, weights_gpu, slots_neg)
+    joined = [0]
+    out_split = fused_experts_decode_nvfp4_marlin_split(
+        x, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g, weights_gpu, slots_neg, resident, lambda: joined.__setitem__(0, joined[0] + 1),
+    )
+    assert torch.equal(ref, out_skip)
+    assert torch.equal(ref, out_split)
+    assert joined[0] == 1
+
+
+def test_row_aware_non_evicting_fetch_scratch():
+    from freetoken.moe.learned_evict import LearnedEvict, learned_ensure_hybrid
+
+    dev = torch.device("cuda")
+    L, E, POOL = 2, 16, 20
+
+    class DummyCache:
+        def __init__(self):
+            self.num_layers = L
+            self.num_experts = E
+            self.pool_sizes = [POOL]
+            self.pool_of_layer = [0] * L
+            self.slot_for_id = torch.full((L, E), -1, dtype=torch.int32, device=dev)
+            self.id_of_slot = torch.full((POOL,), -1, dtype=torch.int32, device=dev)
+            self.usage = torch.zeros((POOL,), dtype=torch.int64, device=dev)
+            self.step = torch.zeros((), dtype=torch.int64, device=dev)
+            self.src_indices = torch.zeros((E,), dtype=torch.int32, device=dev)
+            self.evict_slots = torch.zeros((E,), dtype=torch.int32, device=dev)
+            self.num_indices = torch.zeros((1,), dtype=torch.int64, device=dev)
+
+        def pool_state(self, layer_id):
+            return self.id_of_slot, self.usage
+
+    cache = DummyCache()
+    for s in range(8):
+        cache.id_of_slot[s] = s
+        cache.slot_for_id[0, s] = s
+        cache.usage[s] = 10 + s
+        cache.id_of_slot[8 + s] = E + s
+        cache.slot_for_id[1, s] = 8 + s
+        cache.usage[8 + s] = 10 + s
+
+    keep = torch.full((L, E), 0.80, dtype=torch.float32, device=dev)
+    keep[0, 10] = 0.10
+    keep[0, 11] = 0.95
+    keep[0, 12] = 0.15
+    keep[0, 0] = 0.50
+
+    rule = LearnedEvict(
+        keep=keep, valid=torch.ones((1,), dtype=torch.int32, device=dev),
+        target_of_layer=torch.arange(L, dtype=torch.int32, device=dev),
+        start_layer=0, counters=torch.zeros((3,), dtype=torch.int64, device=dev),
+        global_rule=True, admit_gate=True, admit_margin=0.0, use_victim_queue=True,
+        row_weight=1.0, scratch_slots=4, scratch_min_rows=2, fetch_frac=0.0, max_fetch_override=3,
+    )
+    rule.bind_cache(cache, queue_size=16)
+    rule.refresh_victims(cache)
+
+    q = torch.tensor([[10, 1], [10, 11], [10, 12], [10, 1]], dtype=torch.int32, device=dev)
+    w = torch.full((4, 2), 0.5, dtype=torch.float32, device=dev)
+    gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(cache, 0, q.clone(), w, rule, max_fetch=2, clamp=False)
+
+    assert gpu_slots[:, 0].tolist() == [16, 16, 16, 16]
+    assert gpu_slots[1, 1].item() == 0
+    assert gpu_slots[2, 1].item() == -1 and cpu_ids[2, 1].item() == 12
+    assert cache.slot_for_id[0, 10].item() == -1
+    assert cache.id_of_slot[16].item() == -1
+    assert cache.slot_for_id[0, 11].item() == 0 and cache.slot_for_id[0, 0].item() == -1
+
+
+def test_dflash_int8_codebooks_and_fp8_pruned_head():
+    from freetoken.kernel.triton.dflash import selector_walk
+    from freetoken.kernel.triton.fp8_pertensor_linear import fp8_pertensor_linear
+    from freetoken.models.dflash.model import _quantize_fp8_rows, _quantize_int8_rows
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    bs, slots, top_k, rank, V = 1, 7, 16, 256, 1024
+    ids = torch.randint(0, V, (bs, slots, top_k), device=dev, dtype=torch.int64)
+    unary = torch.randn(bs, slots, top_k, device=dev, dtype=torch.float32) * 5.0
+    state = torch.randn(bs, slots, rank, device=dev, dtype=torch.bfloat16)
+    anchor = torch.randint(0, V, (bs,), device=dev, dtype=torch.int64)
+    pre = torch.randn(V, rank, device=dev, dtype=torch.bfloat16) * 0.1
+    suc = torch.randn(V, rank, device=dev, dtype=torch.bfloat16) * 0.1
+    temp = torch.ones(bs, device=dev, dtype=torch.float32)
+    greedy = torch.ones(bs, device=dev, dtype=torch.bool)
+    uni = torch.rand(bs, slots, device=dev, dtype=torch.float32)
+
+    tok_ref, _ = selector_walk(ids, unary, state, anchor, pre, suc, temp, greedy, uni)
+    pre_q, pre_s = _quantize_int8_rows(pre)
+    suc_q, suc_s = _quantize_int8_rows(suc)
+    tok_q, _ = selector_walk(ids, unary, state, anchor, pre_q, suc_q, temp, greedy, uni, pre_scale=pre_s, suc_scale=suc_s)
+    assert (tok_ref == tok_q).float().mean().item() >= 0.85
+
+    w_head = torch.randn(4096, 2048, device=dev, dtype=torch.bfloat16) * 0.05
+    x = torch.randn(7, 2048, device=dev, dtype=torch.bfloat16)
+    logits_ref = torch.nn.functional.linear(x, w_head)
+    wf, sf = _quantize_fp8_rows(w_head)
+    logits_fp8 = fp8_pertensor_linear(x, wf, sf, None)
+    assert (logits_ref.argmax(-1) == logits_fp8.argmax(-1)).float().mean().item() >= 0.99
+    idx_test = torch.tensor([3, 7], device=dev, dtype=torch.int64)
+    wf.view(torch.uint8).index_copy_(0, idx_test, wf[:2].clone().view(torch.uint8))
+    assert torch.equal(wf[3].view(torch.uint8), wf[0].view(torch.uint8))

@@ -285,6 +285,13 @@ class DFlashProposer(Proposer):
         logger.info_rank0(f"speculative decoding: DFlash draft graphs captured for bs {sorted(self._graphs)}")
 
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
+        if self.draft.has_pruned_head:
+            recent: list[int] = []
+            for r in reqs:
+                if r.device_len > 0:
+                    recent.extend(r.input_ids[max(0, r.device_len - 8) : r.device_len].tolist())
+            if recent:
+                self.draft.update_draft_context_tokens(recent)
         bs = len(reqs)
         greedy = [r.sampling_params.is_greedy for r in reqs]
         padded = next((b for b in sorted(self._graphs) if b >= bs), None)
@@ -358,6 +365,13 @@ class DFlashProposer(Proposer):
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """The chunk's context rows into the ring and the window; a prefix hit's first chunk first rebuilds the ring from the restored window, and a tracked request's window is copied to its snapshot slot."""
+        if self.draft.has_pruned_head:
+            prompt_toks: list[int] = []
+            for req in batch.reqs:
+                if req.device_len > 0:
+                    prompt_toks.extend(req.input_ids[max(0, req.device_len - 2048) : req.device_len].tolist())
+            if prompt_toks:
+                self.draft.update_draft_context_tokens(prompt_toks)
         sink, self._prefill_sink = self._prefill_sink, None
         if sink.got != sink.wanted_layers:
             raise RuntimeError(

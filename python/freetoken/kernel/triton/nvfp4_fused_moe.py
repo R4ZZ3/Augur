@@ -73,6 +73,8 @@ def _decode_nvfp4_moe_kernel(
     A_ROW_IS_ROUTE: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
     compute_type: tl.constexpr,
+    route_mask_ptr=None,
+    MASK_MODE: tl.constexpr = 0,  # 0: all routes, 1: mask != 0, 2: mask == 0
 ):
     """Original LUT-gather serial-K decode GEMV. Kept as the A/B baseline; the production
     decode path is :func:`_decode_nvfp4_marlin_kernel`."""
@@ -85,6 +87,17 @@ def _decode_nvfp4_moe_kernel(
     n_mask = offs_n < N
 
     slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
+    run = True
+    if MASK_MODE != 0:
+        selected = tl.load(route_mask_ptr + route_id) != 0
+        run = selected if MASK_MODE == 1 else ~selected
+    if slot < 0:
+        tl.store(c_ptrs, tl.zeros((BLOCK_SIZE_N,), dtype=compute_type), mask=(route_id < total_routes) & n_mask & run)
+        return
+    if MASK_MODE != 0:
+        if not run:
+            return
     a_row = route_id if A_ROW_IS_ROUTE else token_id
     a_base = a_ptr + a_row * stride_am
 
@@ -129,7 +142,6 @@ def _decode_nvfp4_moe_kernel(
         weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
         accumulator = accumulator * weight
 
-    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
     tl.store(c_ptrs, accumulator.to(compute_type), mask=(route_id < total_routes) & n_mask)
 
 
@@ -185,6 +197,8 @@ def _decode_nvfp4_marlin_kernel(
     A_WIDE: tl.constexpr,         # activation rows are contiguous bf16/fp16, 16-byte aligned
     MUL_ROUTED_WEIGHT: tl.constexpr,
     compute_type: tl.constexpr,
+    route_mask_ptr=None,
+    MASK_MODE: tl.constexpr = 0,  # 0: all routes, 1: mask != 0, 2: mask == 0
 ):
     """Marlin-style NVFP4 decode GEMV: wide int32 weight loads + deferred reduction.
 
@@ -215,6 +229,17 @@ def _decode_nvfp4_marlin_kernel(
     n_mask = offs_n < N
 
     slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
+    run = True
+    if MASK_MODE != 0:
+        selected = tl.load(route_mask_ptr + route_id) != 0
+        run = selected if MASK_MODE == 1 else ~selected
+    if slot < 0:
+        tl.store(c_ptrs, tl.zeros((BLOCK_SIZE_N,), dtype=compute_type), mask=(route_id < total_routes) & n_mask & run)
+        return
+    if MASK_MODE != 0:
+        if not run:
+            return
     a_row = route_id if A_ROW_IS_ROUTE else token_id
     a_base = a_ptr + a_row * stride_am
 
@@ -290,7 +315,6 @@ def _decode_nvfp4_marlin_kernel(
         weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
         accumulator = accumulator * weight
 
-    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
     tl.store(c_ptrs, accumulator.to(compute_type), mask=(route_id < total_routes) & n_mask)
 
 

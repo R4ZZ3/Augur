@@ -30,6 +30,11 @@ def test_resolve_models_and_vram_tiers():
     assert q4.default_env["FREETOKEN_SPEC_CONF_STOP"] == "0.0"
     assert q4.default_env["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
     assert q4.default_env["FREETOKEN_SPEC_PREFETCH"] == "0"
+    assert q4.default_env["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert q4.default_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "4"
+    assert q4.default_env["FREETOKEN_SPEC_FETCH_FRAC"] == "0.30"
+    assert q4.default_env["FREETOKEN_DFLASH_PRUNE_VOCAB"] == "1"
+    assert q4.default_env["FREETOKEN_DFLASH_MLP_FP8"] == "1"
     assert "routing" in q4.allowed_trace_names()
     assert "accept" in q4.allowed_trace_names()
 

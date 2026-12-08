@@ -191,9 +191,51 @@ To verify generalization beyond coding with zero training contamination, we buil
 
 **Why `v3_h8_w512` is now the default (`model_registry.py`):** Offline replay slightly favored `w=1024` (`105.84` vs `106.33`), but live on RTX 4080 **`v3_h8_w512` beat `v3_h8_w1024` by `+4.65%` (`186/278` wins)** across every bucket because `w=1024`'s ~4x higher per-step MLP cost outweighs its tiny offline miss edge. Compared to `v2_h8`, `v3_h8_w512` is statistically tied in wall-clock `tok/s` while cutting hardware-invariant **`dc/step` on `10/11` buckets** (`-8.4%` on long 1k builds, `-5.6%` on open questions, `-5.2%` on MT-Bench).
 
+### E. Belady Discounted Next-Use Study (`arXiv:2611.15842`)
+
+Motivated by Bacon et al. (*Fewer Expert Transfers Without Changing Routing*, `arXiv:2611.15842`), we tested whether training our `w=512` predictor on exponentially discounted next-use targets (`gamma^(d-1)` over `h=16`, `gamma=0.80`) + Belady ranking loss fixes the flat `h=16` urgency blur (`107.84` vs `106.33` at `h=8`):
+
+- **Offline 3,800-slot replay (6 held-out buckets):** `belady_ret_h16_g80` dropped misses/step from `107.84` (flat `h=16`) to **`105.84`**, matching 2x-wider `v3_h8_w1024` (`105.85`) at `w=512` speed (`Oracle Belady h=16 = 83.94`, `OPT = 76.98`, `LRU = 145.36`).
+- **Live RTX 4080 A/B (`overnight_v4_belady_ab.json` + clean idle `fast40_belady_idle_check.json`):** `belady_ret_h16_g80` edged `v3_h8_w512` in `dc/step` (`46.86` vs `47.21`, winning `8/11` buckets), but in a clean idle Fast40 tie-breaker (`TTFT 2.374s` vs `2.380s`) trailed `-1.85% [-4.99%, +1.06%]` (`78.04 med / 82.78 tot` vs `78.50 / 85.29`, `19/40` wins). **Decision:** kept **`v3_h8_w512`** as the default predictor checkpoint.
+
+### F. Track 1: 100% Lossless Basalt + Augur Systems Stack
+
+Inspired by [Basalt](https://github.com/jesdga95/basalt) (MIT) and engineered on top of our `v3_h8_w512` learned eviction stack, Track 1 adds four strictly **100% lossless** systems upgrades (target weights and full `248,320`-vocab verification remain untouched):
+
+1. **NVFP4 `slot < 0` skip + 3-Way Overlap (`FREETOKEN_NVFP4_SKIP_INACTIVE=1`, `FREETOKEN_OVERLAP_RESIDENT=1`):** Marlin NVFP4 kernel skips inactive rows (`slot < 0`) in-kernel and executes Pass-1 resident GPU GEMM in parallel with PCIe hot fetch and CPU cold-miss compute, followed by Pass-2 for newly fetched slots (`40/40` exact greedy parity).
+2. **Row-Aware `bus_by_rows` + Non-Evicting `fetch_scratch` + Adaptive Fetch Cap (`ROW_WEIGHT=1.0`, `FETCH_SCRATCH=4`, `SCRATCH_MIN_ROWS=2`, `MAX_FETCH=4`, `FETCH_FRAC=0.30`):** Prioritizes missed experts hit by multiple draft rows; routes cold multi-row misses through a `4`-slot (`~6.8 MiB`) non-evicting scratch pool so permanent learned-cache residents are not displaced; caps PCIe fetches at `30%` of layer misses (max `4`).
+3. **Pruned `32K+1K` FP8 DFlash2 Draft Head + `int8` Selector Codebooks (`FREETOKEN_DFLASH_PRUNE_VOCAB=1`):** Projects only `32,768` frequent base tokens (bootstrapped from Basalt's `data/draft-vocab/qwen4-mtp.txt` + empirical traces in `qwen4_draft_vocab_32k.pt`) plus a live `1,024`-token context ring updated from CPU `req.input_ids` (`0` GPU-to-CPU syncs), cutting draft LM-head latency `20.8x` (`1.683 ms -> 0.081 ms`).
+4. **MLP-Only FP8 DFlash2 Drafter (`FREETOKEN_DFLASH_MLP_FP8=1`):** Quantizes only DFlash2's large MLP projections to FP8 (keeping `fc`/`qkv`/`o` in fast cuBLAS BF16), preserving acceptance length (`AL 3.34` vs `3.33` BF16) while freeing `~235 MiB` net VRAM for `+293` extra permanent MoE slots (`3,800 -> 4,093`) under `--moe-cache-auto`.
+5. **Idle-Gap Async Promotion (Upgrade 4):** Skipped by profiling: Track 1 averages `1.40` copies/layer (`~105-150 us` via `StripedDemand`), already hidden behind the `~180 us` Pass-1 + CPU overlap window.
+
+#### 1. Incremental Fast40 Ablations (Same-Session Paired A/B, RTX 4080 16 GB)
+
+| Step / Arm | Slots | Med / Tot (tok/s) | Paired Delta vs Control `[95% CI]` (Wins) | Notes / Decision |
+| :--- | :---: | :---: | :---: | :--- |
+| **U1b: `v3_skip_3way`** vs `v3_old_clamped` | 3,800 | 83.2 / **90.6** vs 78.7 / 86.1 | **`+4.70%` `[+3.31, +6.03]` (35/40)** | **KEPT** (`40/40` exact greedy match) |
+| U2a: Fixed `max_fetch=4` (`u2_row_sc_f4`) | 3,800 | - | `-10.50%` | REJECTED (PCIe stalls past Pass-1) |
+| U2b: Fixed `max_fetch=2` (`u2_row_sc_f2`) | 3,800 | - | `-1.36%` | REJECTED (cold 2-row misses displaced hot admissions) |
+| **U2c: Adaptive `fetch_frac=0.30, max=4`** vs U1b | 3,800 | - | **`+1.19%` `[-1.64, +3.89]` (25/40)** | **KEPT** (`dc/step 61.67 -> 59.54`, `-3.5%`) |
+| **U3a: Pruned `32K+1K` FP8 Head + `int8` Codebooks** vs U1b | 3,800 | **93.8 tot** vs 88.4 tot | **`+7.26%` `[+3.41, +11.50]` (29/40)** | **KEPT** (draft head `20.8x` faster) |
+| U3b: Full DFlash FP8 (`fc`/`qkv`/`o` + MLP) vs U2c+U3a | 3,800 | - | `-8.76%` | REJECTED (`+0.38 ms` Triton overhead, `-0.18 AL` on opencode) |
+| **U3c: MLP-Only FP8 + `--moe-cache-auto`** vs U2c+U3a (`3,800`) | **4,093** | **95.0 / 101.8** vs 94.2 tot | **`+9.57%` `[+6.24, +13.05]` (32/40)** | **KEPT** (`+293` MoE slots, `AL 3.34` vs `3.33` BF16) |
+
+#### 2. Strictly Same-Session Idle 4-Arm Controlled 278-Request Benchmark (`overnight_track1_clean_4arm.json`)
+
+All four arms ran back-to-back on an idle RTX 4080 16 GB (`1,112` requests, `0` errors, greedy `temperature=0.0`, `--memory-ratio 0.86`, `1.81` to `2.01 GiB` free VRAM after CUDA graphs, zero WDDM spikes):
+
+| Arm | Slots | Free VRAM | TTFT | Coding (78)<br/>*med / tot* | Diverse Single (100)<br/>*med / tot* | Diverse Multi (100)<br/>*med / tot* | **Grand Total (278)**<br/>*med / tot (E2E)* | vs. Plain LRU `[95% CI]` (Wins) | vs. `v3_h8_w512` `[95% CI]` (Wins) | `dc/step` | `AL` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`plain_lru`** | 3,800 | 1.85 GiB | 2.284s | 76.2 / 76.8 | 76.6 / 79.2 | 73.7 / 74.7 | 75.7 / 76.9 *(49.9)* | baseline | - | - | 3.264 |
+| **`v3_h8_w512`** | 3,800 | 1.81 GiB | 2.393s | 89.0 / 88.7 | 86.0 / 90.6 | 82.4 / 83.8 | 86.1 / 87.4 *(53.0)* | **`+14.29%` `[+12.99, +15.56]`** (249/278) | baseline | 46.97 | 3.259 |
+| **`track1_3800`** | 3,800 | 2.01 GiB | 2.368s | 96.8 / 97.9 | 99.1 / 102.7 | 85.9 / 86.3 | **93.2 / 94.7** *(56.0)* | **`+26.05%` `[+24.27, +27.77]`** (**266/278**) | **`+10.76%` `[+9.27, +12.35]`** (**220/278**) | 42.45 (`-9.6%`) | 3.220 |
+| **`track1_auto`** | **3,916** | 1.84 GiB | 2.406s | **101.2 / 102.4** | **101.9 / 103.3** | **87.5 / 87.8** | **96.4 / 96.5** *(56.3)* | **`+28.04%` `[+26.21, +29.91]`** (**268/278**) | **`+12.46%` `[+10.94, +14.10]`** (**226/278**) | **40.24** (`-14.3%`) | 3.180 |
+
+*Per-bucket highlights (`track1_auto` vs `v3_h8_w512`): Coding `+17.69% [+14.71, +20.95]` (`75/78` wins; `107.6 med` on 1,024-tok builds, `126.5 med` on No-Harness, `97.9-98.8 tot` on OpenCode), Diverse Single `+15.07% [+12.67, +17.54]` (`88/100` wins; `177.9 med` on Math for `track1_3800` / `170.5 med` for `track1_auto`, `131.1 med` on Science), Diverse Multi `+5.78% [+3.53, +7.97]` (`63/100` wins; `91.5 med / 91.0 tot` MT-Bench, `81.7 med / 81.8 tot` WildBench Deep with zero WDDM spikes). Note: on headless Linux 16 GB, `--memory-ratio 0.88` expands `track1_auto` further to `~4,093` slots (`+30.5%` vs LRU).*
+
 ---
 
-## 6. Recommended Serving Command (RTX 4080 16 GB, `v3_h8_w512` via HF Auto-Download)
+## 6. Recommended Serving Command (RTX 4080 16 GB, `v3_h8_w512` + Track 1 Lossless)
 
 ```bash
 FREETOKEN_PIN_BUDGET_GB=44 \
@@ -210,11 +252,20 @@ FREETOKEN_SPEC_ADMIT_MARGIN=0.0 \
 FREETOKEN_SPEC_VICTIM_QUEUE=1 \
 FREETOKEN_SPEC_CONF_STOP=0.0 \
 FREETOKEN_SPEC_CONF_MIN_ROWS=1 \
+FREETOKEN_NVFP4_SKIP_INACTIVE=1 \
+FREETOKEN_OVERLAP_RESIDENT=1 \
+FREETOKEN_SPEC_ROW_WEIGHT=1.0 \
+FREETOKEN_SPEC_FETCH_SCRATCH=4 \
+FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2 \
+FREETOKEN_SPEC_MAX_FETCH=4 \
+FREETOKEN_SPEC_FETCH_FRAC=0.30 \
+FREETOKEN_DFLASH_PRUNE_VOCAB=1 \
+FREETOKEN_DFLASH_MLP_FP8=1 \
 python -m freetoken.cli serve \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \
   --text-model-only --cache-type radix \
   --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
-  --memory-ratio 0.88 --num-pages 384 --max-seq-len-override 24576 \
+  --memory-ratio 0.86 --num-pages 384 --max-seq-len-override 24576 \
   --ple-backend pinned --embed-weights host \
   --moe-strategy hybrid --moe-hybrid-max-fetch 2 --expert-load bounded --pretouch-host-banks \
   --moe-cache-scope unified --moe-cache-auto \
@@ -224,11 +275,15 @@ python -m freetoken.cli serve \
   --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
 
+*(Use `--memory-ratio 0.86` on 16 GB Windows/WSL2 to keep `>=1.45 GiB` WDDM headroom; headless Linux 16 GB can use `0.88` for `~4,093` slots.)*
+
 ---
 
 ## 7. Completed Milestones & Next Ideas
 
 - [x] **Combined `NowNet` + `FutureNet` & admission-gated prefetch tested** — proved negative (`-10.1%` at 88.9% precision) under `hybrid f=2`; prefetch stays OFF.
 - [x] **Longer-horizon `FutureNet` (`future_steps=8`) + CosineAnnealingLR + Round-3 `9k`-trace scaling** — validated offline and across `278` live zero-leakage coding/non-coding single-turn & multi-turn requests; promoted **`v3_h8_w512`** (`+4.65%` live vs `w=1024`, lower `dc/step` than `v2_h8` on `10/11` buckets).
+- [x] **Belady discounted next-use study (`arXiv:2611.15842`)** — solved flat `h=16` offline (`107.84 -> 105.84`), edged `dc/step` (`46.86` vs `47.21`), but trailed `-1.85%` on idle Fast40; kept `v3_h8_w512`.
+- [x] **Track 1 (100% Lossless Basalt + Augur Systems Stack)** — shipped NVFP4 3-way overlap, row-aware `fetch_scratch`, adaptive 30% fetch cap, `32K+1K` pruned FP8 DFlash2 head, `int8` codebooks, and MLP-only FP8 drafter (`96.4 med / 96.5 tot`, `+28.04%` vs Plain LRU / `+12.46%` vs `v3_h8_w512`, `268/278` wins; `+10.76%` / `220/278` wins at identical pinned `3,800` slots, zero WDDM spikes at `--memory-ratio 0.86`). Credits to [Basalt](https://github.com/jesdga95/basalt) (MIT) for the `bus_by_rows`, `fetch_scratch`, adaptive fetch ratio, and pruned Qwen4 draft vocab designs.
 - [x] **Native Hugging Face `FREETOKEN_SPEC_PREDICTOR=auto` loading** — `RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor` hosts `v3_h8_w512_base.pt` (default), `v3_h8_w1024_base.pt`, and `v2_h8_base.pt`.
-- [ ] **Default `FREETOKEN_SPEC_CONF_STOP=0.0` when `FREETOKEN_SPEC_ACCEPT_HEAD` is unset** in `spec_routes.py` so eviction-only runs never silently trigger heuristic stopping.
+- [ ] **Track 2 (Opt-In Compact Weights / Non-Lossless Flag)** — optional calibrated NVFP4 / reduced-precision expert or KV modes behind explicit opt-in flags, keeping Track 1 strictly 100% lossless by default.

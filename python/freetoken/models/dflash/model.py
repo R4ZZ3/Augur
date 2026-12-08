@@ -7,22 +7,53 @@ The draft KV holds context rows (target features through ``fc`` and ``hidden_nor
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
 from freetoken.kernel.backend import is_flashinfer_installed
 from freetoken.kernel.triton.dflash import grouped_conv, norm_rope_store, ring_attention, ring_attention_workspace, selector_walk
+from freetoken.kernel.triton.fp8_pertensor_linear import fp8_pertensor_linear
 from freetoken.layers import LinearQKVMerged, LinearReplicated, LinearRowParallel, OPList, RMSNorm, RMSNormFused
 from freetoken.layers.base import BaseOP
 from freetoken.layers.quantization import NoQuantConfig, QuantConfig, QuantKind, finalize_quant
 from freetoken.models.blocks import GatedMLP
 from freetoken.models.gguf.reader import is_gguf_path
-from freetoken.utils import cached_load_hf_config, torch_dtype
+from freetoken.utils import cached_load_hf_config, init_logger, torch_dtype
 
 from .config import DFlashDraftConfig
 from .gguf import gguf_quant, iter_gguf_weights, kv_context_weights
 from .weight import iter_weights
+
+logger = init_logger(__name__)
+
+
+def _quantize_fp8_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-row FP8 E4M3 quantization (one FP32 scale per row)."""
+    wf = w.float()
+    sc = (wf.abs().amax(dim=1).clamp(min=1e-6) / 448.0).contiguous()
+    wq = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    return wq, sc
+
+
+def _quantize_int8_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-row int8 symmetric quantization (one FP32 scale per row)."""
+    wf = w.float()
+    sc = (wf.abs().amax(dim=1).clamp(min=1e-6) / 127.0).contiguous()
+    wq = (wf / sc[:, None]).round().clamp(-127.0, 127.0).to(torch.int8).contiguous()
+    return wq, sc
+
+
+class _Fp8W8A16Linear(BaseOP):
+    """Compact on-the-fly per-row FP8 W8A16 replacement for BF16 DFlash 2 drafter projections."""
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        self.weight, self.weight_scale = _quantize_fp8_rows(weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return fp8_pertensor_linear(x, self.weight, self.weight_scale, None)
 
 
 @dataclass
@@ -86,12 +117,20 @@ class DFlashCandidateSelector(BaseOP):
         )
         self.predecessor_codebook = torch.empty(config.vocab_size, config.selector_rank)
         self.successor_codebook = torch.empty(config.vocab_size, config.selector_rank)
+        self._pre_scale: torch.Tensor | None = None
+        self._suc_scale: torch.Tensor | None = None
+
+    def quantize_codebooks_int8(self) -> None:
+        """Compress BF16 selector codebooks to per-row int8 + FP32 scale (~121 MiB saved on 248K vocab)."""
+        self.predecessor_codebook, self._pre_scale = _quantize_int8_rows(self.predecessor_codebook)
+        self.successor_codebook, self._suc_scale = _quantize_int8_rows(self.successor_codebook)
 
     def sample_path(self, candidate_ids, unary_logits, hidden, anchor, temperature, greedy, uniforms) -> tuple[torch.Tensor, torch.Tensor]:
         """Walk one path over the ``[bs, k, K]`` candidates: argmax on ``greedy`` rows, else drawn with ``uniforms`` from softmax(scores / temperature); returns the tokens ``[bs, k]`` and the q each was drawn from ``[bs, k, K]``."""
         return selector_walk(
             candidate_ids, unary_logits, self.hidden_projection.forward(hidden), anchor,
             self.predecessor_codebook, self.successor_codebook, temperature, greedy, uniforms,
+            pre_scale=self._pre_scale, suc_scale=self._suc_scale,
         )
 
 
@@ -109,6 +148,15 @@ class DFlash2DraftModel(BaseOP):
         # the target's own modules; underscore names keep them out of this module's state dict
         self._embed_tokens = getattr(target_model.model, "_normed_embedding", target_model.model.embed_tokens)
         self._lm_head = target_model.lm_head
+        self._draft_lm_w: torch.Tensor | None = None
+        self._draft_lm_s: torch.Tensor | None = None
+        self._draft_vocab_ids: torch.Tensor | None = None
+        self._draft_base_n: int = 0
+        self._draft_ctx_n: int = 0
+        self._draft_base_set: frozenset[int] = frozenset()
+        self._draft_ctx_list: list[int] = []
+        self._draft_ctx_set: set[int] = set()
+        self._draft_ctx_cursor: int = 0
         if is_flashinfer_installed():
             from flashinfer import top_k
 
@@ -149,10 +197,126 @@ class DFlash2DraftModel(BaseOP):
         for op in (draft.fc, draft.layers, draft.candidate_selector):
             finalize_quant(op)
         layers = draft.layers.op_list
-        draft._kv_all = qkv[:, layers[0].self_attn.q_size :] if float_qkv else kv_context_weights(model_path, config, device, dtype)
+        draft._kv_all = qkv[:, layers[0].self_attn.q_size :].contiguous() if float_qkv else kv_context_weights(model_path, config, device, dtype)
         draft._k_norms = torch.stack([layer.self_attn.k_norm.weight for layer in layers]).contiguous()
         draft._mask_embedding = draft._embed_tokens.forward(torch.tensor([config.mask_token_id], device=device))[0]
+        # Track 1 Upgrade 3B: optional on-the-fly 8-bit drafter compression (100% lossless on verified target outputs).
+        if os.getenv("FREETOKEN_DFLASH_FP8", "0") == "1" and float_qkv:
+            draft.fc = _Fp8W8A16Linear(draft.fc.weight)
+            for layer in layers:
+                q_sz = layer.self_attn.q_size
+                layer.self_attn.qkv_proj = _Fp8W8A16Linear(layer.self_attn.qkv_proj.weight)
+                layer.self_attn.q_size = q_sz
+                layer.self_attn.o_proj = _Fp8W8A16Linear(layer.self_attn.o_proj.weight)
+                layer.mlp.gate_up_proj = _Fp8W8A16Linear(layer.mlp.gate_up_proj.weight)
+                layer.mlp.down_proj = _Fp8W8A16Linear(layer.mlp.down_proj.weight)
+            draft.candidate_selector.quantize_codebooks_int8()
+            del qkv, qkv_slices, loaded
+            torch.cuda.empty_cache()
+            logger.info_rank0("DFlash 2 drafter quantized on-the-fly to FP8 W8A16 projections + int8 selector codebooks")
+        elif os.getenv("FREETOKEN_DFLASH_MLP_FP8", "0") == "1" and float_qkv:
+            for layer in layers:
+                layer.mlp.gate_up_proj = _Fp8W8A16Linear(layer.mlp.gate_up_proj.weight)
+                layer.mlp.down_proj = _Fp8W8A16Linear(layer.mlp.down_proj.weight)
+            draft.candidate_selector.quantize_codebooks_int8()
+            torch.cuda.empty_cache()
+            logger.info_rank0("DFlash 2 MLP quantized to FP8 W8A16 + int8 selector codebooks (fc/attn kept BF16)")
+        elif os.getenv("FREETOKEN_DFLASH_CODEBOOK_INT8", "0") == "1":
+            draft.candidate_selector.quantize_codebooks_int8()
+            torch.cuda.empty_cache()
+            logger.info_rank0("DFlash 2 selector codebooks quantized on-the-fly to int8")
+        # Track 1 Upgrade 3A: optional pruned FP8 draft LM-head (compact base vocab + dynamic context ring).
+        if os.getenv("FREETOKEN_DFLASH_PRUNE_VOCAB", "0") == "1":
+            draft._init_pruned_draft_head(device)
         return draft
+
+    @property
+    def has_pruned_head(self) -> bool:
+        return self._draft_lm_w is not None
+
+    def _init_pruned_draft_head(self, device: torch.device) -> None:
+        head = self._lm_head
+        if getattr(head, "tp_size", 1) != 1 or getattr(head, "tied_embedding", None) is not None:
+            logger.warning("DFlash pruned draft vocab requires tp=1 untied lm_head; falling back to full head")
+            return
+        w_full = getattr(head, "weight", None)
+        if w_full is None or w_full.ndim != 2 or w_full.shape[0] < self.config.vocab_size:
+            logger.warning("DFlash pruned draft vocab: unsupported lm_head weight; falling back to full head")
+            return
+        v_base = int(os.getenv("FREETOKEN_DFLASH_VOCAB_SIZE", "32768"))
+        c_ctx = int(os.getenv("FREETOKEN_DFLASH_CTX_SLOTS", "1024"))
+        vocab_path = os.getenv("FREETOKEN_DFLASH_VOCAB_FILE", "")
+        if not vocab_path:
+            default_p = Path(__file__).resolve().parents[2] / "spec" / "dflash" / "qwen4_draft_vocab_32k.pt"
+            vocab_path = str(default_p)
+        if not Path(vocab_path).exists():
+            logger.warning("DFlash pruned draft vocab file %s not found; falling back to full head", vocab_path)
+            return
+        raw_ids = torch.load(vocab_path, map_location="cpu", weights_only=True).to(torch.int64).tolist()
+        raw_ids = [int(t) for t in raw_ids if 0 <= int(t) < self.config.vocab_size]
+        total_v = v_base + c_ctx
+        if len(raw_ids) < total_v:
+            seen = set(raw_ids)
+            for t in range(self.config.vocab_size):
+                if t not in seen:
+                    raw_ids.append(t)
+                    seen.add(t)
+                    if len(raw_ids) >= total_v:
+                        break
+        ids = raw_ids[:total_v]
+        self._draft_base_n = v_base
+        self._draft_ctx_n = c_ctx
+        self._draft_base_set = frozenset(ids[:v_base])
+        self._draft_ctx_list = list(ids[v_base:total_v])
+        self._draft_ctx_set = set(self._draft_ctx_list)
+        self._draft_ctx_cursor = 0
+        self._draft_vocab_ids = torch.tensor(ids, dtype=torch.int64, device=device)
+        rows = w_full.index_select(0, self._draft_vocab_ids)
+        self._draft_lm_w, self._draft_lm_s = _quantize_fp8_rows(rows)
+        mb = (self._draft_lm_w.nbytes + self._draft_lm_s.nbytes + self._draft_vocab_ids.nbytes) / (1 << 20)
+        logger.info_rank0(
+            f"DFlash 2 pruned FP8 draft head enabled: {v_base} base + {c_ctx} dynamic ctx = {total_v} rows "
+            f"({mb:.1f} MiB VRAM, target verify stays full {self.config.vocab_size} vocab)"
+        )
+
+    def update_draft_context_tokens(self, token_ids: list[int]) -> None:
+        """Insert novel prompt/conversation tokens into the dynamic context ring in-place (CUDA-graph safe)."""
+        if self._draft_lm_w is None or self._draft_ctx_n <= 0 or not token_ids:
+            return
+        base_set = self._draft_base_set
+        ctx_set = self._draft_ctx_set
+        ctx_list = self._draft_ctx_list
+        vocab_lim = self.config.vocab_size
+        novel: list[int] = []
+        seen_new: set[int] = set()
+        for t in token_ids:
+            if 0 <= t < vocab_lim and t not in base_set and t not in ctx_set and t not in seen_new:
+                novel.append(t)
+                seen_new.add(t)
+        if not novel:
+            return
+        if len(novel) > self._draft_ctx_n:
+            novel = novel[-self._draft_ctx_n :]
+        slots: list[int] = []
+        cur = self._draft_ctx_cursor
+        c_ctx = self._draft_ctx_n
+        v_base = self._draft_base_n
+        for t in novel:
+            old = ctx_list[cur]
+            ctx_set.discard(old)
+            ctx_list[cur] = t
+            ctx_set.add(t)
+            slots.append(v_base + cur)
+            cur = (cur + 1) % c_ctx
+        self._draft_ctx_cursor = cur
+        dev = self._draft_lm_w.device
+        t_ids = torch.tensor(novel, dtype=torch.int64, device=dev)
+        s_idx = torch.tensor(slots, dtype=torch.int64, device=dev)
+        rows = self._lm_head.weight.index_select(0, t_ids)
+        wq, sc = _quantize_fp8_rows(rows)
+        self._draft_lm_w.view(torch.uint8).index_copy_(0, s_idx, wq.view(torch.uint8))
+        self._draft_lm_s.index_copy_(0, s_idx, sc)
+        self._draft_vocab_ids.index_copy_(0, s_idx, t_ids)
 
     def make_dflash_ring(self, max_rows: int, block: int, ring_len: int, max_position: int, device: torch.device) -> DFlashRing:
         """A zeroed ring of ``ring_len`` positions for ``max_rows`` table rows, drafting blocks of ``block`` tokens at positions below ``max_position``."""
@@ -217,6 +381,13 @@ class DFlash2DraftModel(BaseOP):
 
     def compute_candidates(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The target head's top-K token ids and their fp32 logits over ``hidden [..., H]``, best first, so a tie in the walk takes the first."""
-        vals, ids = self._top_k(self._lm_head.logits(hidden.reshape(-1, hidden.shape[-1])), self.config.selector_top_k)
+        x2d = hidden.reshape(-1, hidden.shape[-1])
+        if self._draft_lm_w is not None:
+            logits = fp8_pertensor_linear(x2d, self._draft_lm_w, self._draft_lm_s, None)
+            vals, local_ids = self._top_k(logits, self.config.selector_top_k)
+            ids = self._draft_vocab_ids[local_ids.long()]
+            shape = hidden.shape[:-1] + (-1,)
+            return ids.view(shape), vals.float().view(shape)
+        vals, ids = self._top_k(self._lm_head.logits(x2d), self.config.selector_top_k)
         shape = hidden.shape[:-1] + (-1,)
         return ids.long().view(shape), vals.float().view(shape)

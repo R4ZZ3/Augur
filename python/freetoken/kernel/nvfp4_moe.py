@@ -103,6 +103,8 @@ def decode_gemm_marlin(
     topk_ids: torch.Tensor,
     mul_routed_weight: bool,
     a_row_is_route: bool,
+    route_mask: torch.Tensor | None = None,
+    mask_mode: int = 0,
 ) -> None:
     """Marlin-style decode GEMV: int32 wide loads + deferred reduction
     (:func:`_decode_nvfp4_marlin_kernel`). ``packed`` is the uint8 ``[S, N, K//2]`` bank;
@@ -141,6 +143,8 @@ def decode_gemm_marlin(
         A_WIDE=a_wide,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         compute_type=_tl_dtype(c.dtype),
+        route_mask_ptr=route_mask,
+        MASK_MODE=mask_mode,
         num_warps=_DECODE_MARLIN_WARPS,
     )
 

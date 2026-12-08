@@ -17,6 +17,7 @@ experts into a GPU slot cache. Rules every kernel here follows:
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -39,6 +40,7 @@ class TritonNvfp4MoEKernel(MoEKernel):
 
     name = "triton"
     cpu_format = "nvfp4"
+    supports_inactive_slots = os.getenv("FREETOKEN_NVFP4_SKIP_INACTIVE", "1") != "0"
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         reason = self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
@@ -76,6 +78,17 @@ class TritonNvfp4MoEKernel(MoEKernel):
         if is_prefill:
             return fused_experts_nvfp4(x, *banks, topk_weights, topk_ids, view.n, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
         return fused_experts_decode_nvfp4_marlin(x, *banks, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
+
+    def apply_split(self, layer, x, topk_weights, topk_ids, view: ExpertView, resident: torch.Tensor, join):
+        from freetoken.moe.fused_nvfp4 import fused_experts_decode_nvfp4_marlin_split
+
+        t = view.tensors
+        banks = (t["gate_up"], t["gate_up_scale"], t["gate_up_global"], t["down"], t["down_scale"], t["down_global"])
+        alpha, limit = float(layer.alpha), limit_or_inf(layer)
+        return fused_experts_decode_nvfp4_marlin_split(
+            x, *banks, topk_weights, topk_ids, resident, join,
+            layer.activation, layer.apply_router_weight_on_input, alpha, limit,
+        )
 
 
 class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):

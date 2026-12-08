@@ -231,8 +231,9 @@ def norm_rope_store(
 
 @triton.jit
 def _selector_kernel(
-    ids_ptr, unary_ptr, state_ptr, anchor_ptr, pre_ptr, suc_ptr, temp_ptr, greedy_ptr, u_ptr, tok_ptr, q_ptr,
-    SLOTS: tl.constexpr, TOP_K: tl.constexpr, RANK: tl.constexpr,
+    ids_ptr, unary_ptr, state_ptr, anchor_ptr, pre_ptr, suc_ptr, pre_s_ptr, suc_s_ptr,
+    temp_ptr, greedy_ptr, u_ptr, tok_ptr, q_ptr,
+    SLOTS: tl.constexpr, TOP_K: tl.constexpr, RANK: tl.constexpr, SCALED: tl.constexpr = False,
 ):
     b = tl.program_id(0)
     c = tl.arange(0, TOP_K)
@@ -243,8 +244,13 @@ def _selector_kernel(
     for slot in tl.static_range(SLOTS):
         base = (b * SLOTS + slot) * TOP_K
         cand = tl.load(ids_ptr + base + c)
-        w = tl.load(pre_ptr + prev * RANK + r).to(tl.float32) * tl.load(state_ptr + (b * SLOTS + slot) * RANK + r).to(tl.float32)
+        pre_row = tl.load(pre_ptr + prev * RANK + r).to(tl.float32)
+        if SCALED:
+            pre_row = pre_row * tl.load(pre_s_ptr + prev).to(tl.float32)
+        w = pre_row * tl.load(state_ptr + (b * SLOTS + slot) * RANK + r).to(tl.float32)
         keys = tl.load(suc_ptr + cand[:, None] * RANK + r[None, :]).to(tl.float32)
+        if SCALED:
+            keys = keys * tl.load(suc_s_ptr + cand).to(tl.float32)[:, None]
         scores = tl.load(unary_ptr + base + c) + tl.sum(keys * w[None, :], axis=1)
         if greedy:
             best = tl.max(scores, axis=0)
@@ -263,7 +269,7 @@ def _selector_kernel(
         tl.store(tok_ptr + b * SLOTS + slot, prev)
 
 
-def selector_walk(ids, unary, state, anchor, pre, suc, temperature, greedy, uniforms):
+def selector_walk(ids, unary, state, anchor, pre, suc, temperature, greedy, uniforms, pre_scale=None, suc_scale=None):
     """One path through the candidate lattice per request: slot e scores ``unary[e] + <pre[prev] * state[e], suc[cand]>`` for the chosen predecessor only.
 
     Argmax on ``greedy`` rows, else drawn from softmax(scores / temperature) with ``uniforms``; returns tokens ``[bs, slots]`` and q ``[bs, slots, top_k]``.
@@ -271,8 +277,11 @@ def selector_walk(ids, unary, state, anchor, pre, suc, temperature, greedy, unif
     bs, slots, top_k = ids.shape
     tokens = torch.empty(bs, slots, dtype=torch.int64, device=ids.device)
     q = torch.empty(bs, slots, top_k, dtype=torch.float32, device=ids.device)
+    scaled = pre_scale is not None and suc_scale is not None
     _selector_kernel[(bs,)](
-        ids, unary, state, anchor, pre, suc, temperature, greedy, uniforms, tokens, q,
-        SLOTS=slots, TOP_K=top_k, RANK=pre.shape[1], num_warps=4,
+        ids, unary, state, anchor, pre, suc,
+        pre_scale if scaled else unary, suc_scale if scaled else unary,
+        temperature, greedy, uniforms, tokens, q,
+        SLOTS=slots, TOP_K=top_k, RANK=pre.shape[1], SCALED=scaled, num_warps=4,
     )
     return tokens, q

@@ -238,6 +238,15 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
             "FREETOKEN_SPEC_CONF_STOP": "0.0",
             "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_NVFP4_SKIP_INACTIVE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_DFLASH_PRUNE_VOCAB": "1",
+            "FREETOKEN_DFLASH_MLP_FP8": "1",
         },
         default_cli_flags=(
             "--text-model-only",
@@ -259,16 +268,17 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--tool-call-parser", "qwen3_coder",
         ),
         policy_summary={
-            "eviction": "on (v3_h8_w512 learned global eviction trained on 8,993 traces / 729.6k verify steps incl. 1024-tok & live 4-turn multi-turn, future_steps=8, width=512 + O(1) victim queue; beat v3_h8_w1024 by +4.65% live across 278 paired reqs due to ~4x lower MLP step cost)",
+            "eviction": "on (v3_h8_w512 learned global eviction trained on 8,993 traces / 729.6k verify steps, future_steps=8, width=512 + O(1) victim queue; beat v3_h8_w1024 by +4.65% live across 278 paired reqs)",
             "admission_gate": "on (admit_margin=0.0; cold misses execute on CPU hybrid lane with zero PCIe stall)",
+            "track1_lossless": "on (NVFP4 3-way resident/PCIe/CPU overlap + row-aware bus_by_rows + 4-slot non-evicting fetch_scratch + adaptive 30% fetch cap + 32K+1K pruned FP8 DFlash2 draft head + int8 selector codebooks + MLP-only FP8 drafter; +28.0% vs LRU / +12.5% vs v3 baseline across 278 idle reqs, +10.8% at identical 3,800 slots, 100% lossless)",
             "specdec_pruning": "off by default with v3/v2_h8 (pure learned eviction + admit beats SpecDec++ across all suites with 0 AL loss)",
             "prefetch": "off (even admission-gated prefetch at 88.9% precision regressed -10.1% under hybrid f=2 by converting free CPU-lane misses into +30% H2D traffic)",
         },
         vram_tiers={
             16: VramTierSpec(
-                16, 24576, 384, 0.88,
+                16, 24576, 384, 0.86,
                 extra_cli_flags=("--max-seq-len-override", "24576"),
-                note="Requires >=48-64 GB host RAM for pinned FP8 PLE (19.1 GiB) + experts. ~3,800-4,012 / 10,240 slots on RTX 4080 16 GB (0.14 GiB NVFP4 KV via qsa_sparse page_size=64); validated with v2_h8 at 87.6 OpenCode / 76.8 Pi / 108.9 No-Harness tok/s (+19.5% to +21.3% vs LRU, 0 AL loss).",
+                note="Requires >=48-64 GB host RAM for pinned FP8 PLE (19.1 GiB) + experts. Track 1 frees ~200+ MiB net VRAM on DFlash2 for ~3,916 / 10,240 auto slots on RTX 4080 16 GB at memory_ratio=0.86 (1.84 GiB free WDDM headroom, zero spikes; 0.88 yields ~4,093 slots on headless Linux). Validated at 96.4 med / 96.5 tot tok/s across 278 idle multi-domain reqs (+28.0% vs LRU, +12.5% vs v3 baseline, 100% lossless).",
             ),
             24: VramTierSpec(
                 24, 65536, 1024, 0.88,

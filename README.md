@@ -14,8 +14,8 @@ Big MoE models do not fit in consumer GPU VRAM. Hybrid engines like **Strata**, 
 
 ### Headline Results (RTX 4080 16 GB, 64 GB RAM, 100% Lossless)
 
-- **Qwen4-35B-A3B NVFP4 + DFlash2 (43.7 GB on 16 GB VRAM, 24k ctx):** **103.5 to 121.2 tok/s live coding decode** (`101.3 tok/s` E2E on Pi Snake in `38.3s`, **2.09x to 2.21x faster decode** vs. FreeToken MTP `k=3` offload), enabled by our day-0 DFlash2 causal GQA + 1-stream HC-mix tap fixes (`GSM8K AL: 3.69 → 5.54`).
-- **Qwen4 Pure ML Gain Across Coding, Math & Multi-Turn Chat (`v3_h8_w512` / `v2_h8`, identical 3,800 slots vs. Plain LRU, same-session 278-req audit):** **+15.3% to +16.4% overall** (`253/278` to `256/278` wins), including **+15.7% to +16.7%** on coding (**+20.0%** on 1,024-tok builds) and **+15.2% to +16.3%** across **200 zero-leakage non-coding single-turn & multi-turn prompts** (peaking at **+27.5% to +28.1% / `157.3 tok/s` med** on unseen Math; `0` overlap across `502,740` audited training docs) with **zero AL loss**.
+- **Qwen4-35B-A3B NVFP4 + DFlash2 + Track 1 Systems Stack (43.7 GB on 16 GB VRAM, 24k ctx):** **96.4 med / 96.5 tot tok/s** across a **278-request zero-leakage suite** (**+28.0% vs. Plain LRU, `268/278` wins; +12.5% on top of `v3_h8_w512`, `226/278` wins**, `-14.3%` PCIe demand copies, **100% lossless**): **`102.4 tot`** on coding (`+33.3%` vs LRU), **`103.3 tot`** on unseen non-coding single-turn (`177.9 med` on Math), and **`87.8 tot`** on live multi-turn chat. Even at identical pinned `3,800` slots, Track 1 gains **+26.1% vs. LRU (`266/278` wins) / +10.8% vs. `v3_h8_w512` (`220/278` wins)**. Live coding demos already hit **103.5 to 121.2 tok/s** (**2.09x to 2.21x faster decode** vs. FreeToken MTP `k=3` offload) before Track 1.
+- **Qwen4 Pure ML Eviction Gain (`v3_h8_w512` vs. Plain LRU, identical 3,800 slots, 278-req zero-leakage audit):** **+15.3% to +16.4% overall** (`253/278` to `256/278` wins), including **+15.7% to +16.7%** on coding (**+20.0%** on 1,024-tok builds) and **+15.2% to +16.3%** across **200 zero-leakage non-coding single-turn & multi-turn prompts** (peaking at **+27.5% to +28.1% / `157.3 tok/s` med** on unseen Math; `0` overlap across `502,740` audited training docs) with **zero AL loss**.
 - **Inkling 2 Mini vs. Strata 0.1.72 SQ-20 (same native SF4+MX8):** **1.47x to 2.02x faster decode** (`1.42x` to `1.75x` E2E) across 6 live coding demos, **+15.0% to +21.9%** pure ML gain over Plain LRU, and **+35.9% decode / +75.2% E2E** zero-shot transfer onto `DFlash2`.
 - **Qwen3.6-35B-A3B FP8 (35 GB on 16 GB VRAM):** **91.1 tok/s** unseen single-turn decode, **+28.0% decode / +48.8% E2E** over Strata 0.2.22 (4-bit GGUF), and **+41% to +45%** over upstream FreeToken DFlash2.
 
@@ -27,7 +27,7 @@ All engines below were tested on the same RTX 4080 16 GB with 64 GB host RAM usi
 
 | Model (Native Weights) | Strata *(Win CUDA 13)* | FreeToken *(Default / LRU)* | Magnitude *(GGUF)* | **Augur (Ours)** *(100% lossless)* | Augur Gain |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Qwen4-35B-A3B**<br/>35B MoE · NVFP4 (43.7 GB) | N/A<br/>*(day-0 model)* | **49.5–54.8 tok/s** *(MTP live)*<br/>63.6–89.8 tok/s *(DFlash2 LRU)* | N/A | **103.5–121.2 tok/s** *(live)*<br/>87.6 OC · 76.8 Pi · 108.9 T1 | **2.09–2.21x** vs MTP<br/>**+19.5–21.3%** vs LRU |
+| **Qwen4-35B-A3B**<br/>35B MoE · NVFP4 (43.7 GB) | N/A<br/>*(day-0 model)* | **49.5-54.8 tok/s** *(MTP live)*<br/>75.7 med / 76.9 tot *(278-req LRU)* | N/A | **103.5-121.2 tok/s** *(live)*<br/>**96.4 med / 96.5 tot** *(278-req Track 1)* | **2.09-2.21x** vs MTP<br/>**+28.0%** vs LRU *(268/278)* |
 | **Inkling 2 Mini**<br/>26.4B MoE · SF4+MX8 (20 GB) | **44.5–51.9 tok/s** *(SQ-20)*<br/>*(DSpark auto-OFF)* | **50.2–54.3 tok/s** *(default)*<br/>47.1 tok/s *(64k LRU)* | **Timed out** *(>180s)*<br/>*(256K KV VRAM spill)* | **76.3–89.8 tok/s** *(live)*<br/>73.5–81.4 tok/s *(suites)* | **1.47–2.02x** vs Strata<br/>**+15.0–21.9%** vs LRU |
 | **Qwen3.6-35B-A3B**<br/>35B MoE · FP8 (35.0 GB) | **57.3 / 61.4 tok/s** *(4-bit Q4)*<br/>26.0 / 43.5 E2E | **51.3–52.1 tok/s**<br/>*(DFlash2 LRU)* | **15.5 tok/s** *(Q6)*<br/>*(OpenCode)* | **73.3–74.4 tok/s** *(OC / Pi)*<br/>**91.1 tok/s** *(unseen T1)* | **+28% dec / +49% E2E** vs Strata<br/>**+41–45%** vs FreeToken |
 
@@ -50,6 +50,7 @@ This project started in **June 2026** while reading papers on MoE inference and 
 | **Nov 29 – Dec 3, 2026** | **Inkling 2 Mini (`v17`)** | CUDA-graphed DSpark + single-pass eviction + admit gate + SpecDec++: **1.47x to 2.02x** vs. Strata 0.1.72 SQ-20 across [6 live demos](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v1) |
 | **Dec 4 – 5, 2026** | **Qwen4-35B-A3B NVFP4 + DFlash2 (`v1 → v2_h8`)** | Day-0 DFlash2 causal GQA + HC-mix fixes (`AL 3.69 → 5.54`), 6k traces: **103.5 to 121.2 tok/s** across [3 live demos](https://github.com/R4ZZ3/Augur/releases/tag/demo-videos-v2-qwen4) |
 | **Dec 6, 2026** | **Qwen4 `v3` (9k traces) + HF Auto-Download + Multi-Domain Audit** | Added long 1,024-tok & live 4-turn traces, `FREETOKEN_SPEC_PREDICTOR=auto` HF loading, and a 4-arm 278-req zero-leakage audit: promoted **`v3_h8_w512`** (`+15.3%` overall, `+27.5%` unseen Math, `+4.65%` faster live than `w=1024`) |
+| **Dec 7, 2026** | **Qwen4 Track 1: 100% Lossless Basalt + Augur Systems Stack** | NVFP4 3-way overlap + row-aware `fetch_scratch` + pruned `32K+1K` FP8 DFlash2 head + `int8` codebooks + MLP-only FP8 drafter: **`96.4 med / 96.5 tot` (`+28.0%` vs. Plain LRU, `268/278` wins; `+12.5%` over `v3_h8_w512`, `226/278` wins; `+10.8%` at identical `3,800` slots)** |
 
 Three principles guide every change in this repo:
 
@@ -64,10 +65,11 @@ Three principles guide every change in this repo:
 Augur trains lightweight neural predictors on real routing traces to learn **eviction**, **prefetch**, and **draft-pruning** patterns. Because different MoE models have different expert sizes and PCIe bottlenecks, Augur treats each policy as a toggle, benchmarks what helps for that model, and enables only the options that beat Plain LRU:
 
 ```text
-[1. Speculative Draft]       [2. Trace Predictor]       [3. Per-Model Policy]
-DFlash2 / DSpark drafts  --> Scores future expert   --> Qwen4 NVFP4:   v3 Evict + Admit
-7 tokens + hidden states     reuse & predicts draft     Qwen3.6 FP8:   v13 Evict + Prefetch
-                             row acceptance             Inkling 2:     v17 Evict + SpecDec++
+[1. Fast Speculative Draft]  [2. Trace Predictor]       [3. Hybrid Execution & Policy]
+Pruned 32K+1K FP8 DFlash2 -> Scores future expert   --> Qwen4 NVFP4:   v3 Evict + Admit + 3-Way NVFP4
++ int8 codebooks + MLP FP8   reuse & predicts draft     + row-aware fetch_scratch (100% lossless)
+(target verify stays full    row acceptance             Qwen3.6 FP8:   v13 Evict + Prefetch
+ 248K BF16, 100% lossless)                              Inkling 2:     v17 Evict + SpecDec++
 ```
 
 ---
@@ -90,7 +92,28 @@ Click any preview below to open the full 1080p 3-way comparison MP4 (hosted on t
 | **Pi 24k Snake** | `83.6s` · 54.8 dec · 46.8 E2E | `64.8s` · 99.2 dec · 75.0 E2E | **`38.3s` · 121.2 dec · 101.3 E2E** | **2.21x** | **2.16x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_pi_24k_3way_web.mp4) |
 | **OpenCode 4-Turn Particle Sim** | `156.6s` · 49.5 dec · 40.2 E2E | `101.0s` · 96.5 dec · 69.8 E2E | **`73.9s` · 103.5 dec · 70.1 E2E** | **2.09x** | **1.74x** | [1080p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way.mp4) · [720p](https://github.com/R4ZZ3/Augur/releases/download/demo-videos-v2-qwen4/qwen4_opencode_multiturn_24k_3way_web.mp4) |
 
-#### Generalization Beyond Coding: 278-Request Zero-Leakage Multi-Domain & Multi-Turn Suite (Identical 3,800 Slots)
+#### Track 1 Lossless Systems Stack (Basalt-Inspired Systems + Augur `v3_h8_w512`, 278-Request Controlled Benchmark)
+
+Building on `v3_h8_w512`, **Track 1** adds four **100% lossless** systems upgrades inspired by [Basalt](https://github.com/jesdga95/basalt) and paired with our learned eviction cache. Target model weights and full `248K`-vocab verification remain completely untouched:
+
+1. **NVFP4 3-Way Overlap (Resident GPU GEMM || PCIe Fetch || CPU Misses):** Instead of stalling the GPU while waiting for missed experts to arrive over PCIe, the NVFP4 Marlin kernel computes resident GPU hits immediately (skipping inactive `slot < 0` rows in-kernel) in parallel with PCIe transfers and CPU cold-miss math, then finishes only the newly fetched experts in Pass-2 (`+4.70%` paired on Fast40, `35/40` wins, `40/40` exact greedy parity).
+2. **Row-Aware Priority + Non-Evicting `fetch_scratch` + Adaptive PCIe Split:** During speculative verification (`8` rows per step), a missed expert needed by multiple draft rows is prioritized for PCIe transfer, and cold multi-row misses land in a `4`-slot (`~6.8 MiB`) non-evicting scratch buffer so they run fast on GPU without kicking hot learned-cache experts out of permanent slots. An adaptive `30%` fetch cap (`max 4` per layer) prevents PCIe stalls (`+1.19%` on Fast40, `-3.5%` to `-9.5%` `dc/step`).
+3. **Pruned `32K+1K` FP8 DFlash2 Draft Head + `int8` Selector Codebooks:** The draft model projects only a `32,768`-token frequent base vocabulary (starting from Basalt's Qwen4 draft vocab + empirical trace tokens) plus a live `1,024`-token ring updated from the active prompt/conversation (`0` GPU-to-CPU syncs), cutting draft LM-head time `20.8x` (`1.683 ms -> 0.081 ms`) while target verification still uses the full `248,320`-token BF16 head (`+7.26%` on Fast40, `29/40` wins).
+4. **MLP-Only FP8 Drafter + Auto Cache Expansion:** Quantizing only DFlash2's large MLP projections to FP8 (plus `int8` codebooks) while keeping `fc`/`qkv`/`o` in fast cuBLAS BF16 preserves draft acceptance length (`AL 3.34` vs `3.33` BF16 on Fast40) and frees `~235 MiB` net VRAM for **`+293` extra permanent MoE expert slots** (`3,800 -> 4,093`) under `--moe-cache-auto` (`+9.57%` on Fast40, `32/40` wins, `101.8 tok/s` tot).
+
+All four arms below ran back-to-back on an idle RTX 4080 16 GB in one strictly same-session 278-request controlled run (`1,112` requests, `0` errors, greedy `temperature=0.0`, `--memory-ratio 0.86`, `1.81` to `2.01 GiB` free VRAM after CUDA graphs, matched `2.28` to `2.41s` TTFT):
+
+| Arm (278-Req Zero-Leakage Suite) | GPU Slots | Coding (78)<br/>*med / tot* | Diverse Single (100)<br/>*med / tot* | Diverse Multi (100)<br/>*med / tot* | **Grand Total (278)**<br/>*med / tot (E2E)* | vs. Plain LRU<br/>*(paired 95% CI, wins)* | vs. `v3_h8_w512`<br/>*(paired 95% CI, wins)* | `dc/step` | `AL` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Plain LRU** *(baseline)* | 3,800 | 76.2 / 76.8 | 76.6 / 79.2 | 73.7 / 74.7 | 75.7 / 76.9 *(49.9)* | baseline | - | - | 3.26 |
+| **`v3_h8_w512`** *(Augur ML)* | 3,800 | 89.0 / 88.7 | 86.0 / 90.6 | 82.4 / 83.8 | 86.1 / 87.4 *(53.0)* | **+14.3%** `[+13.0, +15.6]` (249/278) | baseline | 46.97 | 3.26 |
+| **Track 1 + `v3_h8_w512`** *(pinned)* | 3,800 | 96.8 / 97.9 | 99.1 / 102.7 | 85.9 / 86.3 | **93.2 / 94.7** *(56.0)* | **+26.1%** `[+24.3, +27.8]` (**266/278**) | **+10.8%** `[+9.3, +12.4]` (**220/278**) | 42.45 (`-9.6%`) | 3.22 |
+| **Track 1 + `v3_h8_w512` (`auto`)** | **3,916** | **101.2 / 102.4** | **101.9 / 103.3** | **87.5 / 87.8** | **96.4 / 96.5** *(56.3)* | **+28.0%** `[+26.2, +29.9]` (**268/278**) | **+12.5%** `[+10.9, +14.1]` (**226/278**) | **40.24** (`-14.3%`) | 3.18 |
+
+*Zero WDDM paging spikes across all 1,112 requests (`1.84 GiB` free VRAM on `track1_auto` with `--memory-ratio 0.86`; `2.01 GiB` free on `track1_3800`, `+200 MiB` more free VRAM than `v3_h8_w512`). Per-suite peaks: `177.9 med / 169.5 tot` on unseen Math (`track1_3800`), `131.1 med` on Science/STEM, `126.5 med / 126.0 tot` on No-Harness coding, `107.6 med / 102.1 tot` on 1,024-tok long builds, and `98.8 tot` on OpenCode holdout.*
+
+<details>
+<summary><b>Click to expand: Detailed 278-Request Pure ML Breakdown (v2_h8 vs v3_h8_w512 vs v3_h8_w1024, Identical 3,800 Slots)</b></summary>
 
 To test whether Augur generalizes beyond coding traces, we built a **200-request non-coding suite** covering Math (`MATH-500` + `GSM8K` test), Open Questions (`WildBench v2`), Science/STEM (`MMLU-Pro`), Humanities & Logic (`MMLU-Pro` + `WildBench`), Writing & Editing (`WildBench` + `IFEval`), live 2-turn chat (`MT-Bench`, 7 non-coding categories with live KV reuse), and deep 3-to-9-turn conversations (`WildBench`), plus our `78` coding & long `1,024`-token build requests (`278` paired requests, `~90.7k` tokens per arm).
 
@@ -107,15 +130,17 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 | **Writing & Editing** (`20`, IFEval/WB) | 76.4 / 74.4 | 83.8 / 82.6<br/>+11.1% `[+6.0, +15.9]` | **83.8 / 83.2**<br/>**+11.8%** `[+6.2, +17.1]` | 84.9 / 80.6<br/>+8.8% `[+4.7, +13.3]` | 48.4 / **47.2** / 48.0 |
 | **All Diverse Single-Turn (`100`)** | 79.4 / 81.8 | 90.7 / 95.0<br/>+18.3% `[+15.4, +21.2]` | **91.9 / 95.3**<br/>**+18.4%** `[+15.8, +21.1]` (**94/100**) | 86.3 / 88.8<br/>+9.8% `[+7.5, +12.1]` | *w512 < v2 on 5/5* |
 | **MT-Bench Live 2-Turn (`70`)** | 81.6 / 80.4 | **92.3 / 90.9**<br/>**+14.9%** `[+12.3, +17.5]` | 91.2 / 88.8<br/>+13.0% `[+10.2, +15.9]` | 88.4 / 87.1<br/>+9.5% `[+7.1, +11.9]` | 45.6 / **43.2** / 44.9 |
-| **WildBench Deep MT (`30`, 3–9t)** | 70.9 / 73.3 | **77.7 / 81.8**<br/>**+12.1%** `[+8.5, +15.6]` | 78.4 / 80.1<br/>+8.8% `[+5.5, +12.2]` | 75.7 / 76.5<br/>+6.3% `[+2.3, +10.6]` | 45.5 / **43.8** / 44.8 |
+| **WildBench Deep MT (`30`, 3-9t)** | 70.9 / 73.3 | **77.7 / 81.8**<br/>**+12.1%** `[+8.5, +15.6]` | 78.4 / 80.1<br/>+8.8% `[+5.5, +12.2]` | 75.7 / 76.5<br/>+6.3% `[+2.3, +10.6]` | 45.5 / **43.8** / 44.8 |
 | **Coding & 1k Builds (`78`)** | 80.4 / 79.3 | 92.3 / 92.4<br/>**+16.7%** `[+13.7, +19.7]` | **93.8 / 93.1**<br/>+15.7% `[+13.4, +18.0]` (**76/78**) | 90.6 / 89.1<br/>+12.9% `[+10.2, +15.6]` | *w512 best on 3/4* |
 | &nbsp;&nbsp;↳ *Long 1,024-tok Builds (`6`)* | 79.3 / 78.1 | 92.9 / 91.9<br/>+18.9% `[+12.2, +28.9]` | **90.4 / 93.6**<br/>**+20.0%** `[+11.1, +30.9]` (**6/6**) | 95.6 / 89.0<br/>+14.2% `[+8.0, +20.6]` | 46.9 / 43.0 / **41.4** |
 | **Grand Total (`278` reqs)** | 79.2 / 79.8 | 89.3 / **91.5**<br/>**+16.4%** `[+14.8, +18.0]` (256/278) | **90.4** / 90.9<br/>+15.3% `[+13.9, +16.8]` (253/278) | 86.0 / 86.6<br/>+10.2% `[+8.8, +11.6]` (238/278) | **w512 < v2 on 10/11** |
 
 **Key takeaways (why we promoted `v3_h8_w512` over `v3_h8_w1024` as default):**
 1. **Generalizes across every non-coding domain:** `100%` of categories beat Plain LRU with strictly positive 95% CIs (`253/278` wins for `v3_h8_w512`, `256/278` for `v2_h8`), peaking at **+27.5% to +28.1%** (`157.3 tok/s` med, `20/20` wins) on unseen competition Math.
-2. **Live end-to-end testing beats offline replay (`w=512` vs `w=1024`):** In offline replay, wider `v3_h8_w1024` slightly edged `v3_h8_w512` (`105.84` vs `106.33`). Live on the RTX 4080, however, **`v3_h8_w512` beat `v3_h8_w1024` by `+4.65%` `[+3.33%, +5.92%]` (`186/278` wins)** across every aggregate bucket (`+2.46%` coding, `+7.84%` single-turn diverse, `+2.98%` multi-turn) because `w=512` avoids `w=1024`'s ~4x per-step MLP compute tax while still cutting `dc/step` below `w=1024` on `7/11` buckets.
-3. **`v3_h8_w512` vs. `v2_h8`:** Both `w=512` predictors are statistically tied in wall-clock `tok/s` (`-0.89%` `[-2.01%, +0.32%]` overall, with `v3_h8_w512` running 33 min later at `+3.7%` warmer prefill TTFT), while **`v3_h8_w512` cut hardware-invariant `dc/step` below `v2_h8` on `10/11` buckets** (`-8.4%` on long 1,024-tok builds, `-5.6%` on open questions, `-5.2%` on MT-Bench, `-3.7%` on WildBench Deep) and leads on median decode (`90.4 tok/s`), coding total (`93.1 tok/s`), long 1k builds (`+20.0%`), and diverse single-turn (`+18.4%`, `94/100` wins). All three checkpoints are hosted on [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) (`FREETOKEN_SPEC_PREDICTOR=auto` defaults to `v3_h8_w512`).
+2. **Live end-to-end testing beats offline replay (`w=512` vs `w=1024`):** In offline replay, wider `v3_h8_w1024` slightly edged `v3_h8_w512` (`105.84` vs `106.33`). Live on the RTX 4080, however, **`v3_h8_w512` beat `v3_h8_w1024` by `+4.65%` `[+3.33%, +5.92%]` (`186/278` wins)** across every aggregate bucket because `w=512` avoids `w=1024`'s ~4x per-step MLP compute tax while cutting `dc/step` below `w=1024` on `7/11` buckets.
+3. **`v3_h8_w512` vs. `v2_h8`:** Both `w=512` predictors are statistically tied in wall-clock `tok/s` (`-0.89%` `[-2.01%, +0.32%]`), while **`v3_h8_w512` cut hardware-invariant `dc/step` below `v2_h8` on `10/11` buckets**. We also tested Belady discounted next-use targets (`arXiv:2611.15842`, `h=16, gamma=0.80`), which solved flat `h=16` offline (`107.84 -> 105.84`) and edged `v3_h8_w512` in `dc/step` (`46.86` vs `47.21`) but trailed `-1.85%` on idle Fast40, so `v3_h8_w512` remains the default checkpoint on [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor).
+
+</details>
 
 <details>
 <summary><b>Click to expand: Earlier Qwen4 v1 → v2_h8 Progression (72 Untouched Requests, max_tokens=192)</b></summary>
@@ -205,10 +230,10 @@ Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, pick the mat
 | GPU VRAM | Recommended Model | Context | Recommended Augur Mode |
 | :--- | :--- | :---: | :--- |
 | **8 GB** (RTX 3070 / 4060) | `Inkling-2-Mini` (20.2 GB, best default) or `Qwen3.6-35B-A3B-FP8` (`sm_89+` RTX 4060, 48-64 GB RAM) | 8k - 24k | Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen3.6: `v13` Evict + Prefetch + 3-Way CPU |
-| **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini`, `Qwen4-35B-A3B-NVFP4` (48-64 GB RAM), or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Prefetch |
-| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Admit (`conf_stop=0`) \| Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen3.6: `v13` Evict + Prefetch |
-| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Paced Prefetch *(Inkling fits mostly in 24 GB already)* |
-| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v3` Evict + Admit \| Qwen3.6: `v13` Evict + Paced Prefetch |
+| **12 GB** (RTX 3060 12G / 4070) | `Inkling-2-Mini`, `Qwen4-35B-A3B-NVFP4` (48-64 GB RAM), or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen4: DFlash2 + `v3` Evict + Track 1 Lossless \| Qwen3.6: `v13` Evict + Prefetch |
+| **16 GB** (RTX 4080 / 5070 Ti) | `Qwen4-35B-A3B-NVFP4`, `Inkling-2-Mini`, or `Qwen3.6-35B-A3B-FP8` | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Track 1 Lossless (`--memory-ratio 0.86` on Win/WSL2) \| Inkling: `v17` Evict + Admit + SpecDec++ \| Qwen3.6: `v13` Evict + Prefetch |
+| **24 GB** (RTX 3090 / 4090) | `Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen3.6-35B-A3B-FP8` (35.0 GB) | 24k - 64k | Qwen4: DFlash2 + `v3` Evict + Track 1 Lossless \| Qwen3.6: `v13` Evict + Paced Prefetch *(Inkling fits mostly in 24 GB already)* |
+| **32 GB+** (RTX 5090 / A6000) | `Qwen4-35B-A3B-NVFP4` / `Qwen3.6-35B-A3B-FP8` (long ctx) | 64k - 128k | Qwen4: DFlash2 + `v3` Evict + Track 1 Lossless \| Qwen3.6: `v13` Evict + Paced Prefetch |
 
 *Note on 8 GB GPUs: `Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache base (`~2.5-3.2 GiB` left for expert cache on 8 GB `sm_89+`), whereas `Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base and really wants **12 GB+** to avoid Windows WDDM spill. See [AGENTS.md](AGENTS.md) for exact memory flags.*
 
@@ -222,7 +247,7 @@ All trained predictors and acceptance heads are hosted publicly on Hugging Face.
 | **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt`<br/>+ `accept_head_v17_inkling.pt` | Includes `base`, `opencode`, `pi`, `normal` profiles + 310 KB SpecDec++ head; works zero-shot on `DFlash2` |
 | **Qwen3.6-35B-A3B-FP8** | [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) | `predictor_dflash2_k7_token_v13_sep.pt` | Includes `v13_sep`, `v13_opencode_ft`, `v13_pi_ft` |
 
-### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (`v3`, 24k Context, 16 GB GPU, 64 GB RAM)
+### Quickstart: Serve `Qwen4-35B-A3B-NVFP4 + DFlash2` (`v3` + Track 1 Lossless, 24k Context, 16 GB GPU, 64 GB RAM)
 
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=44
@@ -240,13 +265,24 @@ export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
 export FREETOKEN_SPEC_VICTIM_QUEUE=1
 export FREETOKEN_SPEC_CONF_STOP=0.0
 export FREETOKEN_SPEC_CONF_MIN_ROWS=1
+# Track 1 (100% lossless): NVFP4 3-way overlap, row-aware fetch_scratch, pruned FP8 DFlash2 head + MLP FP8
+export FREETOKEN_NVFP4_SKIP_INACTIVE=1
+export FREETOKEN_OVERLAP_RESIDENT=1
+export FREETOKEN_SPEC_ROW_WEIGHT=1.0
+export FREETOKEN_SPEC_FETCH_SCRATCH=4
+export FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2
+export FREETOKEN_SPEC_MAX_FETCH=4
+export FREETOKEN_SPEC_FETCH_FRAC=0.30
+export FREETOKEN_DFLASH_PRUNE_VOCAB=1
+export FREETOKEN_DFLASH_MLP_FP8=1
 
+# Use --memory-ratio 0.86 on 16 GB Windows/WSL2 for safe WDDM headroom (0.88 on headless Linux)
 python -m freetoken.cli serve \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \
   --host 127.0.0.1 --port 30255 \
   --text-model-only --cache-type radix \
   --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
-  --memory-ratio 0.88 \
+  --memory-ratio 0.86 \
   --num-pages 384 --max-seq-len-override 24576 \
   --ple-backend pinned --embed-weights host \
   --expert-load bounded --pretouch-host-banks \
@@ -305,6 +341,8 @@ python tools/predictor_cli.py serve-config --model inkling2 --vram 16 --collect 
 
 ---
 
-## Attribution & License
+## Credits, Attribution & License
 
-**Augur** started as an Apache-2.0 fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) ([paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)) and has since diverged into its own predictive MoE inference engine. The FreeToken team did not make or review this fork. If you use the underlying engine or kernels, please cite FreeToken.
+- **[FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0, [paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)):** **Augur** started as an Apache-2.0 fork of `FlashML-org/FreeToken` and has since diverged into its own predictive MoE inference engine. The FreeToken team did not make or review this fork. If you use the underlying engine or kernels, please cite FreeToken.
+- **[Basalt](https://github.com/jesdga95/basalt) (MIT):** Several lossless systems ideas in our Track 1 stack were directly inspired by `jesdga95/basalt`, including row-multiplicity PCIe prioritization (`bus_by_rows`), non-evicting `fetch_scratch` slots for cold multi-row misses, adaptive PCIe/CPU fetch ratio splitting, and the pruned DFlash 2 draft vocabulary design (with our `qwen4_draft_vocab_32k.pt` base frequency list bootstrapped from Basalt's MIT-licensed `data/draft-vocab/qwen4-mtp.txt` alongside our empirical traces). Credit also goes to the upstream open-source inference projects Basalt itself builds upon and references, including **Strata**, **Infernix**, and **NInfer**.
+- **Models & Research:** Quantized model and drafter weights from **[RadixArk](https://huggingface.co/RadixArk)** (`Qwen4-35B-A3B-NVFP4` & `DFlash2`), **[Thinking Machines](https://huggingface.co/thinkingmachines)** (`Inkling-2-Mini`), and **[Qwen](https://huggingface.co/Qwen)** (`Qwen3.6-35B-A3B-FP8`); plus research insights from **SpecDec++** (conditional draft acceptance), **Apex** ([arXiv:2610.23006](https://arxiv.org/abs/2610.23006), load-aware hybrid MoE scheduling), and **Fewer Expert Transfers Without Changing Routing** ([arXiv:2611.15842](https://arxiv.org/abs/2611.15842), Belady discounted next-use eviction analysis).

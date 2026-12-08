@@ -334,28 +334,45 @@ class OffloadMoELayer(MoELayer):
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
         hooks = cache.decode_hooks
-        if hooks is not None and getattr(hooks, "hybrid_3way", False) and getattr(hooks, "learned", None) is not None and _OVERLAP_RESIDENT:
-            from freetoken.moe.learned_evict import learned_ensure_hybrid
-            from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
-            from freetoken.layers.quantization.moe.base import limit_or_inf
-            from freetoken.moe.legacy_format import canonical_role
-
+        if hooks is not None and _OVERLAP_RESIDENT and _HYBRID_OVERLAP:
             resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
-            gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(
-                cache, self.layer_id, topk_ids, topk_weights, hooks.learned,
-                hooks.hybrid_cpu_cap, hooks.hybrid_cpu_thresh,
-            )
+            pending_pf = hooks.prefetch_pending(self.layer_id, topk_ids) if hasattr(hooks, "prefetch_pending") else None
+            if pending_pf is not None:
+                resident = resident * pending_pf
+            gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
             if getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
                 cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
             # 3-way overlap: CPU cold misses + PCIe hot fetches + GPU Pass-1 resident GEMM all run concurrently.
             pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
             finish = hooks.begin_copy(cache, self.layer_id)
-            t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
-            gpu_out = fused_experts_decode_fp8_blockscale_split(
-                hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
-                gpu_w, gpu_slots, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+            if finish is not None:
+                kernel = self.quant_method.kernel
+                if hasattr(kernel, "apply_split"):
+                    from freetoken.moe.legacy_format import canonical_role
+
+                    t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                    view = ExpertView(t, None, cache.alphas_for_slots(self.layer_id))
+                    gpu_out = kernel.apply_split(self, hidden_states, gpu_w, gpu_slots, view, resident, finish)
+                    return executor.decode_sync(pending, add_to=gpu_out)
+                from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+                from freetoken.layers.quantization.moe.base import limit_or_inf
+                from freetoken.moe.legacy_format import canonical_role
+
+                t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                gpu_out = fused_experts_decode_fp8_blockscale_split(
+                    hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                    gpu_w, gpu_slots, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+                )
+                return executor.decode_sync(pending, add_to=gpu_out)
+            # Fallback if hook returned None (e.g. multi-pool)
+            if not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            gpu_routed = self._expert_gemm(
+                cache, hidden_states, gpu_w, gpu_slots,
+                views=cache.pool_bank_views(self.layer_id), n=None,
+                alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
             )
-            return executor.decode_sync(pending, add_to=gpu_out)
+            return executor.decode_sync(pending, add_to=gpu_routed)
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
         if hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
             cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
