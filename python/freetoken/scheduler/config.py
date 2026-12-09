@@ -21,7 +21,8 @@ def zmq_local_addr(idx: int, suffix: str) -> str:
         pid = int(suffix.rsplit("=", 1)[-1])
     except ValueError:
         pid = sum(ord(c) for c in suffix)
-    port = 40000 + (pid % 4000) * 5 + idx
+    # Keep ports in 32000..47000 (below Windows Hyper-V/WSL excluded ranges in 49152..65535).
+    port = 32000 + (pid % 3000) * 5 + idx
     return f"tcp://127.0.0.1:{port}"
 
 

@@ -225,3 +225,106 @@ def test_spec_hooks_extra_reserved_bytes(monkeypatch):
     hooks.model = {"dummy": torch.zeros(1)}
     assert hooks.extra_reserved_bytes(2 * (1 << 20)) == 40 * (1 << 20)
 
+
+def test_sep_v10_row_agnostic_mtp(tmp_path, monkeypatch):
+    """A sep_v10 predictor trained with rows=8 (DFlash2 k=7) must load cleanly for MTP k=3 (rows=4)."""
+    from freetoken.moe.spec_routes import PER_STEP_INPUTS, SpecRouteHooks
+
+    monkeypatch.setenv("FREETOKEN_SPEC_PREFETCH", "0")
+    monkeypatch.setenv("FREETOKEN_SPEC_CONF_STOP", "0.0")
+    L, E, H, W = 2, 8, 16, 32
+    state = {
+        "fut.norm.weight": torch.ones(H),
+        "fut.norm.bias": torch.zeros(H),
+        "fut.inp.weight": torch.randn(W, H + 4) * 0.02,
+        "fut.inp.bias": torch.zeros(W),
+        "fut.mid.weight": torch.randn(W, W) * 0.02,
+        "fut.mid.bias": torch.zeros(W),
+        "fut.pool.weight": torch.randn(1, W + 4) * 0.02,
+        "fut.pool.bias": torch.zeros(1),
+        "fut.gate.weight": torch.randn(4 * L, W) * 0.02,
+        "fut.gate.bias": torch.zeros(4 * L),
+        "fut.scale": torch.zeros(4, L, 1),
+        "fut.head.weight": torch.randn(L * E, W) * 0.02,
+        "fut.head.bias": torch.zeros(L * E),
+    }
+    ckpt = tmp_path / "sep_v10_rows8.pt"
+    torch.save(
+        {
+            "config": {
+                "arch": "sep_v10",
+                "layers": L,
+                "experts": E,
+                "rows": 8,
+                "top_k": 2,
+                "inputs": PER_STEP_INPUTS,
+                "ema_decay": 0.9,
+                "threshold": 0.5,
+                "max_per_layer": 2,
+                "num_heads": 4,
+            },
+            "state": state,
+        },
+        ckpt,
+    )
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    hooks = SpecRouteHooks(
+        num_layers=L, num_experts=E, stripes=1, top_k=2, rows=4,
+        record_dir=None, predictor_path=str(ckpt),
+    )
+    hooks.ema = torch.zeros(L, E, device=dev)
+    hooks.last = torch.zeros(L, E, device=dev)
+    hooks.anchor = torch.zeros(L, E, device=dev)
+    hooks._load_predictor(dev)
+    assert hooks._train_rows == 8
+    assert hooks.row_position.shape == (4,)
+    assert torch.allclose(hooks.row_position.cpu(), torch.tensor([0.0, 0.125, 0.25, 0.375]))
+    # Run forward pass with R=4 (MTP k=3)
+    hidden = torch.randn(4, H, device=dev)
+    q = torch.full((3, 1), 0.9, device=dev)
+    tokens = torch.zeros(4, dtype=torch.int64, device=dev)
+    hooks._predict(hidden, q, tokens)
+    assert hooks.learned is not None
+    assert hooks.learned.keep.shape == (L, E)
+    assert torch.isfinite(hooks.learned.keep).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mtp_bf16_to_fp8_block128_quant():
+    """On-the-fly BF16 -> block-128 FP8 MTP expert quantization halves bytes and matches BF16 decode."""
+    from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale
+    from freetoken.models.qwen4_exp.mtp import quantize_block128_fp8
+
+    torch.manual_seed(7)
+    dev = torch.device("cuda")
+    E, H, I = 8, 512, 256
+    w_gu = torch.randn(E, 2 * I, H, device=dev, dtype=torch.bfloat16) * 0.05
+    w_dn = torch.randn(E, H, I, device=dev, dtype=torch.bfloat16) * 0.05
+    q_gu, s_gu = quantize_block128_fp8(w_gu)
+    q_dn, s_dn = quantize_block128_fp8(w_dn)
+
+    assert q_gu.dtype == torch.float8_e4m3fn and s_gu.dtype == torch.bfloat16
+    assert q_gu.nbytes == w_gu.nbytes // 2
+    assert q_dn.nbytes == w_dn.nbytes // 2
+
+    # Verify dequantized weight accuracy and end-to-end fp8_blockscale decode kernel execution
+    x = torch.randn(2, H, device=dev, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 3], [2, 5]], device=dev, dtype=torch.int32)
+    topk_w = torch.tensor([[0.6, 0.4], [0.7, 0.3]], device=dev, dtype=torch.float32)
+
+    out_fp8 = fused_experts_decode_fp8_blockscale(x, q_gu, s_gu, q_dn, s_dn, topk_w, topk_ids)
+    # Reference BF16 computation
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for m in range(2):
+        for k in range(2):
+            e = int(topk_ids[m, k])
+            gu = torch.nn.functional.linear(x[m : m + 1].float(), w_gu[e].float())
+            gate, up = gu.chunk(2, dim=-1)
+            mid = torch.nn.functional.silu(gate) * up
+            dn = torch.nn.functional.linear(mid, w_dn[e].float())
+            ref[m : m + 1] += topk_w[m, k] * dn
+    rel_err = (out_fp8.float() - ref).norm() / ref.norm().clamp_min(1e-6)
+    assert rel_err < 0.06, f"FP8 block-128 MTP decode error too high: {rel_err:.4f}"
+
+
+

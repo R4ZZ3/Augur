@@ -6,7 +6,9 @@ at matched VRAM / MoE slot budgets on a built-in 12-prompt coding, math, and rea
 suite (greedy temperature=0.0, ~5 minutes end-to-end).
 
 Examples:
+    python scripts/bench_ab.py --preset qwen4-mtp --model RadixArk/Qwen4-35B-A3B-NVFP4
     python scripts/bench_ab.py --preset qwen4 --model /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-DFlash
+    python scripts/bench_ab.py --preset qwen4-fp8 --model Qwen/Qwen4-35B-A3B-FP8
     python scripts/bench_ab.py --preset inkling2 --model thinkingmachines/Inkling-2-Mini
     python scripts/bench_ab.py --preset qwen36 --model Qwen/Qwen3.6-35B-A3B-FP8 --draft /path/to/Qwen3.6-DFlash
 """
@@ -137,6 +139,97 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
             "FREETOKEN_DFLASH_PRUNE_VOCAB": "1",
             "FREETOKEN_DFLASH_MLP_FP8": "1",
+        }
+    elif args.preset == "qwen4-mtp":
+        # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + Track 1
+        if args.pin_budget_gb is None:
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = "44"
+        common_env["FREETOKEN_MTP_FP8"] = "1"
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--kv-cache-dtype", "nvfp4", "--qsa-indexer-dtype", "fp8",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--num-pages", str(args.num_pages or 384),
+            "--max-seq-len-override", str(args.max_seq_len or 24576),
+            "--ple-backend", "pinned", "--embed-weights", "host",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-cache-scope", "unified",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "mtp", "--speculative-num-steps", "4",
+            *(["--speculative-draft-model-path", args.draft] if args.draft else []),
+            "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
+        ]
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_NVFP4_SKIP_INACTIVE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.7",
+        }
+    elif args.preset == "qwen4-fp8":
+        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + row-agnostic v3 + Track 1 FP8 overlap
+        is_win = sys.platform == "win32"
+        ple_args = ["--ple-backend", "pinned", "--moe-cpu-layers", "auto"] if is_win else ["--ple-backend", "disk"]
+        if args.pin_budget_gb is None:
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = "44" if is_win else "38"
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--kv-cache-dtype", "nvfp4", "--qsa-indexer-dtype", "fp8",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--num-pages", str(args.num_pages or 384),
+            "--max-seq-len-override", str(args.max_seq_len or 24576),
+            *ple_args, "--embed-weights", "host",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-cache-scope", "unified",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
+            "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
+        ]
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.7",
         }
     elif args.preset == "inkling2":
         common_env["FREETOKEN_DSPARK_CUDAGRAPH"] = "1"
@@ -368,7 +461,7 @@ def paired_ci(rows_b: list[dict[str, Any]], rows_a: list[dict[str, Any]], n_boot
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="One-command Augur lossless A/B benchmark (Plain LRU vs. Augur).")
-    ap.add_argument("--preset", choices=("qwen4", "inkling2", "qwen36"), required=True)
+    ap.add_argument("--preset", choices=("qwen4", "qwen4-mtp", "qwen4-fp8", "inkling2", "qwen36"), required=True)
     ap.add_argument("--model", required=True, help="Local checkpoint path or Hugging Face repo ID")
     ap.add_argument("--draft", default=None, help="DFlash2 draft path/repo (required for qwen4 and qwen36)")
     ap.add_argument("--predictor", default="auto", help="Predictor checkpoint path or 'auto' (default: auto)")

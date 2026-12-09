@@ -124,6 +124,64 @@ def draft_config(config: ModelConfig) -> ModelConfig:
     )
 
 
+def quantize_block128_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[E, N, K]`` bf16/fp16/fp32 weight tensor to 128x128 block-FP8 (e4m3fn + bf16 scale_inv)."""
+    e, n, k = w.shape
+    if n % 128 != 0 or k % 128 != 0:
+        raise ValueError(f"block-128 FP8 quantization requires N and K divisible by 128, got {(n, k)}")
+    blk = w.float().view(e, n // 128, 128, k // 128, 128)
+    scale = blk.abs().amax(dim=(2, 4)).clamp_min(1e-12) / 448.0
+    q = (blk / scale[:, :, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(e, n, k)
+    return q, scale.to(torch.bfloat16)
+
+
+def _wrap_quant_fp8_mtp_experts(base_quant):
+    """Return a QuantConfig that keeps all dense MTP layers as-is while binding block-128 FP8 on MTP experts."""
+    from freetoken.layers.quantization.configs.base import QuantConfig
+    from freetoken.layers.quantization.scheme import fp8_block_scheme
+
+    scheme = fp8_block_scheme("bf16", 128)
+
+    class _Fp8MtpExpertsQuant(QuantConfig):
+        dialect = getattr(base_quant, "dialect", "none")
+        STORAGE = getattr(base_quant, "STORAGE", {})
+
+        def __init__(self) -> None:
+            super().__init__(
+                name_map=getattr(base_quant, "name_map", None),
+                unquantized=(),
+            )
+            if base_quant is not None and hasattr(base_quant, "unquantized"):
+                self.unquantized = base_quant.unquantized
+
+        def scheme_for_name(self, name: str):
+            if name == "mtp.layers.0.mlp.experts" or name.startswith("mtp.layers.0.mlp.experts."):
+                return scheme
+            return base_quant.scheme_for_name(name) if base_quant is not None else None
+
+        def layer_config(self, layer, layer_kind, s):
+            if s == scheme:
+                return super().layer_config(layer, layer_kind, s)
+            return base_quant.layer_config(layer, layer_kind, s) if base_quant is not None else super().layer_config(layer, layer_kind, s)
+
+    return _Fp8MtpExpertsQuant()
+
+
+def _quantize_mtp_expert_pieces_fp8(pieces, device: torch.device):
+    """Convert unquantized bf16 MTP expert pieces to 128x128 block-FP8 on the fly (~0.3s, saves 768 MiB VRAM)."""
+    for layer_id, start, count, mp in pieces:
+        if any(v.dtype == torch.float8_e4m3fn for v in mp.values()):
+            yield layer_id, start, count, mp
+            continue
+        out: dict[str, torch.Tensor] = {}
+        for role in ("gate_up", "gate", "up", "down"):
+            if role in mp:
+                q, s = quantize_block128_fp8(mp[role].to(device=device))
+                out[role] = q.cpu()
+                out[f"{role}_scale"] = s.cpu()
+        yield layer_id, start, count, out
+
+
 class Qwen4ExpMTPDraft(BaseOP):
     attention_backend = "qsa_sparse"
     draft_config = staticmethod(draft_config)
@@ -187,8 +245,31 @@ class Qwen4ExpMTPDraft(BaseOP):
 
         pack = _is_pack(model_path)
         nextn = is_gguf_path(model_path) and not pack
-        # a pack or a nextn file carries its own ggml types; a folder draft takes the target's quant
-        quant = _pack_quant(model_path) if pack else nextn_quant(model_path) if nextn else None
+        # a pack or a nextn file carries its own ggml types; a separate HF folder carries its own quant config
+        # (e.g. loading the 870 MiB FP8 1207 MTP head onto an NVFP4 target instead of the 1.64 GiB BF16 head).
+        if pack:
+            quant = _pack_quant(model_path)
+        elif nextn:
+            quant = nextn_quant(model_path)
+        elif os.path.isdir(model_path):
+            from freetoken.layers.quantization import QuantConfig
+            from freetoken.utils import cached_load_hf_config
+
+            quant = QuantConfig.from_hf(
+                cached_load_hf_config(model_path),
+                name_map=getattr(config.quant, "name_map", None),
+            )
+        else:
+            quant = None
+        base_quant = quant if quant is not None else config.quant
+        mtp_fp8_otf = (
+            not pack
+            and not nextn
+            and os.getenv("FREETOKEN_MTP_FP8", "0") == "1"
+            and (base_quant is None or base_quant.scheme_for_name("mtp.layers.0.mlp.experts") is None)
+        )
+        if mtp_fp8_otf:
+            quant = _wrap_quant_fp8_mtp_experts(base_quant)
         with torch.device("meta"), torch_dtype(dtype):
             draft = cls(config, target_model, quant)
         expected = draft.state_dict()
@@ -198,7 +279,7 @@ class Qwen4ExpMTPDraft(BaseOP):
         elif nextn:
             weights = iter_nextn_weights(model_path, draft.config)
         else:
-            weights = iter_mtp_weights(model_path, device)
+            weights = iter_mtp_weights(model_path, device, quant_config=base_quant)
         for name, tensor in weights:
             if name not in expected:
                 raise ValueError(f"{model_path}: unexpected MTP tensor {name!r}")
@@ -214,6 +295,13 @@ class Qwen4ExpMTPDraft(BaseOP):
             banks = nextn_expert_banks(model_path, device)
         else:
             pieces = iter_mtp_expert_pieces(model_path)
+            if mtp_fp8_otf:
+                from freetoken.utils import init_logger
+
+                pieces = _quantize_mtp_expert_pieces_fp8(pieces, device)
+                init_logger(__name__).info_rank0(
+                    "MTP experts quantized on the fly BF16 -> block-128 FP8 (FREETOKEN_MTP_FP8=1, ~768 MiB VRAM saved)"
+                )
             banks = build_expert_banks(moe.quant_method, 1, pieces, device=device, resident=True)
         attach_resident_banks([moe], banks)
         # not the root: it reaches the target's embedding, which the target finalized already

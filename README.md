@@ -29,14 +29,13 @@ Clone this repo, read AGENTS.md, check my NVIDIA GPU and free VRAM, install Augu
 Follow [`docs/install.md`](docs/install.md) for Native Windows, WSL2, or Linux, then run the built-in one-command A/B script (Plain LRU vs. Augur Track 1 at matched GPU slots, greedy `temperature=0.0`, pretrained predictors auto-downloaded from Hugging Face):
 
 ```bash
+# Single-repo Qwen4-NVFP4 winner (bundled 1207 MTP k=4 quantized on the fly to FP8, zero extra draft download):
 python scripts/bench_ab.py \
-  --preset qwen4 \
-  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
-  --draft RadixArk/Qwen4-35B-A3B-Dflash2 \
-  --pin-budget-gb 44
+  --preset qwen4-mtp \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4
 ```
 
-*(Also supports `--preset inkling2` and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
+*(Also supports `--preset qwen4` for DFlash2, `--preset qwen4-fp8` for official 8-bit FP8, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
 
 ---
 
@@ -44,8 +43,9 @@ python scripts/bench_ab.py \
 
 | Checkpoint (Loaded Weights) | Benchmark Suite | Augur Speed | Gain vs. Baseline | Platform |
 | :--- | :--- | :---: | :--- | :---: |
-| **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | 278-req zero-leakage suite (Track 1 + `v3`) | **96.4 med / 96.5 tot tok/s** | **+28.0%** vs. Plain LRU (`268/278` wins)<br/>**+12.5%** over `v3` ML alone (`226/278`) | WSL2 |
-| **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | Fast40 suite (Native Win vs. WSL2) | **94.4 med / 106.2 tot tok/s** | **+4.4%** total decode over WSL2 (`101.8 tot`)<br/>Peak **212.2 tok/s** on Math (zero WSL2) | **Windows Native** |
+| **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | Fast40 (`1207` FP8 MTP `k=4` + Track 1) | **112.0 med / 114.9 tot tok/s** | **+18.8%** vs. `DFlash2` Track 1 (**+37.2%** Pi `16/16`)<br/>**+21.4%** vs. 3.25-bit `GSQ-RCO` (`38/40` wins, `1.70s` TTFT) | **Windows Native** |
+| **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | 278-req zero-leakage suite (`DFlash2` Track 1) | **96.4 med / 96.5 tot tok/s** | **+28.0%** vs. Plain LRU (`268/278` wins)<br/>**+12.5%** over `v3` ML alone (`226/278`) | WSL2 |
+| **Qwen4-35B-A3B FP8** (56.0 GiB, 24k ctx) | Fast40 (`1207` MTP `k=3` + Track 1) | **56.0 med / 58.2 tot tok/s** | **+12.5%** vs. MTP LRU (**`40/40`** wins, same slots)<br/>**+44.0%** vs. DFlash2 Track 1 (`+80.1%` vs. DFlash2 LRU) | WSL2 (`35 GB` RAM) |
 | **Inkling 2 Mini SF4+MX8** (20.2 GB, 64k ctx) | 36-req OpenCode 64k (Track 1 + `v17`) | **66.3 med / 67.3 tot tok/s** | **+18.0%** over `v17` (`+16.1%` at same slots)<br/>**1.47x to 2.02x** vs. Strata SQ-20 live | WSL2 |
 | **Qwen3.6-35B-A3B FP8** (35.0 GB, 24k ctx) | 60-req unseen single-turn (`v13`) | **91.1 med / 91.1 tot tok/s** | **+28.0% dec / +48.8% E2E** vs. Strata Q4<br/>**+41% to +45%** vs. upstream FreeToken | WSL2 |
 
@@ -127,7 +127,8 @@ All four arms below ran back-to-back on an idle RTX 4080 16 GB (`1,112` requests
 
 | Runtime (Qwen4-35B-A3B, Fast40 40 Reqs) | Weights | Host RAM | GPU Slots | OpenCode<br/>*med / tot* | Pi<br/>*med / tot* | Math<br/>*med / tot* | **All 40 Reqs**<br/>*med / tot (E2E)* | TTFT med |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Augur Native Windows** *(zero WSL2, Track 1)* | **Native NVFP4 (lossless)** | 44 GB pin | 3,931 | 93.3 / 94.5 | 82.0 / 82.9 | **170.5 / 162.5** *(212.2 peak)* | **94.4 / 106.2** *(48.2)* | 2.196s |
+| **Augur Native Windows** *(`1207` FP8 MTP `k=4`, Track 1)* | **Native NVFP4 (lossless)** | 44 GB pin | 3,816 | **105.7 / 108.5** | **112.6 / 112.7** | 126.4 / 122.6 *(176.2 peak)* | **112.0 / 114.9** *(56.8)* | 1.697s |
+| **Augur Native Windows** *(`DFlash2 k=7`, Track 1)* | **Native NVFP4 (lossless)** | 44 GB pin | 3,931 | 93.3 / 94.5 | 82.0 / 82.9 | **170.5 / 162.5** *(212.2 peak)* | 94.4 / 106.2 *(48.2)* | 2.196s |
 | **Augur WSL2** *(Track 1)* | **Native NVFP4 (lossless)** | 44 GB pin | 4,093 | 95.3 / 95.6 | 85.1 / 85.0 | 158.0 / 150.7 | 95.0 / 101.8 *(46.2)* | 2.410s |
 | `llama.cpp b13072` GSQ-RCO *(reference)* | IQ3_XXS (3.25-bit) | ~3 GB (SSD ngram) | full VRAM | 92.3 / 92.5 | 93.1 / 93.2 | 101.2 / 100.6 | 93.3 / 95.6 *(78.7)* | **0.265s** |
 
@@ -159,7 +160,7 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 | **Coding & 1k Builds (`78`)** | 80.4 / 79.3 | 92.3 / 92.4 (**+16.7%**) | **93.8 / 93.1** (+15.7%, **76/78**) | 90.6 / 89.1 (+12.9%) | *w512 best on 3/4* |
 | **Grand Total (`278` reqs)** | 79.2 / 79.8 | 89.3 / **91.5** (**+16.4%**, 256/278) | **90.4** / 90.9 (+15.3%, 253/278) | 86.0 / 86.6 (+10.2%, 238/278) | **w512 < v2 on 10/11** |
 
-Full Qwen4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
+Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** benchmarks (18 Fast40 arms comparing updated `1207` MTP vs. `DFlash2`, PCIe/CPU split U-curve, and `40/40`-win pinned confirmation) are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
 
 </details>
 
