@@ -59,7 +59,7 @@ All engines below ran on the same RTX 4080 16 GB + 64 GB RAM. Speeds are **decod
 
 | Model (Loaded Checkpoint) | Strata *(Win CUDA 13)* | FreeToken *(Default / LRU)* | Magnitude *(GGUF)* | **Augur (Ours, 100% Lossless)** | Augur Gain |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Qwen4-35B-A3B**<br/>35B MoE · NVFP4 (43.7 GB) | N/A<br/>*(day-0 model)* | 49.5-54.8 tok/s *(MTP live)*<br/>75.7 / 76.9 *(278-req LRU)* | N/A | **103.5-121.2 tok/s** *(live)*<br/>**96.4 / 96.5** *(278-req)* · **94.4 / 106.2** *(Win Fast40)* | **2.09-2.21x** vs MTP<br/>**+28.0%** vs LRU (`268/278`) |
+| **Qwen4-35B-A3B**<br/>35B MoE · NVFP4 (43.7 GB) | N/A<br/>*(day-0 model)* | 49.5-54.8 tok/s *(MTP live)*<br/>75.7 / 76.9 *(278-req LRU)* | N/A | **112.0 / 114.9** *(Win Fast40 MTP)*<br/>**96.4 / 96.5** *(278-req DFlash2)* | **2.09-2.21x** vs old MTP<br/>**+28.0%** vs LRU (`268/278`) |
 | **Inkling 2 Mini**<br/>26.4B MoE · SF4+MX8 (20.2 GB) | 44.5-51.9 tok/s *(SQ-20)*<br/>*(DSpark auto-OFF)* | 50.2-54.3 tok/s *(default)*<br/>47.1 tok/s *(64k LRU)* | Timed out *(>180s)*<br/>*(256K KV spill)* | **76.3-89.8 tok/s** *(live)*<br/>**66.3 / 67.3** *(64k OC Track 1)* | **1.47-2.02x** vs Strata<br/>**+18.0%** over `v17` |
 | **Qwen3.6-35B-A3B**<br/>35B MoE · FP8 (35.0 GB) | 57.3 / 61.4 tok/s *(Q4)*<br/>26.0 / 43.5 E2E | 51.3-52.1 tok/s<br/>*(DFlash2 LRU)* | 15.5 tok/s *(Q6)*<br/>*(OpenCode)* | **73.3-74.4 tok/s** *(OC / Pi)*<br/>**91.1 tok/s** *(unseen T1)* | **+28% dec / +49% E2E** vs Strata<br/>**+41-45%** vs FreeToken |
 
@@ -67,7 +67,7 @@ All engines below ran on the same RTX 4080 16 GB + 64 GB RAM. Speeds are **decod
 
 **Why Strata turned drafting off on 16 GB:** Strata's startup probe tested DSpark on `Inkling-2-Mini SQ-20` on the RTX 4080 16 GB, measured `0.97x` to `0.99x`, and disabled drafting (`45` to `52 tok/s`). Without learned eviction and draft pruning, speculative decoding thrashes a 16 GB expert cache. Augur fixes the cache first so DSpark and DFlash2 deliver real speedups.
 
-**Lossless NVFP4 vs. 3.25-bit GGUF reference (Qwen4 Fast40, RTX 4080 16 GB):** On the exact same 40-request Fast40 suite, `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS` + SSD-streamed `ngram-Q8_0`, `llama.cpp b13072`) fits in `14.7 GiB` VRAM with only `~3 GB` host RAM, boots in `11.7s`, achieves `0.265s` median TTFT (`78.7 E2E`), and decodes at `93.3 med / 95.6 tot tok/s`. **Native Windows Augur Track 1** keeps **100% lossless native NVFP4 weights** (no 3.25-bit compression) and decodes **+11.1% faster overall (`94.4 med / 106.2 tot tok/s`, Math `170.5 vs. 101.2 tok/s`, peak `212.2 tok/s`)**, while using `44 GB` pinned host RAM and FreeToken's `2.20s` TTFT floor. Pick GSQ-RCO if you only have 16 to 32 GB RAM or want instant boot; pick Augur if you want lossless native weights and faster decode.
+**Lossless NVFP4 vs. 3.25-bit GGUF reference (Qwen4 Fast40, RTX 4080 16 GB):** On the exact same 40-request Fast40 suite, `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS` + SSD-streamed `ngram-Q8_0`, `llama.cpp b13072`) fits in `14.7 GiB` VRAM with only `~3 GB` host RAM, boots in `11.7s`, achieves `0.265s` median TTFT (`78.7 E2E`), and decodes at `93.3 med / 95.6 tot tok/s`. **Native Windows Augur Track 1 (`1207` FP8 MTP `k=4`)** keeps **100% lossless NVFP4 weights** (no 3.25-bit compression) and decodes **+21.4% faster overall (`112.0 med / 114.9 tot tok/s`, `38/40` wins across OpenCode, Pi, and Math, `1.70s` TTFT)**, while using `44 GB` pinned host RAM. Pick GSQ-RCO if you have 16 to 32 GB RAM or want instant boot; pick Augur if you want lossless weights and faster decode.
 
 ---
 
@@ -94,6 +94,7 @@ Pruned 32K+1K FP8 draft head  Scores future expert       NVFP4 & MXFP8 3-way ove
 | **Dec 6, 2026** | **Qwen4 `v3` (9k traces) + HF Auto-Download** | Added long 1,024-tok & live 4-turn traces, `FREETOKEN_SPEC_PREDICTOR=auto`, and 278-req zero-leakage audit (`v3_h8_w512`) |
 | **Dec 7, 2026** | **Qwen4 Track 1 Lossless Systems Stack** | NVFP4 3-way overlap + row-aware `fetch_scratch` + pruned `32K+1K` FP8 DFlash2 head + MLP FP8: **96.4 / 96.5 tok/s** (**+28.0%** vs. LRU, `268/278` wins) |
 | **Dec 8, 2026** | **Native Windows Augur + Inkling 2 Track 1** | Zero-WSL2 Windows port (**94.4 / 106.2 tok/s**, **+4.4%** over WSL2 on Qwen4 Fast40) + MXFP8/DSpark Track 1 port on Inkling 2 Mini (**+18.0%** over `v17`, `189 MiB` VRAM freed) |
+| **Dec 9, 2026** | **Qwen4 `1207` FP8 MTP Audit (`FP8` & `NVFP4`)** | Row-agnostic `sep_v10` + on-the-fly `FREETOKEN_MTP_FP8=1` (`870 MiB`): **`112.0 / 114.9 tok/s`** on Native Win NVFP4 (`k=4`, `+18.8%` vs DFlash2, `+21.4%` vs GSQ-RCO `38/40`) and **`56.0 / 58.2 tok/s`** on official 8-bit `Qwen4-FP8` (`k=3`, `40/40` wins vs LRU) |
 
 Three principles guide every change in this repo:
 
@@ -160,9 +161,9 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 | **Coding & 1k Builds (`78`)** | 80.4 / 79.3 | 92.3 / 92.4 (**+16.7%**) | **93.8 / 93.1** (+15.7%, **76/78**) | 90.6 / 89.1 (+12.9%) | *w512 best on 3/4* |
 | **Grand Total (`278` reqs)** | 79.2 / 79.8 | 89.3 / **91.5** (**+16.4%**, 256/278) | **90.4** / 90.9 (+15.3%, 253/278) | 86.0 / 86.6 (+10.2%, 238/278) | **w512 < v2 on 10/11** |
 
-Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** benchmarks (18 Fast40 arms comparing updated `1207` MTP vs. `DFlash2`, PCIe/CPU split U-curve, and `40/40`-win pinned confirmation) are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
-
 </details>
+
+Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** and **`1207` FP8 MTP (`k=3..6`)** benchmarks are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
 
 ---
 
@@ -219,7 +220,7 @@ All trained predictors and acceptance heads are hosted publicly on Hugging Face.
 
 | Model | Hugging Face Predictor Repo | Default Checkpoint |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B-NVFP4** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` |
+| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` |
 | **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt` + `accept_head_v17_inkling.pt` |
 | **Qwen3.6-35B-A3B-FP8** | [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) | `predictor_dflash2_k7_token_v13_sep.pt` |
 
@@ -237,4 +238,4 @@ python tools/predictor_cli.py serve-config --model inkling2 --vram 16 --collect 
 
 - **[FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0, [paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)):** **Augur** started as an Apache-2.0 fork of `FlashML-org/FreeToken` and has since diverged into its own predictive MoE inference engine. The FreeToken team did not make or review this fork. If you use the underlying engine or kernels, please cite FreeToken.
 - **[Basalt](https://github.com/jesdga95/basalt) (MIT):** Several lossless systems ideas in our Track 1 stack were directly inspired by `jesdga95/basalt`, including row-multiplicity PCIe prioritization (`bus_by_rows`), non-evicting `fetch_scratch` slots for cold multi-row misses, adaptive PCIe/CPU fetch ratio splitting, and the pruned draft vocabulary design (with our `qwen4_draft_vocab_32k.pt` base frequency list bootstrapped from Basalt's MIT-licensed `data/draft-vocab/qwen4-mtp.txt` alongside our empirical traces). Credit also goes to the upstream open-source inference projects Basalt builds upon and references, including **Strata**, **Infernix**, and **NInfer**.
-- **Models & Research:** Native model and drafter weights from **[RadixArk](https://huggingface.co/RadixArk)** (`Qwen4-35B-A3B-NVFP4` & `DFlash2`), **[Thinking Machines](https://huggingface.co/thinkingmachines)** (`Inkling-2-Mini`), and **[Qwen](https://huggingface.co/Qwen)** (`Qwen3.6-35B-A3B-FP8`); plus research insights from **SpecDec++**, **Apex** ([arXiv:2610.23006](https://arxiv.org/abs/2610.23006)), and **Fewer Expert Transfers Without Changing Routing** ([arXiv:2611.15842](https://arxiv.org/abs/2611.15842)).
+- **Models & Research:** Native model and drafter weights from **[RadixArk](https://huggingface.co/RadixArk)** (`Qwen4-35B-A3B-NVFP4` & `DFlash2`), **[Thinking Machines](https://huggingface.co/thinkingmachines)** (`Inkling-2-Mini`), and **[Qwen](https://huggingface.co/Qwen)** (`Qwen4-35B-A3B-FP8` & `Qwen3.6-35B-A3B-FP8`); plus research insights from **SpecDec++**, **Apex** ([arXiv:2610.23006](https://arxiv.org/abs/2610.23006)), and **Fewer Expert Transfers Without Changing Routing** ([arXiv:2611.15842](https://arxiv.org/abs/2611.15842)).
