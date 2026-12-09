@@ -65,7 +65,7 @@ Augur speeds up **offloaded MoE models** (models whose experts do not all fit in
 | **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB, best default) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, `sm_89+` + 48-64 GB RAM) | Inkling: `16384` or `24284`<br/>Qwen3.6: `8448` or `16384` | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | **Inkling:** `v17` Evict + SpecDec++ + Track 1 (`PREFETCH=0`)<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch + 3-Way CPU |
 | **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini`, `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 48-64 GB RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` | Inkling: `24284` or `65536`<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` | `--memory-ratio 0.84` (Win/WSL2) or `0.86` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless (`conf_stop=0`, `PREFETCH=0`)<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
 | **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (24k) | Qwen4: `--num-pages 384` (24k)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
-| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB) or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | Qwen4: DFlash2 + `v3` + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
+| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB), `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, official 8-bit), or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4-FP8 uses `--ple-backend disk` on Linux/WSL2) | Qwen4-NVFP4: DFlash2 + `v3` + Track 1 \| Qwen4-FP8: `1207` MTP `k=3` + `v3` (`EMA_BLEND=0.7`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
 | **32 GB+** | RTX 5090, A6000 48 GB | `RadixArk/Qwen4-35B-A3B-NVFP4` (128k) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) | Qwen4: `--num-pages 2048` (128k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Qwen4: DFlash2 + `v3` + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
 
 **Honest note for 8 GB cards:** `Qwen/Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache GPU base, leaving `~2.5 to 3.2 GiB` (`~800 to 1,050` expert slots) on an 8 GB `sm_89+` GPU (needs 48-64 GB host RAM). `RadixArk/Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base, so use **12 GB+** for Qwen4 to avoid WDDM spill.
@@ -85,6 +85,11 @@ python scripts/bench_ab.py \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \
   --draft RadixArk/Qwen4-35B-A3B-Dflash2 \
   --pin-budget-gb 44
+
+# Qwen4-35B-A3B-FP8 (official 8-bit Qwen release, updated 1207 MTP k=3, no external draft repo!)
+python scripts/bench_ab.py \
+  --preset qwen4-fp8 \
+  --model Qwen/Qwen4-35B-A3B-FP8
 
 # Inkling 2 Mini (DSpark)
 python scripts/bench_ab.py \

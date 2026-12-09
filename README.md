@@ -36,7 +36,7 @@ python scripts/bench_ab.py \
   --pin-budget-gb 44
 ```
 
-*(Also supports `--preset inkling2` and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
+*(Also supports `--preset qwen4-fp8`, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
 
 ---
 
@@ -46,6 +46,7 @@ python scripts/bench_ab.py \
 | :--- | :--- | :---: | :--- | :---: |
 | **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | 278-req zero-leakage suite (Track 1 + `v3`) | **96.4 med / 96.5 tot tok/s** | **+28.0%** vs. Plain LRU (`268/278` wins)<br/>**+12.5%** over `v3` ML alone (`226/278`) | WSL2 |
 | **Qwen4-35B-A3B NVFP4** (43.7 GB, 24k ctx) | Fast40 suite (Native Win vs. WSL2) | **94.4 med / 106.2 tot tok/s** | **+4.4%** total decode over WSL2 (`101.8 tot`)<br/>Peak **212.2 tok/s** on Math (zero WSL2) | **Windows Native** |
+| **Qwen4-35B-A3B FP8** (56.0 GiB, 24k ctx) | Fast40 suite (`1207` MTP `k=3` + Track 1) | **56.0 med / 58.2 tot tok/s** | **+12.5%** vs. MTP LRU (**`40/40`** wins, same slots)<br/>**+44.0%** vs. DFlash2 Track 1 (`+80.1%` vs. DFlash2 LRU) | WSL2 (`35 GB` RAM) |
 | **Inkling 2 Mini SF4+MX8** (20.2 GB, 64k ctx) | 36-req OpenCode 64k (Track 1 + `v17`) | **66.3 med / 67.3 tot tok/s** | **+18.0%** over `v17` (`+16.1%` at same slots)<br/>**1.47x to 2.02x** vs. Strata SQ-20 live | WSL2 |
 | **Qwen3.6-35B-A3B FP8** (35.0 GB, 24k ctx) | 60-req unseen single-turn (`v13`) | **91.1 med / 91.1 tot tok/s** | **+28.0% dec / +48.8% E2E** vs. Strata Q4<br/>**+41% to +45%** vs. upstream FreeToken | WSL2 |
 
@@ -159,7 +160,7 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 | **Coding & 1k Builds (`78`)** | 80.4 / 79.3 | 92.3 / 92.4 (**+16.7%**) | **93.8 / 93.1** (+15.7%, **76/78**) | 90.6 / 89.1 (+12.9%) | *w512 best on 3/4* |
 | **Grand Total (`278` reqs)** | 79.2 / 79.8 | 89.3 / **91.5** (**+16.4%**, 256/278) | **90.4** / 90.9 (+15.3%, 253/278) | 86.0 / 86.6 (+10.2%, 238/278) | **w512 < v2 on 10/11** |
 
-Full Qwen4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md).
+Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** benchmarks (18 Fast40 arms comparing updated `1207` MTP vs. `DFlash2`, PCIe/CPU split U-curve, and `40/40`-win pinned confirmation) are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
 
 </details>
 

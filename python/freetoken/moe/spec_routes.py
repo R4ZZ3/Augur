@@ -165,11 +165,19 @@ class SpecRouteHooks(StripedDemandHooks):
     def _load_predictor(self, dev: torch.device) -> None:
         saved = torch.load(self.predictor_path, map_location="cpu", weights_only=True)
         config = saved["config"]
-        expected = dict(layers=self.num_layers, experts=self.num_experts, rows=self.rows, top_k=self.top_k)
+        self.model_arch = str(config.get("arch", "legacy"))
+        expected = dict(layers=self.num_layers, experts=self.num_experts, top_k=self.top_k)
+        if self.model_arch != "sep_v10":
+            expected["rows"] = self.rows
         got = {name: config[name] for name in expected}
         if got != expected:
             raise ValueError(f"{self.predictor_path}: trained for {got}, the engine runs {expected}")
-        self.model_arch = str(config.get("arch", "legacy"))
+        self._train_rows = int(config.get("rows", self.rows))
+        if self._train_rows != self.rows:
+            logger.info(
+                "spec routes: %s predictor trained with rows=%d; adapting cleanly to verify rows=%d",
+                self.model_arch, self._train_rows, self.rows,
+            )
         skip_now = (
             self.model_arch == "sep_v10"
             and os.environ.get("FREETOKEN_SPEC_PREFETCH", "1") == "0"
@@ -239,7 +247,8 @@ class SpecRouteHooks(StripedDemandHooks):
         self.plan_src, self.plan_evict = z(L, M, dtype=torch.int32), z(L, M, dtype=torch.int32)
         self.plan_num = z(L, 1, dtype=torch.int64)
         self.row_is_first = torch.tensor([1.0] + [0.0] * (self.rows - 1), device=dev)
-        self.row_position = torch.arange(self.rows, device=dev) / self.rows
+        pos_denom = max(getattr(self, "_train_rows", self.rows), self.rows)
+        self.row_position = torch.arange(self.rows, device=dev) / pos_denom
         # Dynamic draft confidence stop: cut verify rows after the first draft with top-1 prob < conf_stop.
         self.conf_stop = float(os.environ.get("FREETOKEN_SPEC_CONF_STOP", "0.55"))
         self.conf_min_rows = max(1, min(self.rows, int(os.environ.get("FREETOKEN_SPEC_CONF_MIN_ROWS", "1"))))

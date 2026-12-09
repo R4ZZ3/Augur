@@ -225,3 +225,67 @@ def test_spec_hooks_extra_reserved_bytes(monkeypatch):
     hooks.model = {"dummy": torch.zeros(1)}
     assert hooks.extra_reserved_bytes(2 * (1 << 20)) == 40 * (1 << 20)
 
+
+def test_sep_v10_row_agnostic_mtp(tmp_path, monkeypatch):
+    """A sep_v10 predictor trained with rows=8 (DFlash2 k=7) must load cleanly for MTP k=3 (rows=4)."""
+    from freetoken.moe.spec_routes import PER_STEP_INPUTS, SpecRouteHooks
+
+    monkeypatch.setenv("FREETOKEN_SPEC_PREFETCH", "0")
+    monkeypatch.setenv("FREETOKEN_SPEC_CONF_STOP", "0.0")
+    L, E, H, W = 2, 8, 16, 32
+    state = {
+        "fut.norm.weight": torch.ones(H),
+        "fut.norm.bias": torch.zeros(H),
+        "fut.inp.weight": torch.randn(W, H + 4) * 0.02,
+        "fut.inp.bias": torch.zeros(W),
+        "fut.mid.weight": torch.randn(W, W) * 0.02,
+        "fut.mid.bias": torch.zeros(W),
+        "fut.pool.weight": torch.randn(1, W + 4) * 0.02,
+        "fut.pool.bias": torch.zeros(1),
+        "fut.gate.weight": torch.randn(4 * L, W) * 0.02,
+        "fut.gate.bias": torch.zeros(4 * L),
+        "fut.scale": torch.zeros(4, L, 1),
+        "fut.head.weight": torch.randn(L * E, W) * 0.02,
+        "fut.head.bias": torch.zeros(L * E),
+    }
+    ckpt = tmp_path / "sep_v10_rows8.pt"
+    torch.save(
+        {
+            "config": {
+                "arch": "sep_v10",
+                "layers": L,
+                "experts": E,
+                "rows": 8,
+                "top_k": 2,
+                "inputs": PER_STEP_INPUTS,
+                "ema_decay": 0.9,
+                "threshold": 0.5,
+                "max_per_layer": 2,
+                "num_heads": 4,
+            },
+            "state": state,
+        },
+        ckpt,
+    )
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    hooks = SpecRouteHooks(
+        num_layers=L, num_experts=E, stripes=1, top_k=2, rows=4,
+        record_dir=None, predictor_path=str(ckpt),
+    )
+    hooks.ema = torch.zeros(L, E, device=dev)
+    hooks.last = torch.zeros(L, E, device=dev)
+    hooks.anchor = torch.zeros(L, E, device=dev)
+    hooks._load_predictor(dev)
+    assert hooks._train_rows == 8
+    assert hooks.row_position.shape == (4,)
+    assert torch.allclose(hooks.row_position.cpu(), torch.tensor([0.0, 0.125, 0.25, 0.375]))
+    # Run forward pass with R=4 (MTP k=3)
+    hidden = torch.randn(4, H, device=dev)
+    q = torch.full((3, 1), 0.9, device=dev)
+    tokens = torch.zeros(4, dtype=torch.int64, device=dev)
+    hooks._predict(hidden, q, tokens)
+    assert hooks.learned is not None
+    assert hooks.learned.keep.shape == (L, E)
+    assert torch.isfinite(hooks.learned.keep).all()
+
+
