@@ -16,7 +16,7 @@ def _jit_batch_memcpy_module() -> Module:
     return load_jit(
         "batch_memcpy",
         cuda_files=["batch_memcpy.cuh"],
-        cuda_wrappers=[("batch_memcpy", "&BatchMemcpy::run")],
+        cuda_wrappers=[("batch_memcpy", "BatchMemcpy::run")],
     )
 
 

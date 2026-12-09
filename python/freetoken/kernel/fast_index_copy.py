@@ -52,9 +52,9 @@ def _jit_fast_index_copy_module(
         *args,
         cuda_files=["fast_index_copy.cuh"],
         cuda_wrappers=[
-            ("launch", f"&FastIndexCopyKernel<{args}>::run"),
-            ("launch_high", f"&FastIndexCopyKernel<{args}>::run_high"),
-            ("launch_normal", f"&FastIndexCopyKernel<{args}>::run_normal"),
+            ("launch", f"FastIndexCopyKernel<{args}>::run"),
+            ("launch_high", f"FastIndexCopyKernel<{args}>::run_high"),
+            ("launch_normal", f"FastIndexCopyKernel<{args}>::run_normal"),
         ],
     )
 
@@ -146,7 +146,7 @@ def _jit_fast_index_copy_multi_module(*, num_threads: int, blocks_per_bank: int)
         "fast_index_copy_multi",
         *args,
         cuda_files=["fast_index_copy.cuh"],
-        cuda_wrappers=[("launch", f"&MultiIndexCopyKernel<{args}>::run")],
+        cuda_wrappers=[("launch", f"MultiIndexCopyKernel<{args}>::run")],
     )
 
 def default_blocks_per_bank(device: torch.device) -> int:

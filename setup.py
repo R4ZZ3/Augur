@@ -292,7 +292,7 @@ setup(
             extra_compile_args={"cxx": extra_compile + ([] if sys.platform == "win32" else ["-pthread"]), "nvcc": device_compile},
             extra_link_args=runtime_link_args,
         ),
-        # disk-backed row store (PLE / Engram tables); Linux-only until the TableFile/BatchReader seams grow Windows bodies
+        # disk-backed row store (PLE / Engram tables)
         *([
             CppExtension(
                 name="freetoken.kernel._row_store",
@@ -302,10 +302,10 @@ setup(
                 include_dirs=runtime_include_dirs if IS_ROCM else [],
                 library_dirs=runtime_library_dirs if IS_ROCM else [],
                 libraries=[runtime_lib] if IS_ROCM else [],
-                extra_compile_args=["-O3", "-std=c++20"],
+                extra_compile_args=extra_compile,
                 extra_link_args=runtime_link_args if IS_ROCM else [],
             )
-        ] if sys.platform == "linux" else []),
+        ] if sys.platform in ("linux", "win32") else []),
         *ggml_cpu_modules,
     ],
     cmdclass={"build_clib": BuildClib, "build_ext": BuildExt.with_options(use_ninja=True)},

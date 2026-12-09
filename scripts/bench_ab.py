@@ -99,6 +99,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
     if args.preset == "qwen4":
         if not args.draft:
             raise SystemExit("--preset qwen4 requires --draft <path_or_hf_repo_for_DFlash2>")
+        ple = args.ple_backend or "pinned"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -108,7 +109,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--memory-ratio", f"{ratio:.2f}",
             "--num-pages", str(args.num_pages or 384),
             "--max-seq-len-override", str(args.max_seq_len or 24576),
-            "--ple-backend", "pinned", "--embed-weights", "host",
+            "--ple-backend", ple, "--embed-weights", "host",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--moe-cache-scope", "unified",
@@ -141,9 +142,10 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_DFLASH_MLP_FP8": "1",
         }
     elif args.preset == "qwen4-mtp":
-        # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + Track 1
+        # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + native 1207 MTP predictor + Track 1
+        ple = args.ple_backend or "pinned"
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "44"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = "24" if ple == "disk" else "44"
         common_env["FREETOKEN_MTP_FP8"] = "1"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
@@ -154,7 +156,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--memory-ratio", f"{ratio:.2f}",
             "--num-pages", str(args.num_pages or 384),
             "--max-seq-len-override", str(args.max_seq_len or 24576),
-            "--ple-backend", "pinned", "--embed-weights", "host",
+            "--ple-backend", ple, "--embed-weights", "host",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--moe-cache-scope", "unified",
@@ -163,8 +165,9 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             *(["--speculative-draft-model-path", args.draft] if args.draft else []),
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
+        default_mtp_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
         augur_env = {
-            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREDICTOR": default_mtp_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",
             "FREETOKEN_SPEC_EVICT": "1",
             "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
@@ -184,14 +187,13 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
             "FREETOKEN_SPEC_MAX_FETCH": "4",
             "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
-            "FREETOKEN_SPEC_EMA_BLEND": "0.7",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.0",
         }
     elif args.preset == "qwen4-fp8":
-        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + row-agnostic v3 + Track 1 FP8 overlap
-        is_win = sys.platform == "win32"
-        ple_args = ["--ple-backend", "pinned", "--moe-cpu-layers", "auto"] if is_win else ["--ple-backend", "disk"]
+        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + native 1207 MTP ft_v3 predictor + Track 1 FP8 overlap
+        ple = args.ple_backend or "disk"
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "44" if is_win else "38"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = "35" if sys.platform == "win32" else "38"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -201,7 +203,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--memory-ratio", f"{ratio:.2f}",
             "--num-pages", str(args.num_pages or 384),
             "--max-seq-len-override", str(args.max_seq_len or 24576),
-            *ple_args, "--embed-weights", "host",
+            "--ple-backend", ple, "--embed-weights", "host",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "2",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--moe-cache-scope", "unified",
@@ -209,8 +211,9 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
+        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt"
         augur_env = {
-            "FREETOKEN_SPEC_PREDICTOR": args.predictor or "auto",
+            "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",
             "FREETOKEN_SPEC_EVICT": "1",
             "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
@@ -229,7 +232,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
             "FREETOKEN_SPEC_MAX_FETCH": "4",
             "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
-            "FREETOKEN_SPEC_EMA_BLEND": "0.7",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.0",
         }
     elif args.preset == "inkling2":
         common_env["FREETOKEN_DSPARK_CUDAGRAPH"] = "1"
@@ -471,6 +474,7 @@ def main() -> int:
     ap.add_argument("--num-pages", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=None)
     ap.add_argument("--pin-budget-gb", type=float, default=None)
+    ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--num-prompts", type=int, default=len(PROMPTS), help="Number of built-in prompts to run (1..12)")
     ap.add_argument("--port", type=int, default=30850)
     ap.add_argument("--out-dir", type=Path, default=Path("bench_ab_results"))

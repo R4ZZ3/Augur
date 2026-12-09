@@ -6,6 +6,7 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 from __future__ import annotations
 
 import os
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -210,9 +211,11 @@ class DiskRowTable:
         self._readback_event = torch.cuda.Event()
         sync = "wait-sync" if self._wait_sync else "launch-gating"
         logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
+        is_wddm = sys.platform == "win32" or (hasattr(os, "uname") and "microsoft" in os.uname().release.lower())
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
-            if self._wait_sync and torch.version.hip is not None else None
+            if self._wait_sync and (torch.version.hip is not None or is_wddm)
+            else None
         )
         self._pending: Future | None = None
         self._failed = False
@@ -285,7 +288,7 @@ class DiskRowTable:
 
     def host_fill_batch(self, batch: Batch, use_graph: bool):
         """Stage this batch's rows; returns the deferred fill for wait-sync without a worker."""
-        if torch.version.hip is not None:
+        if self._worker is not None:
             self._await_pending()
             if self._failed:
                 raise RuntimeError("PLE disk table failed; recreate the engine before dispatch")
