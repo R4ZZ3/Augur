@@ -26,10 +26,21 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #if defined(__linux__) && __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
@@ -59,13 +70,31 @@ constexpr unsigned kReaderThreads = 16;
 // ---- portability shims ----
 
 void release_store_i64(int64_t *ptr, int64_t value) {
+#ifdef _WIN32
+  InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(ptr), value);
+#else
   __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
 }
 
 uint8_t *page_aligned_alloc(size_t bytes) {
+#ifdef _WIN32
+  void *p = _aligned_malloc(bytes, kPage);
+  if (p == nullptr) throw std::bad_alloc();
+  return static_cast<uint8_t *>(p);
+#else
   void *p = nullptr;
   if (posix_memalign(&p, kPage, bytes) != 0) throw std::bad_alloc();
   return static_cast<uint8_t *>(p);
+#endif
+}
+
+void page_aligned_free(void *p) {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  free(p);
+#endif
 }
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
@@ -172,8 +201,13 @@ bool capture_memops_supported() {
 #else
 
 // Stream memops for the flag-sync fast path, resolved from the driver at runtime.
+#ifdef _WIN32
+using CuMemOp64Fn = int(__stdcall *)(void *stream, unsigned long long addr,
+                                     unsigned long long value, unsigned int flags);
+#else
 using CuMemOp64Fn = int (*)(void *stream, unsigned long long addr, unsigned long long value,
                             unsigned int flags);
+#endif
 CuMemOp64Fn g_cu_write64 = nullptr;
 CuMemOp64Fn g_cu_wait64 = nullptr;
 constexpr unsigned kCuWaitValueGeq = 0x0;
@@ -181,6 +215,16 @@ constexpr unsigned kCuWriteDefault = 0x0;
 
 bool cumemop_resolve() {
   static bool resolved = [] {
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA("nvcuda.dll");
+    if (h == nullptr) return false;
+    g_cu_write64 = reinterpret_cast<CuMemOp64Fn>(GetProcAddress(h, "cuStreamWriteValue64_v2"));
+    if (g_cu_write64 == nullptr)
+      g_cu_write64 = reinterpret_cast<CuMemOp64Fn>(GetProcAddress(h, "cuStreamWriteValue64"));
+    g_cu_wait64 = reinterpret_cast<CuMemOp64Fn>(GetProcAddress(h, "cuStreamWaitValue64_v2"));
+    if (g_cu_wait64 == nullptr)
+      g_cu_wait64 = reinterpret_cast<CuMemOp64Fn>(GetProcAddress(h, "cuStreamWaitValue64"));
+#else
     void *h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (h == nullptr) h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
     if (h == nullptr) return false;
@@ -190,6 +234,7 @@ bool cumemop_resolve() {
     g_cu_wait64 = reinterpret_cast<CuMemOp64Fn>(dlsym(h, "cuStreamWaitValue64_v2"));
     if (g_cu_wait64 == nullptr)
       g_cu_wait64 = reinterpret_cast<CuMemOp64Fn>(dlsym(h, "cuStreamWaitValue64"));
+#endif
     return g_cu_write64 != nullptr && g_cu_wait64 != nullptr;
   }();
   return resolved;
@@ -219,9 +264,131 @@ void signal_flag(uintptr_t flag_addr) {
 
 // ---- TableFile: platform seam for on-disk files ----
 
+#ifdef _WIN32
+
+using NativeFd = HANDLE;
+
+std::wstring utf8_to_wide(const std::string &s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) throw std::runtime_error("MultiByteToWideChar failed for path: " + s);
+  std::wstring out(static_cast<size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+  return out;
+}
+
+std::string win_err_str(DWORD err) {
+  char *buf = nullptr;
+  DWORD len = FormatMessageA(
+      FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+      nullptr, err, 0, reinterpret_cast<LPSTR>(&buf), 0, nullptr);
+  std::string msg = len && buf ? std::string(buf, len) : ("win32 error " + std::to_string(err));
+  if (buf) LocalFree(buf);
+  while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n')) msg.pop_back();
+  return msg;
+}
+
+HANDLE thread_overlapped_event() {
+  struct Holder {
+    HANDLE ev = nullptr;
+    Holder() : ev(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~Holder() {
+      if (ev != nullptr) CloseHandle(ev);
+    }
+  };
+  thread_local Holder holder;
+  if (holder.ev == nullptr) throw std::runtime_error("CreateEventW failed");
+  return holder.ev;
+}
+
+// Read at least need bytes; len is the larger aligned span the request must keep.
+// Uses FILE_FLAG_OVERLAPPED so concurrent worker threads do not serialize on one HANDLE.
+void pread_min(NativeFd h, uint8_t *buf, int64_t len, int64_t need, int64_t off) {
+  HANDLE ev = thread_overlapped_event();
+  int64_t done = 0;
+  while (done < need) {
+    OVERLAPPED ov{};
+    const uint64_t cur = static_cast<uint64_t>(off + done);
+    ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFu);
+    ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+    ov.hEvent = ev;
+    ResetEvent(ev);
+    DWORD got = 0;
+    const DWORD to_read = static_cast<DWORD>(std::min<int64_t>(len - done, 0x7FFFFFFF));
+    if (!ReadFile(h, buf + done, to_read, &got, &ov)) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_IO_PENDING) {
+        if (!GetOverlappedResult(h, &ov, &got, TRUE)) {
+          const DWORD err2 = GetLastError();
+          if (err2 == ERROR_HANDLE_EOF) break;
+          throw std::runtime_error("GetOverlappedResult: " + win_err_str(err2));
+        }
+      } else if (err == ERROR_HANDLE_EOF) {
+        break;
+      } else {
+        throw std::runtime_error("ReadFile: " + win_err_str(err));
+      }
+    }
+    if (got == 0) break;
+    done += static_cast<int64_t>(got);
+  }
+  if (done < need)
+    throw std::runtime_error("short read at offset " + std::to_string(off) + ": got " +
+                             std::to_string(done) + " of " + std::to_string(need));
+}
+
+class TableFile {
+ public:
+  explicit TableFile(const std::string &path) {
+    const std::wstring wpath = utf8_to_wide(path);
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    constexpr DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    fd_ = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                      base_flags | FILE_FLAG_NO_BUFFERING, nullptr);
+    direct_ = fd_ != INVALID_HANDLE_VALUE;
+    if (fd_ == INVALID_HANDLE_VALUE) {
+      fd_ = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, base_flags,
+                        nullptr);
+      direct_ = false;
+    }
+    if (fd_ == INVALID_HANDLE_VALUE)
+      throw std::runtime_error(path + ": " + win_err_str(GetLastError()));
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(fd_, &li)) {
+      const DWORD err = GetLastError();
+      CloseHandle(fd_);
+      fd_ = INVALID_HANDLE_VALUE;
+      throw std::runtime_error(path + ": GetFileSizeEx: " + win_err_str(err));
+    }
+    size_ = static_cast<int64_t>(li.QuadPart);
+  }
+
+  ~TableFile() {
+    if (fd_ != INVALID_HANDLE_VALUE) CloseHandle(fd_);
+  }
+
+  TableFile(const TableFile &) = delete;
+  TableFile &operator=(const TableFile &) = delete;
+
+  bool direct_io() const { return direct_; }
+  NativeFd native_fd() const { return fd_; }
+  int64_t size() const { return size_; }
+
+  void discard_cache(int64_t, int64_t) const {}
+
+ private:
+  NativeFd fd_ = INVALID_HANDLE_VALUE;
+  bool direct_ = false;
+  int64_t size_ = 0;
+};
+
+#else
+
+using NativeFd = int;
+
 // Read at least need bytes; len is the larger aligned span the request must keep.
 // Resuming past need is not safe: a read that crossed EOF ends at an unaligned offset.
-void pread_min(int fd, uint8_t *buf, int64_t len, int64_t need, int64_t off) {
+void pread_min(NativeFd fd, uint8_t *buf, int64_t len, int64_t need, int64_t off) {
   int64_t done = 0;
   while (done < need) {
     ssize_t got = ::pread(fd, buf + done, len - done, off + done);
@@ -264,7 +431,7 @@ class TableFile {
   TableFile &operator=(const TableFile &) = delete;
 
   bool direct_io() const { return direct_; }
-  int native_fd() const { return fd_; }
+  NativeFd native_fd() const { return fd_; }
   int64_t size() const { return size_; }
 
   // keep buffered fallback reads out of the page cache; a no-op under direct I/O
@@ -273,10 +440,12 @@ class TableFile {
   }
 
  private:
-  int fd_ = -1;
+  NativeFd fd_ = -1;
   bool direct_ = false;
   int64_t size_ = 0;
 };
+
+#endif
 
 // ---- BatchReader: platform seam for parallel positioned reads ----
 
@@ -286,7 +455,7 @@ class BatchReader {
   virtual ~BatchReader() = default;
   virtual std::string name() const = 0;
   virtual unsigned capacity() const = 0;
-  virtual void submit(unsigned tag, int fd, uint8_t *buf, int64_t len, int64_t need,
+  virtual void submit(unsigned tag, NativeFd fd, uint8_t *buf, int64_t len, int64_t need,
                       int64_t off) = 0;
   virtual unsigned wait_one() = 0;
   // reap every in-flight read so stale completions cannot leak into the next fill
@@ -317,10 +486,14 @@ class ThreadPoolBatchReader final : public BatchReader {
     for (auto &w : workers_) w.join();
   }
 
+#ifdef _WIN32
+  std::string name() const override { return "overlapped-pool x" + std::to_string(workers_.size()); }
+#else
   std::string name() const override { return "pread-pool x" + std::to_string(workers_.size()); }
+#endif
   unsigned capacity() const override { return kBatchEntries; }
 
-  void submit(unsigned tag, int fd, uint8_t *buf, int64_t len, int64_t need,
+  void submit(unsigned tag, NativeFd fd, uint8_t *buf, int64_t len, int64_t need,
               int64_t off) override {
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -351,7 +524,7 @@ class ThreadPoolBatchReader final : public BatchReader {
  private:
   struct Req {
     unsigned tag;
-    int fd;
+    NativeFd fd;
     uint8_t *buf;
     int64_t len;
     int64_t need;
@@ -586,7 +759,7 @@ class RowStore {
   // reader first: a still-running read must not land in freed bounce memory
   virtual ~RowStore() {
     reader_.reset();
-    free(bounce_);
+    page_aligned_free(bounce_);
   }
 
   RowStore(const RowStore &) = delete;
@@ -623,7 +796,11 @@ class RowStore {
     size_t direct = 0;
     for (const auto &f : files_) direct += f->direct_io() ? 1 : 0;
     std::string s = reader_->name();
+#ifdef _WIN32
+    if (direct == files_.size()) return s + ", NO_BUFFERING";
+#else
     if (direct == files_.size()) return s + ", O_DIRECT";
+#endif
     return s + ", buffered " + std::to_string(files_.size() - direct) + "/" +
            std::to_string(files_.size()) + " files";
   }

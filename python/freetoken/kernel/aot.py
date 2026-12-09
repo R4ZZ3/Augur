@@ -87,9 +87,9 @@ def _fast_index_copy_spec(feature_size: int) -> KernelSpec:
             *args,
             cuda_files=["fast_index_copy.cuh"],
             cuda_wrappers=[
-                ("launch", f"&FastIndexCopyKernel<{args}>::run"),
-                ("launch_high", f"&FastIndexCopyKernel<{args}>::run_high"),
-                ("launch_normal", f"&FastIndexCopyKernel<{args}>::run_normal"),
+                ("launch", f"FastIndexCopyKernel<{args}>::run"),
+                ("launch_high", f"FastIndexCopyKernel<{args}>::run_high"),
+                ("launch_normal", f"FastIndexCopyKernel<{args}>::run_normal"),
             ],
             build_directory=str(build_directory),
         )
@@ -117,7 +117,7 @@ def _fast_index_copy_multi_spec(num_threads: int, blocks_per_bank: int) -> Kerne
             "fast_index_copy_multi",
             *args,
             cuda_files=["fast_index_copy.cuh"],
-            cuda_wrappers=[("launch", f"&MultiIndexCopyKernel<{args}>::run")],
+            cuda_wrappers=[("launch", f"MultiIndexCopyKernel<{args}>::run")],
             build_directory=str(build_directory),
         )
 
@@ -129,7 +129,7 @@ def _batch_memcpy_spec() -> KernelSpec:
         return load_jit(
             "batch_memcpy",
             cuda_files=["batch_memcpy.cuh"],
-            cuda_wrappers=[("batch_memcpy", "&BatchMemcpy::run")],
+            cuda_wrappers=[("batch_memcpy", "BatchMemcpy::run")],
             build_directory=str(build_directory),
         )
 

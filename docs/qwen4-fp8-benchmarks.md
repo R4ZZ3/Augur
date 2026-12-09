@@ -8,9 +8,10 @@ Controlled Fast40 evaluation (`40` prompts across OpenCode, Pi, and Math; greedy
 
 On **`Qwen/Qwen4-35B-A3B-FP8`** (`56.03 GiB` total: `128x128` block-FP8 MoE experts + FP8 PLE + BF16 attention/shared-experts/LM-head), the winning 100% lossless recipe is **completely different from `Qwen4-NVFP4`**:
 
-- **Winner: Updated `1207` MTP (`k=3`) + Row-Agnostic `v3_h8_w512` (`FREETOKEN_SPEC_EMA_BLEND=0.7`) + Track 1 FP8 3-Way Overlap (`frac=0.30`, `max=4`, `scratch=4`, `PREFETCH=0`, full `248K` LM head, `--ple-backend disk`)**
-- **Controlled pinned `2,150`-slot confirmation:** **`56.02 med / 58.22 tot tok/s`** (**`26.87 E2E`**), **`+12.52%` `[+10.82%, +14.36%]` with `40/40` wins** vs. `1207` MTP `k=3` Plain LRU (`49.51 / 51.69`, `AL = 3.405 / 4.00`, `dc/step = 73.57`).
-- **vs. `DFlash2` (`k=7`) on `Qwen4-FP8`:** Updated `1207` MTP `k=3` + Track 1 beats `DFlash2` Track 1 (`39.24 / 44.68`) by **`+43.95%`** (`33/40` wins) and beats `DFlash2` Plain LRU (`32.47 / 36.39`) by **`+80.12%` (`40/40` wins)** — with zero external draft checkpoint to download!
+- **Winner: Updated `1207` MTP (`k=3`) + Native `1207` MTP `ft_v3` Predictor (`EMA_BLEND=0.0`) + Track 1 FP8 3-Way Overlap (`frac=0.30`, `max=4`, `scratch=4`, `PREFETCH=0`, full `248K` LM head, `--ple-backend disk`)**
+- **Native Windows `--ple-backend disk` (`overlapped-pool` + `NO_BUFFERING` + `nvcuda.dll` wait-sync, pinned `2,150` slots, `31.9 GiB` RAM, `78.3s` boot):** **`64.24 med / 66.08 tot tok/s`** (**`31.94 E2E`**, **`91.42` peak**, **`3.05s` TTFT**), **`+25.10%` `[+21.82%, +28.40%]` with `40/40` wins** vs. `1207` MTP `k=3` Plain LRU (`51.83 / 52.82`) and **`+8.11%` `[+6.11%, +10.44%]` with `36/40` wins** vs. `DFlash2`-trained `v3_h8_w512 (EMA=0.7)` (`60.02 / 61.12`).
+- **WSL2 reference (`v3_h8_w512 EMA=0.7`, pinned `2,150` slots, `360s` boot):** `56.02 med / 58.22 tot tok/s` (`26.87 E2E`, `+12.52%`, `40/40` wins vs. LRU). Native Windows `--ple-backend disk` + native `1207` MTP predictor improves decode by `+13.5%`, E2E by `+18.9%`, and boot time by `4.6x`.
+- **vs. `DFlash2` (`k=7`) on `Qwen4-FP8`:** Updated `1207` MTP `k=3` + Track 1 beats `DFlash2` Track 1 (`39.24 / 44.68`) by **`+43.95%` to `+47.9%`** and beats `DFlash2` Plain LRU (`32.47 / 36.39`) by **`+80%+` (`40/40` wins)**, with zero external draft checkpoint to download.
 
 ### Why Updated `1207` MTP Crushes `DFlash2` on `Qwen4-FP8` (16 GB)
 
@@ -64,13 +65,47 @@ All three arms ran back-to-back at the exact same `2,150` GPU slots (`1.44` to `
 
 ---
 
+## 3B. Phase 5: Native Windows `--ple-backend disk` + Native `1207` MTP Predictors
+
+We ported `freetoken.kernel._row_store` (`--ple-backend disk`) natively to Windows (`CreateFileW` + `FILE_FLAG_NO_BUFFERING` + `FILE_FLAG_OVERLAPPED` 12-thread pool + `nvcuda.dll` `cuStreamWaitValue64_v2` wait-sync, plus WDDM worker-thread fill to prevent large-graph submission deadlocks) and trained native `1207` MTP `sep_v10` (`h=8, w=512, rows=5`, bit-matched `cum_p` scalars) predictors on `1,000` strictly zero-leakage traces (`41,329` verify steps balanced across no-harness, OpenCode, and Pi).
+
+### Held-Out 10% `1207` MTP Unified-Pool Replay (Misses/Step, Lower is Better)
+
+| Predictor | `3,800` slots (`NVFP4`) | vs. LRU / `v3 EMA=0.7` | `2,150` slots (`FP8`) | vs. LRU / `v3 EMA=0.7` |
+| :--- | :---: | :---: | :---: | :---: |
+| Plain LRU | 122.13 | baseline | 260.48 | baseline |
+| `v3_h8_w512 (EMA=0.7)` *(DFlash2)* | 106.45 | `-12.8%` / baseline | 244.28 | `-6.2%` / baseline |
+| `mtp1207_scratch_h8_w512 (EMA=0.0)` | 93.01 | `-23.8%` / `-12.6%` | 210.96 | `-19.0%` / `-13.6%` |
+| **`mtp1207_ft_v3_h8_w512 (EMA=0.0)`** | **92.93** | **`-23.9%` / `-12.7%`** | **210.84** | **`-19.1%` / `-13.7%`** |
+
+### Live Native Windows Fast40 Controlled Confirmation (`Qwen4-FP8`, `--ple-backend disk`, Pinned `2,150` Slots)
+
+| Arm (Native Windows, `2,150` Slots, `0/40` Errors) | Boot | OpenCode tot | Pi tot | Math tot | **All 40 Reqs**<br/>*med / tot (E2E)* | Peak / TTFT | Paired vs. LRU (95% CI, wins) | Paired vs. `v3 EMA=0.7` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| `fp8_k3_lru` *(Plain LRU)* | 83.0s | 50.58 | 52.65 | 54.87 | 51.83 / 52.82 *(28.00)* | 74.0 / 3.14s | baseline | - |
+| `fp8_k3_v3_ema70` *(`v3`, `EMA=0.7`)* | 75.9s | 56.69 | 57.30 | 69.12 | 60.02 / 61.12 *(25.89)* | 84.2 / 4.19s | **+15.71%** `[+11.9, +19.2]` (35/40) | baseline |
+| `fp8_k3_native_scratch` *(`EMA=0.0`)* | 75.6s | 59.77 | 59.53 | 68.71 | 62.08 / 62.82 *(27.71)* | 90.6 / 3.84s | **+18.92%** `[+15.6, +21.9]` (39/40) | **+2.78%** `[+0.97, +4.80]` (30/40) |
+| **`fp8_k3_native_ft_v3`** *(`EMA=0.0`, **Winner**)* | **78.3s** | **61.62** | **62.94** | **73.05** | **64.24 / 66.08** *(**31.94**)* | **91.4 / 3.05s** | **+25.10%** `[+21.82, +28.40]` (**40/40**) | **+8.11%** `[+6.11, +10.44]` (**36/40**) |
+
+### Live Native Windows Fast40 Controlled Confirmation (`Qwen4-NVFP4`, `k=4`, Pinned `3,800` Slots + `--ple-backend disk`)
+
+| Arm (Native Windows `Qwen4-NVFP4`, `k=4`, `0/40` Errors) | PLE / RAM | Slots | OpenCode tot | Pi tot | Math tot | **All 40 Reqs**<br/>*med / tot (E2E)* | Peak | Paired vs. LRU (95% CI, wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `nvfp4_k4_lru` *(Plain LRU)* | pinned / 44G | 3,800 | 89.32 | 92.61 | 97.57 | 92.66 / 93.15 *(48.55)* | 142.3 | baseline |
+| `nvfp4_k4_v3_ema70` *(`v3`, `EMA=0.7`)* | pinned / 44G | 3,800 | 105.38 | 112.26 | **125.05** | 110.47 / **114.57** *(51.19)* | 163.7 | **+23.00%** `[+19.87, +26.07]` (**40/40**) |
+| `nvfp4_k4_native_ft_v3` *(`EMA=0.0`)* | pinned / 44G | 3,800 | 108.62 | 112.03 | 118.27 | 112.62 / 113.11 *(51.06)* | 166.2 | **+21.43%** `[+18.85, +23.98]` (**40/40**) |
+| **`nvfp4_k4_native_scratch`** *(`EMA=0.0`)* | pinned / 44G | 3,800 | **109.27** | **114.17** | 119.48 | **113.66** / 114.48 *(50.74)* | **169.8** | **+22.90%** `[+20.77, +25.24]` (**40/40**) |
+| `nvfp4_k4_disk_ple` *(`--ple-backend disk`)* | **disk / 21.7 GiB** | 3,816 | 103.45 | 89.19 | 107.57 | **103.66 / 99.88** *(47.27)* | 163.0 | Fits **32 GB RAM** Native Windows PCs! |
+
+---
+
 ## 4. Recommended Serve Recipe (`Qwen/Qwen4-35B-A3B-FP8`)
 
-Requires **16 GB+ VRAM** and **48 to 64 GB RAM** (uses `~35 GB` RAM with `--ple-backend disk` on Linux/WSL2; on Native Windows without `_row_store`, use `--ple-backend pinned --moe-cpu-layers auto` with `FREETOKEN_PIN_BUDGET_GB=44`):
+Requires **16 GB+ VRAM** and **48 to 64 GB RAM** (uses `~31.9 GiB` RAM on Native Windows and `~34.9 GiB` on Linux/WSL2 with `--ple-backend disk`):
 
 ```bash
-export FREETOKEN_PIN_BUDGET_GB=38
-export FREETOKEN_SPEC_PREDICTOR=auto
+export FREETOKEN_PIN_BUDGET_GB=35   # 35 on Native Windows, 38 on Linux/WSL2
+export FREETOKEN_SPEC_PREDICTOR=hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT=1
 export FREETOKEN_SPEC_EVICT_GLOBAL=1
@@ -83,14 +118,14 @@ export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
 export FREETOKEN_SPEC_VICTIM_QUEUE=1
 export FREETOKEN_SPEC_CONF_STOP=0.0
 export FREETOKEN_SPEC_CONF_MIN_ROWS=1
-# Track 1 FP8 3-way overlap + row-aware fetch_scratch + EMA domain-shift blend
+# Track 1 FP8 3-way overlap + row-aware fetch_scratch (zero EMA blend needed with native predictor!)
 export FREETOKEN_OVERLAP_RESIDENT=1
 export FREETOKEN_SPEC_ROW_WEIGHT=1.0
 export FREETOKEN_SPEC_FETCH_SCRATCH=4
 export FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2
 export FREETOKEN_SPEC_MAX_FETCH=4
 export FREETOKEN_SPEC_FETCH_FRAC=0.30
-export FREETOKEN_SPEC_EMA_BLEND=0.7
+export FREETOKEN_SPEC_EMA_BLEND=0.0
 
 python -m freetoken.cli serve \
   --model Qwen/Qwen4-35B-A3B-FP8 \

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import struct
+import sys
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
@@ -203,6 +204,10 @@ class ShardReader:
         file = self._map[name]
         h = self._handles.get(file)
         if h is None:
+            # On Windows, keeping every 5 GB shard mmap open simultaneously can exhaust the
+            # system commit limit (os error 1455) while pinned host banks are being allocated.
+            if sys.platform == "win32" and self._handles:
+                self.close()
             h = safetensors.safe_open(file, framework="pt", device=self._device).__enter__()
             self._handles[file] = h
         return h.get_tensor(name)
