@@ -301,10 +301,10 @@ _MTP_EXPERTS_PREFIX = "mtp.layers.0.mlp.experts."
 _MTP_EXPERT_RE = re.compile(re.escape(_MTP_EXPERTS_PREFIX) + r"(?:(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)|(?P<stacked>gate_up|down)_proj)$")
 
 
-def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+def iter_mtp_weights(model_path: str, device: torch.device, quant_config: QuantConfig | None = None) -> Iterator[tuple[str, torch.Tensor]]:
     """The ``mtp.*`` head but its routed experts, named as Qwen4ExpMTPDraft names it and fused like the target's dense weights."""
     hf_config = cached_load_hf_config(model_path)
-    reader = _DenseReader(get_quant_config(), get_model_spec(hf_config.architectures[0]).packed_modules_mapping)
+    reader = _DenseReader(quant_config or get_quant_config(), get_model_spec(hf_config.architectures[0]).packed_modules_mapping)
     seen = False
     for file in iter_weight_files(model_path):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:

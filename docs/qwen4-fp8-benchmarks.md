@@ -116,5 +116,25 @@ python scripts/bench_ab.py --preset qwen4-fp8 --model Qwen/Qwen4-35B-A3B-FP8
 
 ### FP8 vs. NVFP4 Decision Guide (16 GB vs. 24 GB+ GPUs)
 
-- **On 16 GB VRAM (RTX 4080 / 5070 Ti):** `RadixArk/Qwen4-35B-A3B-NVFP4` (`DFlash2` Track 1) hits **`96.4 to 106.2 tok/s`** (`~3,930` slots, `38%` residency, `44 GB` pinned RAM) vs. **`56.0 to 58.9 tok/s`** for official 8-bit `Qwen/Qwen4-35B-A3B-FP8` (`1207` MTP `k=3` Track 1, `2,150` slots, `21%` residency, `35 GB` RAM). Choose **NVFP4** for maximum speed on 16 GB; choose **FP8** if you specifically want official 8-bit Qwen expert precision and `~10 GB` lower RAM usage (with zero external draft repo).
-- **On 24 GB+ VRAM (RTX 3090 / 4090 / 5090):** `Qwen4-FP8` holds `~4,600+` FP8 slots (`45%+` residency) and pairs naturally with this exact `1207` MTP `k=3` + Track 1 recipe.
+- **On 16 GB VRAM (RTX 4080 / 5070 Ti):** `RadixArk/Qwen4-35B-A3B-NVFP4` with the **same updated `1207` FP8 MTP (`k=4`, `870 MiB`, via `FREETOKEN_MTP_FP8=1` or cross-folder FP8 MTP)** hits a new all-time record of **`112.0 med / 114.9 tot tok/s` (`56.8 E2E`, `1.70s` TTFT)** on Native Windows (`+18.8%` vs `DFlash2`, `+37.2%` on Pi `16/16` sweep, `+21.4%` vs 3.25-bit `GSQ-RCO IQ3_XXS` `38/40` wins, zero external draft download!), compared to **`56.0 to 58.9 tok/s`** for official 8-bit `Qwen/Qwen4-35B-A3B-FP8` (`2,150` slots, `21%` residency, `35 GB` RAM). Choose **NVFP4 + `1207` FP8 MTP `k=4`** for maximum speed on 16 GB; choose **FP8** if you specifically want official 8-bit Qwen expert precision and `~10 GB` lower RAM usage.
+- **On 24 GB+ VRAM (RTX 3090 / 4090 / 5090):** `Qwen4-FP8` holds `~4,600+` FP8 slots (`45%+` residency) and pairs naturally with this exact `1207` MTP `k=3..4` + Track 1 recipe.
+
+---
+
+## 5. Transfer to `Qwen4-35B-A3B-NVFP4` (Native Windows Fast40, `k=3..6`)
+
+Applying the exact same **`1207` FP8 MTP (`870 MiB`) + Track 1 + `EMA_BLEND=0.7`** recipe to **`RadixArk/Qwen4-35B-A3B-NVFP4`** on Native Windows (RTX 4080 16 GB, `~3,816` slots, `0/40` errors, `~82s` boot) beats both `DFlash2 k=7` Track 1 and 3.25-bit `GSQ-RCO IQ3_XXS`:
+
+| Runtime (`Qwen4-35B-A3B-NVFP4`, Native Windows Fast40) | Slots | OpenCode<br/>*med / tot* | Pi<br/>*med / tot* | Math<br/>*med / tot* | **All 40 Reqs**<br/>*med / tot (E2E)* | TTFT med | `dc/step` | `AL` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `GSQ-RCO IQ3_XXS` *(3.25-bit GGUF, `llama.cpp`)* | full VRAM | 92.3 / 92.5 | 93.1 / 93.2 | 101.2 / 100.6 | 93.3 / 95.6 *(78.7)* | 0.265s | - | - |
+| `Augur Native Win` *(`DFlash2 k=7` + Track 1)* | 3,931 | 93.3 / 94.5 | 82.0 / 82.9 | **170.5 / 162.5** | 94.4 / 106.2 *(48.2)* | 2.196s | 57.0 | 3.49 |
+| `1207` FP8 MTP `k=3` + Track 1 (`EMA=0.7`) | 3,817 | 100.7 / 101.9 | 105.6 / 106.1 | 114.4 / 114.9 | 105.8 / 108.0 *(50.7)* | 1.825s | **44.18** | 3.357 |
+| **`1207` FP8 MTP `k=4` + Track 1 (`EMA=0.7`)** | **3,816** | **105.7 / 108.5** | **112.6 / 112.7** | 126.4 / 122.6 | **112.0 / 114.9** ***(56.8 E2E)*** | **1.697s** | 49.43 | 3.928 |
+| `1207` FP8 MTP `k=5` + Track 1 (`EMA=0.7`) | 3,815 | 107.2 / 107.1 | 111.4 / 110.9 | 124.6 / 120.3 | 111.8 / 113.0 *(53.1)* | 1.865s | 55.67 | 4.361 |
+| `1207` FP8 MTP `k=6` + Track 1 (`EMA=0.7`) | 3,813 | 101.4 / 102.1 | 112.9 / 110.5 | 119.9 / 111.2 | 109.6 / 107.9 *(52.5)* | 1.967s | 56.10 | **4.556** |
+
+- **Paired 95% CI vs. `DFlash2 k=7` Track 1:** **`+18.77%` `[+8.27%, +29.59%]` (`28/40` wins)** overall — OpenCode **`+22.36%`**, Pi **`+37.21%` (`16/16` sweep)**, Math `-25.3%` (`DFlash2` still leads pure Math), plus `-0.50s` TTFT and `+17.8%` E2E.
+- **Paired 95% CI vs. 3.25-bit `GSQ-RCO IQ3_XXS`:** **`+21.41%` `[+16.26%, +26.89%]` (`38/40` wins)** — winning every bucket (`14/16` OpenCode, `16/16` Pi, `8/8` Math).
+- **Single-repo convenience (`FREETOKEN_MTP_FP8=1`):** Quantizes `RadixArk/Qwen4-35B-A3B-NVFP4`'s bundled `1,638 MiB` BF16 `1207` MTP experts on the fly to `870 MiB` block-128 FP8 (`~0.3s` at load, `3,808` slots, `1.65 GiB` free VRAM, zero extra download). Or pass `--speculative-draft-model-path /path/to/Qwen4-35B-A3B-FP8` to load Qwen's FP8 MTP directly.
+

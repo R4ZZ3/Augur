@@ -289,3 +289,42 @@ def test_sep_v10_row_agnostic_mtp(tmp_path, monkeypatch):
     assert torch.isfinite(hooks.learned.keep).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mtp_bf16_to_fp8_block128_quant():
+    """On-the-fly BF16 -> block-128 FP8 MTP expert quantization halves bytes and matches BF16 decode."""
+    from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale
+    from freetoken.models.qwen4_exp.mtp import quantize_block128_fp8
+
+    torch.manual_seed(7)
+    dev = torch.device("cuda")
+    E, H, I = 8, 512, 256
+    w_gu = torch.randn(E, 2 * I, H, device=dev, dtype=torch.bfloat16) * 0.05
+    w_dn = torch.randn(E, H, I, device=dev, dtype=torch.bfloat16) * 0.05
+    q_gu, s_gu = quantize_block128_fp8(w_gu)
+    q_dn, s_dn = quantize_block128_fp8(w_dn)
+
+    assert q_gu.dtype == torch.float8_e4m3fn and s_gu.dtype == torch.bfloat16
+    assert q_gu.nbytes == w_gu.nbytes // 2
+    assert q_dn.nbytes == w_dn.nbytes // 2
+
+    # Verify dequantized weight accuracy and end-to-end fp8_blockscale decode kernel execution
+    x = torch.randn(2, H, device=dev, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 3], [2, 5]], device=dev, dtype=torch.int32)
+    topk_w = torch.tensor([[0.6, 0.4], [0.7, 0.3]], device=dev, dtype=torch.float32)
+
+    out_fp8 = fused_experts_decode_fp8_blockscale(x, q_gu, s_gu, q_dn, s_dn, topk_w, topk_ids)
+    # Reference BF16 computation
+    ref = torch.zeros_like(x, dtype=torch.float32)
+    for m in range(2):
+        for k in range(2):
+            e = int(topk_ids[m, k])
+            gu = torch.nn.functional.linear(x[m : m + 1].float(), w_gu[e].float())
+            gate, up = gu.chunk(2, dim=-1)
+            mid = torch.nn.functional.silu(gate) * up
+            dn = torch.nn.functional.linear(mid, w_dn[e].float())
+            ref[m : m + 1] += topk_w[m, k] * dn
+    rel_err = (out_fp8.float() - ref).norm() / ref.norm().clamp_min(1e-6)
+    assert rel_err < 0.06, f"FP8 block-128 MTP decode error too high: {rel_err:.4f}"
+
+
+

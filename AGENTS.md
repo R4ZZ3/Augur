@@ -79,7 +79,12 @@ Augur speeds up **offloaded MoE models** (models whose experts do not all fit in
 Run the built-in cross-platform A/B harness [`scripts/bench_ab.py`](scripts/bench_ab.py). It launches **Plain LRU** first, captures its resolved GPU slot count, runs **Augur Track 1 + Learned Predictor** at the exact same slots (or `--auto-slots-b` to also include Track 1's freed VRAM), runs 12 greedy coding/math/reasoning prompts, and prints the Markdown report table automatically:
 
 ```bash
-# Qwen4-35B-A3B-NVFP4 + DFlash2 (works identically on Windows PowerShell, WSL2, or Linux)
+# Qwen4-35B-A3B-NVFP4 single-repo winner (bundled 1207 MTP k=4 + on-the-fly FP8 MTP, zero extra draft download!)
+python scripts/bench_ab.py \
+  --preset qwen4-mtp \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4
+
+# Qwen4-35B-A3B-NVFP4 + DFlash2 (alternative for Math-heavy workloads)
 python scripts/bench_ab.py \
   --preset qwen4 \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \
