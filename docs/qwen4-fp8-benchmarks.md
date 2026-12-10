@@ -173,3 +173,16 @@ Applying the exact same **`1207` FP8 MTP (`870 MiB`) + Track 1 + `EMA_BLEND=0.7`
 - **Paired 95% CI vs. 3.25-bit `GSQ-RCO IQ3_XXS`:** **`+21.41%` `[+16.26%, +26.89%]` (`38/40` wins)** — winning every bucket (`14/16` OpenCode, `16/16` Pi, `8/8` Math).
 - **Single-repo convenience (`FREETOKEN_MTP_FP8=1`):** Quantizes `RadixArk/Qwen4-35B-A3B-NVFP4`'s bundled `1,638 MiB` BF16 `1207` MTP experts on the fly to `870 MiB` block-128 FP8 (`~0.3s` at load, `3,808` slots, `1.65 GiB` free VRAM, zero extra download). Or pass `--speculative-draft-model-path /path/to/Qwen4-35B-A3B-FP8` to load Qwen's FP8 MTP directly.
 
+---
+
+## 6. Phase 6: 4,000-Trace (`246.8k`-Step) v2 Scaling & Horizon (`h=8` vs `h=16`) Ablation
+
+To test whether scaling native `1207` MTP training data `6x` (`3,999` strictly zero-leakage traces / `246,841` verify steps: `1,399` no-harness [700 Math, 400 General, 299 Coding], `1,300` OpenCode, `1,300` Pi; `70%` 256-tok / `30%` 512-tok; `0` eval leaks) beats our `1,000`-trace v1 checkpoints live, we trained 4 v2 arms (`ft_v3` vs `scratch` x `h=8` vs `h=16`) and ran a 9-arm same-session Native Windows Fast40 confirmation (`360` requests, `0` errors):
+
+- **Offline held-out replay (`396` reqs / `25,198` steps):** Scaling to `246.8k` steps cut cache misses a further `-6.3%` to `-8.9%` vs. v1 across every bucket (`3,800` slots: `92.24` LRU -> `74.35` v1 -> **`67.74`** `v2_scratch_h16`, `-26.6%` vs LRU; `2,150` slots: `220.78` LRU -> `182.13` v1 -> **`170.66`** `v2_ft_v3_h8`, `-22.7%` vs LRU). Shorter horizon `h=8` won at tight `2,150` slots (`170.66` vs `174.69`), while longer horizon `h=16` edged out `h=8` at `3,800` slots (`67.74` vs `68.12`).
+- **Live Fast40 same-session confirmation (honest saturation report):**
+  - **`Qwen4-NVFP4` (`k=4`, pinned `3,800` slots):** `v1_scratch` (`114.48 med / 114.34 tot`, `+25.2%` `40/40` vs LRU `91.16 / 91.30`) held a statistical tie over `v2_scratch_h16` (`112.03 / 113.23`, `-0.97%` `[-3.48, +1.42]`, though Math improved `120.41 -> 122.06`) and `v2_ft_v3_h8` (`110.06 / 112.83`, `-1.33%` `[-3.74, +1.06]`, lowest `dc/step = 48.78`, highest `51.89 E2E`).
+  - **`Qwen4-FP8` (`k=3`, Native Windows `--ple-backend disk`, pinned `2,150` slots):** `v2_scratch_h16` (`58.95 med / 61.57 tot`, `29.41 E2E`, `+30.38%` `[+26.24, +34.39]` `40/40` vs LRU `46.40 / 47.22`, Math `+4.1%` at `69.29`) statistically tied `v1_ft_v3` (`60.20 med / 61.25 tot`, `29.32 E2E`, `+0.53%` `[-1.23, +2.16]`), while `v2_ft_v3_h8` (`57.05 / 59.59`) trailed slightly (`-2.71%`).
+- **Takeaway & ship decision:** Adding `700` Math traces cleanly lifted live Math speed on both NVFP4 (`+1.4%`) and FP8 (`+4.1%`), but because `68%` of v2's OpenCode/Pi traces used synthetic multi-turn templates rather than real IDE captures, v2 saturated against v1 on real OpenCode/Pi coding payloads. Per our strict ship rule, we **keep the winning v1 checkpoints (`predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt` and `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt`) as the published Hugging Face defaults** and retain all 3,999 traces locally for future real-capture expansion.
+
+
