@@ -2078,10 +2078,20 @@ def _check_pin_budget(config: EngineConfig, *, reserved: int, method=None, layer
         return
     budget = _pin_budget_bytes(reserved)
     bank_bytes = _bank_bytes(config, method, layer_methods) if budget is not None else None
+    if bank_bytes is not None and budget is not None:
+        total_budget = budget + reserved
+        total_need = bank_bytes + reserved
+        logger.info_rank0(
+            f"pinned host RAM budget: total={total_budget / 2**30:.1f} GiB "
+            f"(host tables/PLE={reserved / 2**30:.1f} GiB, remaining for expert banks={budget / 2**30:.1f} GiB, "
+            f"expert banks need={bank_bytes / 2**30:.1f} GiB, combined need={total_need / 2**30:.1f} GiB)"
+        )
     if bank_bytes and bank_bytes > budget:
         raise ValueError(
-            f"expert banks need {bank_bytes / 2**30:.1f} GiB of pinned host RAM but the pin budget is "
-            f"{budget / 2**30:.1f} GiB (WSL caps CUDA pinning; FREETOKEN_PIN_BUDGET_GB overrides); {_pin_hint(reserved)}"
+            f"expert banks need {bank_bytes / 2**30:.1f} GiB of pinned host RAM (plus {reserved / 2**30:.1f} GiB "
+            f"already reserved for host tables/PLE = {(bank_bytes + reserved) / 2**30:.1f} GiB total), "
+            f"but only {budget / 2**30:.1f} GiB remains in the pin budget "
+            f"(FREETOKEN_PIN_BUDGET_GB overrides; pass --ple-backend disk to avoid pinning PLE); {_pin_hint(reserved)}"
         )
 
 

@@ -35,10 +35,12 @@ Record:
 - **Host RAM:** Need at least 32 GB RAM for Inkling 2 Mini or Qwen4-35B-A3B-NVFP4 with `--ple-backend disk` (`~21.7 GiB` RAM, supported natively on Windows, WSL2, and Linux); 48 to 64 GB RAM for Qwen4-35B-A3B-NVFP4 (`--ple-backend pinned`), Qwen4-35B-A3B-FP8 (`--ple-backend disk`, `~31.9 GiB` RAM), or Qwen3.6-35B-A3B-FP8.
 - **Disk space:** ~25 GB free for Inkling 2 Mini, ~40 GB for Qwen3.6-35B-A3B-FP8, ~45 GB for Qwen4-35B-A3B-NVFP4 + DFlash2. Put `HF_HUB_CACHE` on a spacious drive rather than a tight `C:` drive.
 
-Set `FREETOKEN_PIN_BUDGET_GB` safely based on available host RAM:
-- 32 GB RAM: `FREETOKEN_PIN_BUDGET_GB=18` (or `24` with `--ple-backend disk` on Qwen4-NVFP4)
-- 48 GB RAM: `FREETOKEN_PIN_BUDGET_GB=26`
-- 64 GB+ RAM: `FREETOKEN_PIN_BUDGET_GB=32` (`35` for Qwen4-FP8 with `--ple-backend disk`; `44` for Qwen4-NVFP4 with `--ple-backend pinned`)
+Set `FREETOKEN_PIN_BUDGET_GB` and `--ple-backend` safely based on available host RAM (`scripts/bench_ab.py` auto-selects `pinned` vs `disk` when `--ple-backend` is omitted):
+- **32 GB RAM:** `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24` for `Qwen4-35B-A3B-NVFP4` (`~21.7 GiB` RAM); `FREETOKEN_PIN_BUDGET_GB=18` for Inkling 2 Mini.
+- **48 to 64 GB RAM:**
+  - `Qwen4-35B-A3B-NVFP4`: `--ple-backend pinned` + `FREETOKEN_PIN_BUDGET_GB=44` when `>= 44 GB` physical RAM is free (`~37 to 40 GiB` combined PLE + embeddings + NVFP4 experts), otherwise `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24`.
+  - `Qwen4-35B-A3B-FP8`: `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=35` (`38` on Linux/WSL2; `~31.9 GiB` RAM).
+- **96 to 128 GB+ RAM:** `--ple-backend pinned` for **both** `Qwen4-35B-A3B-NVFP4` (`44` GB budget) and `Qwen4-35B-A3B-FP8` (`58` GB budget: `~19.1 GiB` PLE + `~34 GiB` FP8 experts + `~1 GiB` embeddings).
 
 ---
 
@@ -66,11 +68,13 @@ Augur speeds up **offloaded MoE models** (models whose experts do not all fit in
 | **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini`, `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 48-64 GB RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` | Inkling: `24284` or `65536`<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` | `--memory-ratio 0.84` (Win/WSL2) or `0.86` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless (`conf_stop=0`, `PREFETCH=0`)<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
 | **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (24k) | Qwen4: `--num-pages 384` (24k)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
 | **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB), `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, official 8-bit), or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4-FP8 uses `--ple-backend disk` natively on Windows, WSL2, and Linux) | Qwen4-NVFP4: `1207` MTP `k=4` (or DFlash2) + Track 1 \| Qwen4-FP8: `1207` MTP `k=3` + native `ft_v3` (`EMA=0.0`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
-| **32 GB+** | RTX 5090, A6000 48 GB | `RadixArk/Qwen4-35B-A3B-NVFP4` (128k) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) | Qwen4: `--num-pages 2048` (128k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.88 --moe-cache-auto` | Qwen4: DFlash2 + `v3` + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
+| **32 GB+** | RTX 5090, A6000 48 GB | `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, overflows 32 GB VRAM) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) *(Note: `Qwen4-35B-A3B-NVFP4` active weights are ~25 GiB and fit 100% inside 32 GB VRAM with zero MoE offload)* | Qwen4-FP8: `--num-pages 1024` (64k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (`--ple-backend disk` on 64 GB RAM; `pinned` on 96 GB+ RAM) | Qwen4-FP8: `1207` MTP `k=3` + `v3_mtp_scratch_h8_w512` (`EMA=0.0`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
 
 **Honest note for 8 GB cards:** `Qwen/Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache GPU base, leaving `~2.5 to 3.2 GiB` (`~800 to 1,050` expert slots) on an 8 GB `sm_89+` GPU (needs 48-64 GB host RAM). `RadixArk/Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base, so use **12 GB+** for Qwen4 to avoid WDDM spill.
 
-**Honest note for 24 GB+ cards:** Tell the user up front that `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, so MoE cache eviction will show a much smaller delta there than on 8 to 16 GB cards. Benchmark `Qwen4-35B-A3B-NVFP4` or `Qwen3.6-35B-A3B-FP8` on 24 GB+ cards.
+**Honest note for 24 GB+ / 32 GB+ cards:** `Inkling-2-Mini` (20.2 GB) mostly fits in 24 GB VRAM, and `RadixArk/Qwen4-35B-A3B-NVFP4` (~25 GiB active GPU footprint) fits **100% inside 32 GB VRAM (RTX 5090)** with zero MoE offloading (so an all-in-VRAM Blackwell engine is faster for NVFP4 on a 5090). On 24 GB cards, benchmark `Qwen4-35B-A3B-NVFP4` or `Qwen4-35B-A3B-FP8`; on 32 GB cards (RTX 5090), benchmark **`Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB)** where real MoE offloading occurs.
+
+**Note on `reasoning_effort="none"` / `"off"` for agent harnesses (Gnomon, AgentLab, LiteLLM):** `/v1/chat/completions` directly honors `reasoning_effort="none"` and `"off"` (translating them to `enable_thinking=False` and stripping `reasoning_effort` before Qwen4's Jinja template), even when `/v1/models` only lists the template's graded effort gears (`['xhigh', 'high', 'low']`).
 
 ---
 

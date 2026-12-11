@@ -84,6 +84,63 @@ def query_gpu() -> tuple[str, int, int, str]:
         return "Unknown GPU", 0, 0, "sm_??"
 
 
+def query_host_ram_gb() -> tuple[float, float]:
+    """Return (total_ram_gb, available_ram_gb) cross-platform without external deps."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MemStatusEx(dwLength=ctypes.sizeof(_MemStatusEx))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return ms.ullTotalPhys / (1 << 30), ms.ullAvailPhys / (1 << 30)
+        except Exception:
+            pass
+        return 0.0, 0.0
+    try:
+        tot = avail = 0.0
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                tot = int(ln.split()[1]) / (1024 * 1024)
+            elif ln.startswith("MemAvailable:"):
+                avail = int(ln.split()[1]) / (1024 * 1024)
+        return tot, avail
+    except Exception:
+        return 0.0, 0.0
+
+
+def _auto_ple_backend(explicit: str | None, *, is_fp8: bool) -> tuple[str, str]:
+    """Auto-select 'pinned' (RAM) when host RAM fits experts + PLE + OS headroom, else 'disk'."""
+    tot_gb, avail_gb = query_host_ram_gb()
+    if explicit:
+        if is_fp8:
+            pin = "58" if explicit == "pinned" else ("35" if sys.platform == "win32" else "38")
+        else:
+            pin = "24" if explicit == "disk" else "44"
+        return explicit, pin
+    if is_fp8:
+        # Qwen4-FP8 needs ~34 GiB experts + ~19.1 GiB PLE = ~53.1 GiB (+OS headroom -> >=88 GB total & >=62 GB avail)
+        if tot_gb >= 88.0 and avail_gb >= 62.0:
+            return "pinned", "58"
+        return "disk", ("35" if sys.platform == "win32" else "38")
+    # Qwen4-NVFP4 needs ~20 GiB experts + ~19.1 GiB PLE = ~39.1 GiB (+OS headroom -> >=58 GB total & >=44 GB avail)
+    if tot_gb >= 58.0 and avail_gb >= 44.0:
+        return "pinned", "44"
+    return "disk", "24"
+
+
 def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
     ratio = args.memory_ratio
     if ratio is None:
@@ -99,7 +156,9 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
     if args.preset == "qwen4":
         if not args.draft:
             raise SystemExit("--preset qwen4 requires --draft <path_or_hf_repo_for_DFlash2>")
-        ple = args.ple_backend or "pinned"
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=False)
+        if args.pin_budget_gb is None:
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -143,9 +202,9 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
         }
     elif args.preset == "qwen4-mtp":
         # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + native 1207 MTP predictor + Track 1
-        ple = args.ple_backend or "pinned"
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=False)
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "24" if ple == "disk" else "44"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
         common_env["FREETOKEN_MTP_FP8"] = "1"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
@@ -190,10 +249,10 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_EMA_BLEND": "0.0",
         }
     elif args.preset == "qwen4-fp8":
-        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + native 1207 MTP ft_v3 predictor + Track 1 FP8 overlap
-        ple = args.ple_backend or "disk"
+        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + v3 zero-boilerplate 776k-step native 1207 MTP predictor + Track 1 FP8 overlap
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=True)
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "35" if sys.platform == "win32" else "38"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -211,7 +270,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt"
+        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
         augur_env = {
             "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",

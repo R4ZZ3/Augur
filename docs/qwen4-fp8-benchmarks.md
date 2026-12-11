@@ -183,6 +183,59 @@ To test whether scaling native `1207` MTP training data `6x` (`3,999` strictly z
 - **Live Fast40 same-session confirmation (honest saturation report):**
   - **`Qwen4-NVFP4` (`k=4`, pinned `3,800` slots):** `v1_scratch` (`114.48 med / 114.34 tot`, `+25.2%` `40/40` vs LRU `91.16 / 91.30`) held a statistical tie over `v2_scratch_h16` (`112.03 / 113.23`, `-0.97%` `[-3.48, +1.42]`, though Math improved `120.41 -> 122.06`) and `v2_ft_v3_h8` (`110.06 / 112.83`, `-1.33%` `[-3.74, +1.06]`, lowest `dc/step = 48.78`, highest `51.89 E2E`).
   - **`Qwen4-FP8` (`k=3`, Native Windows `--ple-backend disk`, pinned `2,150` slots):** `v2_scratch_h16` (`58.95 med / 61.57 tot`, `29.41 E2E`, `+30.38%` `[+26.24, +34.39]` `40/40` vs LRU `46.40 / 47.22`, Math `+4.1%` at `69.29`) statistically tied `v1_ft_v3` (`60.20 med / 61.25 tot`, `29.32 E2E`, `+0.53%` `[-1.23, +2.16]`), while `v2_ft_v3_h8` (`57.05 / 59.59`) trailed slightly (`-2.71%`).
-- **Takeaway & ship decision:** Adding `700` Math traces cleanly lifted live Math speed on both NVFP4 (`+1.4%`) and FP8 (`+4.1%`), but because `68%` of v2's OpenCode/Pi traces used synthetic multi-turn templates rather than real IDE captures, v2 saturated against v1 on real OpenCode/Pi coding payloads. Per our strict ship rule, we **keep the winning v1 checkpoints (`predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt` and `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt`) as the published Hugging Face defaults** and retain all 3,999 traces locally for future real-capture expansion.
+- **Takeaway & ship decision (Phase 6):** Adding `700` Math traces cleanly lifted live Math speed on both NVFP4 (`+1.4%`) and FP8 (`+4.1%`), but because `44%` of v2's prompts used a repeated synthetic `pytest` template rather than real IDE captures, v2 saturated against v1 on real OpenCode/Pi coding payloads. This motivated Phase 7 below.
+
+---
+
+## 7. Phase 7: Colab v3 Zero-Boilerplate Corpus (`5,920` Traces / `776.5k` Verify Steps)
+
+To eliminate Phase 6's synthetic boilerplate completely and scale to `v3` (`729k`-step) size with **native `1207` FP8 MTP (`k=4`, `rows=5`) routing traces**, we collected **`5,920` strictly zero-leakage traces / `776,451` verify steps** (`0` errors, `18.8x` larger than v1) on Colab (`Qwen4-35B-A3B-NVFP4` + `FREETOKEN_MTP_FP8=1` `k=4`):
+
+- **OpenCode (`1,442` traces / `160,917` steps):** All `242` distinct real OpenCode IDE captures + `100` full-app `1,024`-tok builds + `500` long `1,024`-tok CodeForces + `150` true live 4-turn sessions (`600` traces).
+- **Pi (`1,999` traces / `144,190` steps):** `15` real Pi captures + `784` real `SWE-bench_Verified` / `swe_multilingual` tasks + `500` long `1,024`-tok + `175` true live 4-turn sessions (`700` traces).
+- **No-Harness (`2,479` traces / `471,344` steps):** `800` MetaMathQA + `600` Dolly/Alpaca general + `488` long `1,024`-tok coding + `591` true live 4-turn math/code turns.
+
+### A. Held-Out Real-Distribution Replay (`590` Reqs / `75,710` Verify Steps, Misses/Step, Lower = Better)
+
+*(Traces: `Qwen4-35B-A3B-NVFP4` + `1207` FP8 MTP `k=4`; `3,800` slots simulates RTX 4080 NVFP4 cache, `2,150` slots simulates RTX 4080 FP8 cache)*
+
+| Model | `3,800` slots (NVFP4 sim) | `oc_real` | `pi_swe_real` | `math` | `2,150` slots (FP8 sim) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain LRU | 91.12 | 158.25 | 160.29 | 108.95 | 219.40 |
+| `v3_h8_w512 (EMA=0.7)` | 78.99 | 139.73 | 135.13 | 93.94 | 207.00 |
+| `v1_ft_v3` (1k traces) | 75.51 | 115.21 | 108.62 | 88.43 | 185.28 |
+| `v1_scratch` (1k traces) | 78.94 | **113.68** | 109.44 | 91.42 | 190.17 |
+| `v3_mtp_ft_h8_w512` (Arm 1) | 68.91 (`-8.7%` vs v1) | 117.50 | 105.79 | 82.50 | 174.73 (`-5.7%` vs v1) |
+| `v3_mtp_scratch_h8_w512` (Arm 2) | 68.79 (`-8.9%` vs v1) | 117.33 | 105.74 | 81.94 | 174.30 (`-5.9%` vs v1) |
+| `v3_mtp_ft_h12_w512` (Arm 3) | 68.91 (`-8.7%` vs v1) | 117.30 | **103.19** | 83.05 | 176.83 (`-4.6%` vs v1) |
+| **`v3_mtp_scratch_h8_w768` (Arm 4)** | **68.51 (`-9.3%` vs v1 / `-24.8%` vs LRU)** | 116.95 | 105.55 | **81.36** | **173.61 (`-6.3%` vs v1 / `-20.9%` vs LRU)** |
+
+### B. Controlled Same-Session Native Windows Fast40 Confirmation (Idle RTX 4080 16 GB, `0` Errors)
+
+#### Block 1: `Qwen4-35B-A3B-FP8` (`k=3`, Pinned `2,150` Slots, Native Windows `--ple-backend disk`)
+
+| Model (`Qwen4-35B-A3B-FP8`, `2,150` slots) | ALL Med / Tot | E2E | Peak | OpenCode (tot) | Pi (tot) | Math (tot) | `dc/step` | Paired vs. `v1_ft_v3` (95% CI, wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain LRU | 50.58 / 51.18 | 27.79 | 67.67 | 49.22 | 50.13 | 53.72 | - | baseline |
+| `v1_ft_v3` *(1k traces, prev default)* | 58.98 / 60.40 | 27.70 | 80.90 | 56.14 | 58.39 | 66.11 | 72.40 | reference |
+| **`v3_mtp_scratch_h8_w512` *(NEW FP8 Default)*** | **60.30 / 62.34** | **29.77** | **88.12** | **57.95** | **59.50** | **69.18** | **70.83** | **`+3.23%` `[+1.33, +4.89]` (`26/40`)**<br/>*(`+21.81%` `[+19.24, +24.18]`, `39/40` vs LRU)* |
+| `v3_mtp_scratch_h8_w768` | 57.98 / 59.53 | 25.85 | 77.54 | 56.13 | 55.96 | 66.06 | 70.49 | `-1.43%` `[-3.79, +0.51]` (`11/40`) |
+| `v3_mtp_ft_h8_w512` | 56.23 / 58.51 | 25.05 | 84.54 | 54.83 | 55.99 | 64.53 | **70.26** | `-3.12%` `[-5.10, -1.17]` (`10/40`) |
+
+- **FP8 ship decision:** **`predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt`** beats `v1_ft_v3` with strict statistical significance (**`+3.23%` tot, 95% CI `[+1.33%, +4.89%]`, `26/40` wins, `+7.5%` E2E, `-0.34s` TTFT**) and wins **all 3 buckets** (`OpenCode +3.2%`, `Pi +1.9%`, `Math +4.6%`). Promoted to Hugging Face (`RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor`) and set as the new default for `--preset qwen4-fp8`.
+
+#### Block 2: `Qwen4-35B-A3B-NVFP4` (`k=4`, Pinned `3,800` Slots, `--ple-backend pinned`)
+
+| Model (`Qwen4-35B-A3B-NVFP4`, `3,800` slots) | ALL Med / Tot | E2E | Peak | OpenCode (tot) | Pi (tot) | Math (tot) | `dc/step` | Paired vs. `v1_scratch` (95% CI, wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain LRU | 93.76 / 93.74 | 48.58 | 142.57 | 90.05 | 93.90 | 97.38 | - | baseline |
+| `v3_h8_w512 (EMA=0.7)` | 108.09 / 114.19 | 50.31 | 169.50 | 105.86 | 112.30 | 123.32 | 49.85 | - |
+| **`v1_scratch` *(1k traces, kept NVFP4 default)*** | **114.45** / 114.48 | **51.11** | 166.99 | **108.76** | **114.92** | 119.30 | 50.51 | reference |
+| **`v3_mtp_scratch_h8_w768`** *(published alt)* | 110.50 / **114.54** | 50.17 | **176.11** | 108.06 | 110.32 | **123.92** | 50.26 | `+0.05%` `[-2.34, +2.42]` (`15/40`)<br/>*(`+22.19%` `[+19.00, +25.08]`, `40/40` vs LRU)* |
+| `v3_mtp_scratch_h8_w512` | 108.80 / 113.54 | 49.56 | 163.73 | 106.26 | 111.62 | 121.35 | 49.88 | `-0.82%` `[-2.93, +1.19]` (`14/40`) |
+| `v3_mtp_ft_h8_w512` | 105.18 / 106.52 | 46.54 | 156.55 | 99.04 | 104.48 | 116.14 | **49.68** | `-6.95%` `[-9.63, -4.18]` (`4/40`) |
+
+- **NVFP4 ship decision:** On `Qwen4-35B-A3B-NVFP4` (`3,800` slots), `v3_mtp_scratch_h8_w768` achieves the highest total decode (`114.54`), peak (`176.11`), and Math (`123.92`, `+3.9%` over `v1_scratch`) with lower `dc/step` (`50.26` vs `50.51`), while `v1_scratch` still leads median (`114.45`) and Pi (`114.92`) in a statistical tie (`+0.05%` tot, CI crosses 0). Per our strict promotion rule, we keep `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` as the `--preset qwen4-mtp` default and publish `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w768.pt` alongside it on Hugging Face for Math-heavy workloads.
+
 
 
