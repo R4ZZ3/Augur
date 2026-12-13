@@ -240,6 +240,38 @@ python tools/predictor_cli.py serve-config --model inkling2 --vram 16 --collect 
 
 ---
 
+## 5. Using Augur With Agent Harnesses (`gnomonharness`)
+
+Augur includes built-in agent-harness support on `/v1/chat/completions`:
+
+- **Engine-level `--ple-backend auto` (default):** Automatically chooses `pinned` (full RAM) on high-RAM workstations (e.g., 128 GB RAM for Qwen4-FP8) or `disk` (direct NVMe PLE streaming) when live available host RAM or the platform pin budget is tighter.
+- **SSE Keep-Alives (`FREETOKEN_SSE_KEEPALIVE_S=5.0`):** Emits `: keep-alive` frames during long multi-turn prefills so HTTP clients do not drop idle connections.
+- **Per-Turn Telemetry Wire Contract (`x-augur-*` + `augur_telemetry`):** Echoes `x-session-id` as `x-augur-session-id` and exposes `kv_used_pct`, `moe_slots`, `cache_hit_ratio`, `prefill_ms`, `decode_tps`, `spec_accept_rate`, and `moe_demand_copies_per_step` when `--enable-cache-report --enable-timings-report` are set.
+
+Recommended launch for **`Qwen/Qwen4-35B-A3B-FP8`** with [`gnomonharness`](https://github.com/eljaplacido/gnomonharness):
+
+```bash
+FREETOKEN_SPEC_PREDICTOR=auto \
+python -m freetoken.cli serve \
+  --model Qwen/Qwen4-35B-A3B-FP8 \
+  --host 127.0.0.1 --port 1919 \
+  --text-model-only --cache-type radix \
+  --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
+  --memory-ratio 0.90 --max-seq-len-override 24576 \
+  --ple-backend auto --embed-weights host \
+  --moe-strategy offload --expert-load bounded --pretouch-host-banks \
+  --moe-cache-scope unified --moe-cache-auto \
+  --moe-demand-copy-stripes 16 \
+  --max-running-requests 1 --cuda-graph-max-bs 1 \
+  --speculative-algorithm mtp --speculative-num-steps 3 \
+  --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+  --enable-cache-report --enable-timings-report
+```
+
+See [docs/gnomon-wire-contract.md](docs/gnomon-wire-contract.md) for the exact HTTP/SSE header and `augur_telemetry` JSON schema, and [docs/gnomon-fp8-benchmarks.md](docs/gnomon-fp8-benchmarks.md) for live multi-turn `gnomonharness` benchmark results on `Qwen4-35B-A3B-FP8`.
+
+---
+
 ## Credits, Attribution & License
 
 - **[FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0, [paper](https://arxiv.org/abs/2608.16157), [license](LICENSE)):** **Augur** started as an Apache-2.0 fork of `FlashML-org/FreeToken` and has since diverged into its own predictive MoE inference engine. The FreeToken team did not make or review this fork. If you use the underlying engine or kernels, please cite FreeToken.
