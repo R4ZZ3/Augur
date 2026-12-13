@@ -120,6 +120,7 @@ class SpecRouteHooks(StripedDemandHooks):
         self.hybrid_3way = False
         self.hybrid_cpu_cap = 1
         self.hybrid_cpu_thresh = 0.30
+        self.auto_split = False
 
     # -- setup -----------------------------------------------------------------------
 
@@ -249,8 +250,8 @@ class SpecRouteHooks(StripedDemandHooks):
         self.row_is_first = torch.tensor([1.0] + [0.0] * (self.rows - 1), device=dev)
         pos_denom = max(getattr(self, "_train_rows", self.rows), self.rows)
         self.row_position = torch.arange(self.rows, device=dev) / pos_denom
-        # Dynamic draft confidence stop: cut verify rows after the first draft with top-1 prob < conf_stop.
-        self.conf_stop = float(os.environ.get("FREETOKEN_SPEC_CONF_STOP", "0.55"))
+        # Dynamic draft confidence stop (opt-in; 0.0 default disables draft row truncation).
+        self.conf_stop = float(os.environ.get("FREETOKEN_SPEC_CONF_STOP", "0.0"))
         self.conf_min_rows = max(1, min(self.rows, int(os.environ.get("FREETOKEN_SPEC_CONF_MIN_ROWS", "1"))))
         self.active_rows = torch.full((1,), self.rows, dtype=torch.int64, device=dev)
         self._row_idx = torch.arange(self.rows, dtype=torch.int64, device=dev).view(-1, 1)
@@ -272,6 +273,7 @@ class SpecRouteHooks(StripedDemandHooks):
         self.hybrid_3way = os.environ.get("FREETOKEN_SPEC_HYBRID_3WAY", "0") == "1"
         self.hybrid_cpu_cap = int(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_CAP", "1"))
         self.hybrid_cpu_thresh = float(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_THRESH", "0.30"))
+        self.auto_split = os.environ.get("FREETOKEN_SPEC_AUTO_SPLIT", "0") == "1"
         if self.conf_stop > 0.0:
             logger.info("spec routes: dynamic draft confidence stop at p < %.2f (min rows %d)", self.conf_stop, self.conf_min_rows)
         # A second copy state with its own stream: prefetch copies must not queue behind demand copies.
@@ -461,7 +463,16 @@ class SpecRouteHooks(StripedDemandHooks):
                 self.learned.hybrid_3way = self.hybrid_3way
                 self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
                 self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
+                self.learned.active_rows = self.active_rows if self.conf_stop > 0.0 else None
+                self.learned.verify_rows = self.rows
+                self.learned.hybrid_cli_auto = getattr(engine.config, "moe_hybrid_max_fetch", 0) < 0
                 self.learned.bind_cache(cache)
+                if self.auto_split and self.hybrid_3way:
+                    from freetoken.moe.auto_split import calibrate_auto_split
+
+                    self.learned.auto_split_tables = calibrate_auto_split(engine, cache, self)
+                else:
+                    self.learned.auto_split_tables = None
         if self.stage:
             self._bind_stage(cache)
         if self.record_dir is not None and self.rec is None:

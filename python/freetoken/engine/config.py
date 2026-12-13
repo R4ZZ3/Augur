@@ -38,8 +38,8 @@ class EngineConfig:
     moe_backend: str | None = field(default=None, repr=False)
     # --quant-backend: layer[.kind]=kernel entries, comma separated
     quant_backend: str | None = None
-    # PLE table backend: "disk" (default) reads rows from the checkpoint files per fill, "pinned" preloads the table into page-locked host RAM.
-    ple_backend: str = "disk"
+    # PLE table backend: "auto" (default) picks "pinned" when available host RAM covers experts + PLE + 8 GiB OS headroom, else "disk".
+    ple_backend: str = "auto"
     # --embed-weights: "gpu" (default) keeps the input embedding tables in VRAM; "host" keeps the untied ones in pinned host RAM, read zero-copy by the lookup.
     embed_weights: str = "gpu"
     # --online-quant: a QuantKind the layers this checkpoint stores bf16 are converted to at load (df11)

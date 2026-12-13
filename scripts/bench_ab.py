@@ -15,6 +15,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -84,6 +85,75 @@ def query_gpu() -> tuple[str, int, int, str]:
         return "Unknown GPU", 0, 0, "sm_??"
 
 
+def query_host_ram_gb() -> tuple[float, float]:
+    """Return (total_ram_gb, available_ram_gb) cross-platform without external deps."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MemStatusEx(dwLength=ctypes.sizeof(_MemStatusEx))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return ms.ullTotalPhys / (1 << 30), ms.ullAvailPhys / (1 << 30)
+        except Exception:
+            pass
+        return 0.0, 0.0
+    try:
+        tot = avail = 0.0
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                tot = int(ln.split()[1]) / (1024 * 1024)
+            elif ln.startswith("MemAvailable:"):
+                avail = int(ln.split()[1]) / (1024 * 1024)
+        return tot, avail
+    except Exception:
+        return 0.0, 0.0
+
+
+def _auto_ple_backend(explicit: str | None, *, is_fp8: bool) -> tuple[str, str]:
+    """Auto-select 'pinned' (RAM) when host RAM fits experts + PLE + OS headroom, else 'disk'."""
+    tot_gb, avail_gb = query_host_ram_gb()
+    if explicit:
+        if is_fp8:
+            pin = "58" if explicit == "pinned" else ("35" if sys.platform == "win32" else "38")
+        else:
+            pin = "24" if explicit == "disk" else "44"
+        return explicit, pin
+    if is_fp8:
+        # Qwen4-FP8 needs ~34 GiB experts + ~19.1 GiB PLE = ~53.1 GiB (+OS headroom -> >=88 GB total & >=62 GB avail)
+        if tot_gb >= 88.0 and avail_gb >= 62.0:
+            return "pinned", "58"
+        return "disk", ("35" if sys.platform == "win32" else "38")
+    # Qwen4-NVFP4 needs ~20 GiB experts + ~19.1 GiB PLE = ~39.1 GiB (+OS headroom -> >=58 GB total & >=44 GB avail)
+    if tot_gb >= 58.0 and avail_gb >= 44.0:
+        return "pinned", "44"
+    return "disk", "24"
+
+
+def _auto_ple_cache_mb(explicit_mb: int | None, *, ple: str, is_fp8: bool) -> int:
+    """Enable 2048 MiB (~1.1 GiB active) Hot-PLE RAM cache on NVFP4 disk mode when host RAM allows."""
+    if explicit_mb is not None:
+        return max(0, int(explicit_mb))
+    if ple != "disk" or is_fp8:
+        return 0
+    tot_gb, avail_gb = query_host_ram_gb()
+    if tot_gb >= 30.0 and avail_gb >= 26.0:
+        return 2048
+    return 0
+
+
 def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
     ratio = args.memory_ratio
     if ratio is None:
@@ -99,7 +169,11 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
     if args.preset == "qwen4":
         if not args.draft:
             raise SystemExit("--preset qwen4 requires --draft <path_or_hf_repo_for_DFlash2>")
-        ple = args.ple_backend or "pinned"
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=False)
+        if args.pin_budget_gb is None:
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
+        ple_cache = _auto_ple_cache_mb(getattr(args, "ple_cache_mb", None), ple=ple, is_fp8=False)
+        common_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache)
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -143,9 +217,11 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
         }
     elif args.preset == "qwen4-mtp":
         # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + native 1207 MTP predictor + Track 1
-        ple = args.ple_backend or "pinned"
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=False)
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "24" if ple == "disk" else "44"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
+        ple_cache = _auto_ple_cache_mb(getattr(args, "ple_cache_mb", None), ple=ple, is_fp8=False)
+        common_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache)
         common_env["FREETOKEN_MTP_FP8"] = "1"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
@@ -190,10 +266,12 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_EMA_BLEND": "0.0",
         }
     elif args.preset == "qwen4-fp8":
-        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + native 1207 MTP ft_v3 predictor + Track 1 FP8 overlap
-        ple = args.ple_backend or "disk"
+        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + v3 zero-boilerplate 776k-step native 1207 MTP predictor + Track 1 FP8 overlap
+        ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=True)
         if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "35" if sys.platform == "win32" else "38"
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
+        ple_cache = _auto_ple_cache_mb(getattr(args, "ple_cache_mb", None), ple=ple, is_fp8=True)
+        common_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache)
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -211,7 +289,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_ft_v3_h8_w512.pt"
+        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
         augur_env = {
             "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",
@@ -309,6 +387,54 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
     return base_cmd, common_env, augur_env
 
 
+def _normalize_tool_calls(tool_deltas: list[Any]) -> list[dict[str, str]]:
+    """Reassemble streamed OpenAI tool_call deltas by index, omitting random server-generated call IDs."""
+    by_idx: dict[int, dict[str, Any]] = {}
+    for batch in tool_deltas:
+        if not isinstance(batch, list):
+            continue
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            idx = int(item.get("index", 0))
+            slot = by_idx.setdefault(idx, {"type": "", "name": [], "arguments": []})
+            if item.get("type"):
+                slot["type"] = str(item["type"])
+            fn = item.get("function") or {}
+            if fn.get("name"):
+                slot["name"].append(str(fn["name"]))
+            if fn.get("arguments"):
+                slot["arguments"].append(str(fn["arguments"]))
+    return [
+        {
+            "index": idx,
+            "type": by_idx[idx]["type"],
+            "name": "".join(by_idx[idx]["name"]),
+            "arguments": "".join(by_idx[idx]["arguments"]),
+        }
+        for idx in sorted(by_idx)
+    ]
+
+
+def _canonical_output_hash(
+    content: str,
+    reasoning: str,
+    norm_tools: list[dict[str, Any]],
+    finish_reason: str | None,
+) -> str:
+    canonical = json.dumps(
+        {
+            "content": content,
+            "reasoning_content": reasoning,
+            "tool_calls": norm_tools,
+            "finish_reason": finish_reason,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def stream_one(port: int, model_id: str, prompt: str, max_tokens: int) -> dict[str, Any]:
     body = {
         "model": model_id,
@@ -327,39 +453,68 @@ def stream_one(port: int, model_id: str, prompt: str, max_tokens: int) -> dict[s
     t0 = time.perf_counter()
     first_t = last_t = None
     comp = 0
-    chunks: list[str] = []
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            ds = line[5:].strip()
-            if ds == "[DONE]":
-                break
-            obj = json.loads(ds)
-            now = time.perf_counter()
-            u = obj.get("usage") or {}
-            if u.get("completion_tokens") is not None:
-                comp = int(u["completion_tokens"])
-            ch = obj.get("choices") or []
-            if ch:
-                d = ch[0].get("delta") or {}
-                txt = d.get("content") or d.get("reasoning_content") or ""
-                if txt:
-                    if first_t is None:
-                        first_t = now
-                    last_t = now
-                    chunks.append(txt)
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_deltas: list[Any] = []
+    finish_reason: str | None = None
+    stream_complete = False
+    err_str = ""
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                ds = line[5:].strip()
+                if ds == "[DONE]":
+                    stream_complete = True
+                    break
+                obj = json.loads(ds)
+                now = time.perf_counter()
+                u = obj.get("usage") or {}
+                if u.get("completion_tokens") is not None:
+                    comp = int(u["completion_tokens"])
+                ch = obj.get("choices") or []
+                if ch:
+                    if ch[0].get("finish_reason") is not None:
+                        finish_reason = str(ch[0]["finish_reason"])
+                    d = ch[0].get("delta") or {}
+                    c = d.get("content") or ""
+                    r = d.get("reasoning_content") or ""
+                    tc = d.get("tool_calls")
+                    if c or r or tc:
+                        if first_t is None:
+                            first_t = now
+                        last_t = now
+                        if c:
+                            content_parts.append(c)
+                        if r:
+                            reasoning_parts.append(r)
+                        if tc:
+                            tool_deltas.append(tc)
+    except Exception as exc:
+        err_str = f"{type(exc).__name__}: {exc}"
     wall = time.perf_counter() - t0
     dec = (last_t - first_t) if (first_t and last_t and last_t > first_t) else max(wall, 1e-3)
     ttft = (first_t - t0) if first_t else wall
+    full_content = "".join(content_parts)
+    full_reasoning = "".join(reasoning_parts)
+    norm_tools = _normalize_tool_calls(tool_deltas)
+    head_src = full_content if full_content else full_reasoning
     return {
         "tokens": comp,
         "dec_s": dec,
         "wall_s": wall,
         "ttft_s": ttft,
-        "decode_tps": comp / max(dec, 1e-6),
-        "head": "".join(chunks)[:120],
+        "got_first_delta": first_t is not None,
+        "decode_tps": comp / max(dec, 1e-6) if comp > 0 and not err_str else 0.0,
+        "head": head_src[:120],
+        "output_chars": len(full_content) + len(full_reasoning),
+        "tool_calls": norm_tools,
+        "finish_reason": finish_reason,
+        "stream_complete": stream_complete,
+        "error": err_str,
+        "output_sha256": _canonical_output_hash(full_content, full_reasoning, norm_tools, finish_reason),
     }
 
 
@@ -368,16 +523,23 @@ def stop_proc(proc: subprocess.Popen[Any]) -> None:
         return
     try:
         if sys.platform == "win32":
-            proc.terminate()
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            proc.wait(timeout=15)
         else:
             os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=20)
+            proc.wait(timeout=20)
     except Exception:
         try:
             proc.kill()
         except Exception:
             pass
-    time.sleep(3)
+    # Give Windows WDDM time to release large pinned allocations cleanly before the next cold boot.
+    time.sleep(10 if sys.platform == "win32" else 3)
 
 
 def run_arm(name: str, cmd: list[str], port: int, env_extra: dict[str, str], log_path: Path, prompts: list[tuple[str, str, int]]) -> dict[str, Any]:
@@ -439,27 +601,121 @@ def run_arm(name: str, cmd: list[str], port: int, env_extra: dict[str, str], log
             stop_proc(proc)
 
 
-def paired_ci(rows_b: list[dict[str, Any]], rows_a: list[dict[str, Any]], n_boot: int = 4000) -> dict[str, Any]:
+def paired_ci(
+    rows_b: list[dict[str, Any]],
+    rows_a: list[dict[str, Any]],
+    n_boot: int = 4000,
+    expected_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Paired bootstrap CI on aggregate throughput sum(tokens)/sum(dec_s) + strict text/tool/finish/count parity."""
+    ids_a = [r["id"] for r in rows_a]
+    ids_b = [r["id"] for r in rows_b]
+    all_ids = list(expected_ids) if expected_ids is not None else list(dict.fromkeys(ids_a + ids_b))
     ma = {r["id"]: r for r in rows_a}
-    ratios, wins, exact = [], 0, 0
-    for rb in rows_b:
-        ra = ma.get(rb["id"])
-        if not ra or ra["decode_tps"] <= 0 or rb["decode_tps"] <= 0:
+    mb = {r["id"]: r for r in rows_b}
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    invalid_ids: list[str] = []
+    mismatch_ids: list[str] = []
+    wins = exact_head = exact_hash = exact_tok = 0
+    for pid in all_ids:
+        ra = ma.get(pid)
+        rb = mb.get(pid)
+        valid_a = (
+            ra is not None
+            and not ra.get("error")
+            and ra.get("stream_complete", True)
+            and ra.get("finish_reason") is not None
+            and ra.get("tokens", 0) > 0
+            and ra.get("dec_s", 0.0) > 0.0
+        )
+        valid_b = (
+            rb is not None
+            and not rb.get("error")
+            and rb.get("stream_complete", True)
+            and rb.get("finish_reason") is not None
+            and rb.get("tokens", 0) > 0
+            and rb.get("dec_s", 0.0) > 0.0
+        )
+        if not (valid_a and valid_b):
+            invalid_ids.append(pid)
             continue
-        ratios.append(rb["decode_tps"] / ra["decode_tps"])
+        assert ra is not None and rb is not None
+        pairs.append((ra, rb))
         if rb["decode_tps"] > ra["decode_tps"]:
             wins += 1
-        if ra["head"] and rb["head"] == ra["head"]:
-            exact += 1
+        if ra.get("head") and rb.get("head") == ra.get("head"):
+            exact_head += 1
+        same_hash = (
+            bool(ra.get("output_sha256"))
+            and rb.get("output_sha256") == ra.get("output_sha256")
+            and rb.get("finish_reason") == ra.get("finish_reason")
+        )
+        same_tok = rb.get("tokens") == ra.get("tokens")
+        if same_hash:
+            exact_hash += 1
+        if same_tok:
+            exact_tok += 1
+        if not (same_hash and same_tok):
+            mismatch_ids.append(pid)
+    n_expected = len(all_ids)
+    n = len(pairs)
+    dup_ids = len(ids_a) != len(set(ids_a)) or len(ids_b) != len(set(ids_b))
+    complete_ok = (not dup_ids) and len(invalid_ids) == 0 and n == n_expected and n_expected > 0
+    parity_ok = complete_ok and exact_hash == n_expected and exact_tok == n_expected
+    if n == 0:
+        return {
+            "delta_pct": 0.0,
+            "ci95": [0.0, 0.0],
+            "med_delta_pct": 0.0,
+            "wins": f"0/{n_expected}",
+            "valid_pairs": f"0/{n_expected}",
+            "exact_full_hash": f"0/{n_expected}",
+            "exact_tokens": f"0/{n_expected}",
+            "exact_head": f"0/{n_expected}",
+            "invalid_ids": invalid_ids,
+            "mismatch_ids": mismatch_ids,
+            "complete_ok": False,
+            "parity_ok": False,
+        }
+    tot_a = sum(ra["tokens"] for ra, _ in pairs) / max(sum(ra["dec_s"] for ra, _ in pairs), 1e-6)
+    tot_b = sum(rb["tokens"] for _, rb in pairs) / max(sum(rb["dec_s"] for _, rb in pairs), 1e-6)
+    med_a = statistics.median(ra["decode_tps"] for ra, _ in pairs)
+    med_b = statistics.median(rb["decode_tps"] for _, rb in pairs)
     rng = random.Random(42)
-    n = len(ratios)
-    boots = sorted(((sum(ratios[rng.randrange(n)] for _ in range(n)) / n) - 1.0) * 100.0 for _ in range(n_boot))
+    boots: list[float] = []
+    for _ in range(n_boot):
+        ta = da = tb = db = 0.0
+        for _ in range(n):
+            ra, rb = pairs[rng.randrange(n)]
+            ta += ra["tokens"]
+            da += ra["dec_s"]
+            tb += rb["tokens"]
+            db += rb["dec_s"]
+        ra_tps = ta / max(da, 1e-6)
+        rb_tps = tb / max(db, 1e-6)
+        boots.append(((rb_tps / max(ra_tps, 1e-6)) - 1.0) * 100.0)
+    boots.sort()
     return {
-        "delta_pct": round(((sum(ratios) / n) - 1.0) * 100.0, 2),
+        "delta_pct": round(((tot_b / max(tot_a, 1e-6)) - 1.0) * 100.0, 2),
         "ci95": [round(boots[int(0.025 * n_boot)], 2), round(boots[int(0.975 * n_boot)], 2)],
-        "wins": f"{wins}/{n}",
-        "exact_head": f"{exact}/{n}",
+        "med_delta_pct": round(((med_b / max(med_a, 1e-6)) - 1.0) * 100.0, 2),
+        "wins": f"{wins}/{n_expected}",
+        "valid_pairs": f"{n}/{n_expected}",
+        "exact_full_hash": f"{exact_hash}/{n_expected}",
+        "exact_tokens": f"{exact_tok}/{n_expected}",
+        "exact_head": f"{exact_head}/{n_expected}",
+        "invalid_ids": invalid_ids,
+        "mismatch_ids": mismatch_ids,
+        "complete_ok": complete_ok,
+        "parity_ok": parity_ok,
     }
+
+
+def _redact_model_label(model_arg: str) -> str:
+    """Keep HF repo IDs readable while stripping local filesystem paths for shareable cards."""
+    if os.path.exists(model_arg) or ":\\" in model_arg or model_arg.startswith(("/", "~", ".")):
+        return Path(model_arg).name
+    return model_arg
 
 
 def main() -> int:
@@ -475,7 +731,9 @@ def main() -> int:
     ap.add_argument("--max-seq-len", type=int, default=None)
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
+    ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")
     ap.add_argument("--num-prompts", type=int, default=len(PROMPTS), help="Number of built-in prompts to run (1..12)")
+    ap.add_argument("--require-exact-hash", action="store_true", help="Exit non-zero unless 100%% of outputs match SHA-256 (recommended only for GPU-only offload)")
     ap.add_argument("--port", type=int, default=30850)
     ap.add_argument("--out-dir", type=Path, default=Path("bench_ab_results"))
     args = ap.parse_args()
@@ -497,19 +755,32 @@ def main() -> int:
         cmd_b = base_cmd + ["--moe-cache-size", str(matched_slots)]
     arm_b = run_arm("augur_track1", cmd_b, args.port + 10, {**common_env, **augur_env}, args.out_dir / "arm_b_augur.log", prompts)
 
-    ci = paired_ci(arm_b["rows"], arm_a["rows"])
+    ci = paired_ci(arm_b["rows"], arm_a["rows"], expected_ids=[p[0] for p in prompts])
     summary = {"platform": plat, "gpu": gpu_name, "gpu_mib": gpu_tot, "sm": sm, "preset": args.preset, "arm_a": arm_a, "arm_b": arm_b, "paired": ci}
     out_json = args.out_dir / f"bench_ab_{args.preset}.json"
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    print("\n### Augur Local Benchmark Result")
+    model_label = _redact_model_label(args.model)
+    failed = (not ci["complete_ok"]) or (args.require_exact_hash and not ci["parity_ok"])
+    if failed:
+        print("\n[FAIL] Augur A/B completion or strict hash gate FAILED!")
+        print(f"  valid_pairs={ci['valid_pairs']} | exact_full_hash={ci['exact_full_hash']} | exact_tokens={ci['exact_tokens']}")
+        if ci["invalid_ids"]:
+            print(f"  invalid_ids={ci['invalid_ids']}")
+        if ci["mismatch_ids"]:
+            print(f"  mismatch_ids={ci['mismatch_ids']}")
+        print(f"Saved diagnostic JSON -> {out_json}")
+        return 1
+    print("\n### Augur Local Benchmark Share Card")
     print(f"- **GPU / OS:** {gpu_name} ({gpu_tot / 1024:.1f} GB, {sm}) | {plat}")
-    print(f"- **Model:** `{args.model}` | Workload: {len(prompts)} prompts, greedy `temperature=0.0`")
+    print(f"- **Model / Preset:** `{model_label}` (`{args.preset}`) | Workload: {len(prompts)} prompts, greedy `temperature=0.0`")
+    print(f"- **Completion & Agreement:** valid pairs `{ci['valid_pairs']}` | text+tool+finish SHA-256 `{ci['exact_full_hash']}` | exact token count `{ci['exact_tokens']}`")
     print()
-    print("| Arm | Slots | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Delta vs. LRU |")
+    print("| Arm | Slots | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Aggregate Delta vs. LRU |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     print(f"| Plain LRU (Engine Only) | {arm_a['slots']} | {arm_a['vram_mib']} | {arm_a['med_decode_tps']} | {arm_a['tot_decode_tps']} | {arm_a['e2e_tps']} | {arm_a['wall_s']} | baseline |")
-    print(f"| **Augur Track 1 (Lossless)** | {arm_b['slots']} | {arm_b['vram_mib']} | **{arm_b['med_decode_tps']}** | **{arm_b['tot_decode_tps']}** | **{arm_b['e2e_tps']}** | **{arm_b['wall_s']}** | **{ci['delta_pct']:+.2f}%** `[{ci['ci95'][0]:+.2f}, {ci['ci95'][1]:+.2f}]` ({ci['wins']} wins) |")
+    print(f"| **Augur Track 1** | {arm_b['slots']} | {arm_b['vram_mib']} | **{arm_b['med_decode_tps']}** | **{arm_b['tot_decode_tps']}** | **{arm_b['e2e_tps']}** | **{arm_b['wall_s']}** | **{ci['delta_pct']:+.2f}%** `[{ci['ci95'][0]:+.2f}, {ci['ci95'][1]:+.2f}]` ({ci['wins']} wins) |")
+    print("\n*Uses checkpoint expert weights without additional expert quantization or expert dropping (KV/indexer dtypes set by preset). Under hybrid CPU+GPU MoE offload, greedy outputs can differ across cache or split policies (rounding is plausible; cause under investigation).*")
     print(f"\nSaved JSON -> {out_json}")
     return 0
 

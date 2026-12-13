@@ -1,0 +1,124 @@
+# Gnomon x Augur HTTP/SSE Wire Contract & Auto-PLE Specification
+
+This document defines the wire contract between **Augur (FreeToken)** (`POST /v1/chat/completions`) and **Gnomon** (`gnomonharness`, e.g. `prompt_loop.ts`), plus the engine-level `--ple-backend auto` memory selection policy.
+
+## 1. SSE Keep-Alive Frames
+
+Long multi-turn agentic prompts (16k-32k context) can spend several seconds in prefill before emitting the first completion token. To prevent HTTP client or proxy idle timeouts during long prefills or waits, Augur emits standard SSE comment frames on streaming `/v1/chat/completions` responses:
+
+```text
+: keep-alive
+
+```
+
+- **Configuration:** Controlled by `FREETOKEN_SSE_KEEPALIVE_S` (default `5.0` seconds). Setting `FREETOKEN_SSE_KEEPALIVE_S=0` (or any value `<= 0`) disables keep-alive pings.
+- **SSE Compliance:** Comment lines starting with `:` are ignored by all RFC-compliant EventSource / SSE parsers and never corrupt JSON `data:` chunks, tool-call deltas, or `finish_reason`.
+- **Stream Headers:** Streaming responses include `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+- **Cancellation Safety:** Keep-alive waiting uses a non-cancelling pending task around `events.__anext__()` so timeouts never cancel the underlying generator; client disconnect cleanly cancels the pending task and closes the event stream.
+
+## 2. Request Headers & Parameters
+
+| Header / Field | Direction | Behavior |
+|---|---|---|
+| `x-session-id` | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
+| `reasoning_effort` | Client -> Augur | Standard OpenAI effort field (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`). Maps cleanly onto the model's `enable_thinking` chat-template toggle. |
+| `stream_options.include_usage` | Client -> Augur | Recommended `true` on streaming calls so token usage and `augur_telemetry` ride cleanly on the dedicated final summary chunk before `data: [DONE]`. |
+
+## 3. Server Flags for Full Telemetry
+
+To preserve FreeToken's multi-tenant privacy defaults, prefix-cache hit ratios and per-request timing/MoE counters remain gated behind explicit server opt-in flags:
+
+```bash
+python -m freetoken.cli serve \
+  --model Qwen/Qwen4-35B-A3B-FP8 \
+  --ple-backend auto \
+  --moe-demand-copy-stripes 16 \
+  --enable-cache-report \
+  --enable-timings-report
+```
+
+- Without `--enable-cache-report`, `cache_hit_ratio` is `null` and `x-augur-cache-hit-ratio` is omitted.
+- Without `--enable-timings-report`, `prefill_ms`, `decode_tps`, `spec_accept_rate`, and `moe_demand_copies_per_step` are `null` and their corresponding `x-augur-*` headers are omitted.
+- `kv_used_pct`, `moe_slots`, and `session_id` (when supplied) are always reported.
+- `--moe-demand-copy-stripes 16` enables `StripedDemandHooks` even without an expert predictor (Plain LRU), ensuring `moe_demand_copies_per_step` is populated on both LRU and predictor runs in single-request mode.
+
+## 4. Response Headers (`x-augur-*`)
+
+Because HTTP response headers are flushed before the first SSE chunk, streaming responses expose start-of-stream capacity/session headers while post-turn metrics ride in the final SSE JSON chunk. Non-streamed responses expose the complete header set plus the same JSON `augur_telemetry` block.
+
+### Start-of-Stream Headers (SSE Responses)
+
+| Header | Example | Description |
+|---|---|---|
+| `x-augur-session-id` | `gnomon-sess_01` | Sanitized echo of incoming `x-session-id` (omitted if absent or empty after sanitization). |
+| `x-augur-kv-used-pct` | `30.00` | Latest reported KV page pool occupancy (%) from `StatsTracker` (may be `0.00` before the first batch or stale between turns). |
+| `x-augur-moe-slots` | `2150` | Active unified GPU MoE expert cache slot count (`0` for dense models). |
+
+### Response Headers (Non-Streamed Responses Only)
+
+Non-streamed responses return a single final header set (no separate start-of-stream value):
+
+| Header | Example | Gate / Notes |
+|---|---|---|
+| `x-augur-session-id` | `gnomon-sess_01` | Sanitized echo of incoming `x-session-id` (omitted if absent or empty). |
+| `x-augur-moe-slots` | `2150` | Active unified GPU MoE expert cache slot count (`0` for dense models). |
+| `x-augur-cache-hit-ratio` | `0.8125` | Requires `--enable-cache-report`. |
+| `x-augur-prefill-ms` | `125.40` | Requires `--enable-timings-report`. |
+| `x-augur-decode-tps` | `64.20` | Requires `--enable-timings-report`. |
+| `x-augur-spec-accept-rate` | `0.7500` | Requires `--enable-timings-report`; omitted when speculative decoding is inactive. |
+| `x-augur-kv-used-pct` | `42.50` | Pre-free batch KV occupancy (%) at turn completion. |
+| `x-augur-moe-demand-copies-per-step` | `18.250` | Requires `--enable-timings-report` and `--max-running-requests 1`; omitted on dense, multi-pool, or `max_running_requests > 1` configurations. |
+
+## 5. End-of-Turn JSON Schema (`augur_telemetry`)
+
+- **Streaming (`stream=true`, `stream_options.include_usage=true`):** Attached once on the final usage chunk (`choices: []`) immediately before `data: [DONE]`.
+- **Streaming (`stream=true`, `include_usage=false`):** Attached once on the terminal `finish_reason` chunk.
+- **Non-Streamed (`stream=false`):** Attached at the top level of the `chat.completion` JSON body.
+
+```json
+{
+  "augur_telemetry": {
+    "cache_hit_ratio": 0.8125,
+    "prefill_ms": 125.4,
+    "decode_tps": 64.2,
+    "spec_accept_rate": 0.75,
+    "kv_used_pct": 42.5,
+    "moe_demand_copies_per_step": 18.25,
+    "moe_slots": 2150,
+    "session_id": "gnomon-sess_01"
+  }
+}
+```
+
+### Field Definitions
+
+- `cache_hit_ratio` (`number | null`): Prefix KV cache hit fraction in `[0.0, 1.0]` computed as `cache_n / (cache_n + prompt_n)`. Gated on `--enable-cache-report`.
+- `prefill_ms` (`number | null`): Scheduler prefill duration in milliseconds (`prompt_ms`). Gated on `--enable-timings-report`.
+- `decode_tps` (`number | null`): Steady-state decode speed in tokens/sec (`1000 * max(predicted_n - 1, 0) / predicted_ms`). Gated on `--enable-timings-report`.
+- `spec_accept_rate` (`number | null`): Fraction of proposed speculative draft tokens accepted (`draft_n_accepted / draft_n`), or `null` when speculative decoding is off. Gated on `--enable-timings-report`.
+- `kv_used_pct` (`number`): Pre-free batch KV page pool occupancy percentage (`0.0` to `100.0`) captured immediately before finished-request pages are released. Useful as an early compaction signal for `prompt_loop.ts`.
+- `moe_demand_copies_per_step` (`number | null`): Mean GPU demand-copy misses per verify/decode step on supported single-request offload paths (`--max-running-requests 1`, single-pool cache), or `null` when unavailable (dense model, multi-pool bypass, `--max-running-requests > 1`, or `--moe-demand-copy-stripes 0` without a predictor). Gated on `--enable-timings-report`.
+- `moe_slots` (`integer`): Active GPU MoE expert cache slot capacity.
+- `session_id` (`string`, optional): Present only when a valid `x-session-id` header was supplied.
+
+## 6. Engine-Level `--ple-backend auto` Policy
+
+`--ple-backend auto` is the default for Qwen4 per-layer embedding (PLE) tables (explicit `--ple-backend pinned` or `--ple-backend disk` always overrides).
+
+At model load time, `resolve_ple_backend()` inspects:
+1. Live host RAM (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux).
+2. Estimated host expert-bank footprint from the resolved checkpoint directory's shard sizes minus PLE and dense GPU weights (supporting both local directories and HF repo IDs resolved to local cache snapshots).
+3. Host page-locked (pinned) memory cap (`FREETOKEN_PIN_BUDGET_GB` if set, else 55% of physical RAM on Native Windows, 40% on WSL2, or uncapped on plain Linux).
+
+Selection rule:
+- **`pinned` (full RAM):** Selected only when BOTH `avail_ram >= est_experts + PLE + 1 GiB embed + 8 GiB OS headroom` AND `est_experts + PLE <= pin_budget`.
+  - Whether a given 64 GB or 128 GB machine picks `pinned` or `disk` depends on live available host RAM and the platform pin cap at startup (for example, a 128 GB workstation with ~110 GiB available RAM qualifies `pinned` for both Qwen4-NVFP4 and Qwen4-FP8).
+- **`disk` (direct NVMe streaming):** Selected whenever live available RAM or the platform pin budget cannot safely hold both estimated expert banks and PLE.
+  - On NVFP4-sized checkpoints (`est_experts < 25 GiB`) with `>= 30 GiB` total RAM and `>= 26 GiB` available RAM, `auto` enables a `2048 MiB` Hot-PLE RAM cache unless `FREETOKEN_PLE_CACHE_MB` is explicitly set (including `FREETOKEN_PLE_CACHE_MB=0` to disable).
+  - On Qwen4-FP8 (`est_experts=33.0 GiB`, `PLE=19.1 GiB`, `ram_need=61.0 GiB`, `pin_need=52.0 GiB`) on 64 GB Windows (`35.0 GiB` pin cap), `auto` selects `disk` with `hot_cache_mb=0` so host RAM stays dedicated to pinned FP8 expert banks.
+
+Actual startup log observed on Native Windows 64 GB RAM serving `Qwen/Qwen4-35B-A3B-FP8`:
+
+```text
+PLE backend auto-selected: disk (avail=48.1 GiB vs ram_need=61.0 GiB; pin_need=52.0 GiB vs pin_cap=35.0 GiB; experts=33.0 GiB, PLE=19.1 GiB, hot_cache_mb=0)
+```

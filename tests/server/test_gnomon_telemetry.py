@@ -1,0 +1,664 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from freetoken.engine.config import EngineConfig
+from freetoken.message import TokenizeMsg, UserReply
+from freetoken.models.qwen4_exp.ple_disk import resolve_ple_backend
+from freetoken.moe.striped_demand import StripedDemandHooks
+from freetoken.server.args import parse_args
+from freetoken.server.openai_api import (
+    ChatCompletionRequest,
+    register_openai_routes,
+    stream_chat_completion_chunks,
+)
+
+GIB = 1 << 30
+
+
+class _TelemetryFakeState:
+    def __init__(
+        self,
+        replies: list[UserReply],
+        *,
+        delay_s: float = 0.0,
+        kv_used_pages: int = 120,
+        kv_total_pages: int = 400,
+        moe_cache_size: int = 2150,
+        tool_call_parser: str = "qwen3_coder",
+        reasoning_parser: str | None = None,
+        enable_cache_report: bool = True,
+        enable_timings_report: bool = True,
+    ) -> None:
+        self.config = SimpleNamespace(
+            mm=SimpleNamespace(text_model_only=False, disabled_encoders=frozenset()),
+            model_path="/models/qwen4-fp8",
+            served_model_name="qwen4-fp8",
+            tool_call_parser=tool_call_parser,
+            reasoning_parser=reasoning_parser,
+            enable_cache_report=enable_cache_report,
+            enable_timings_report=enable_timings_report,
+            moe_cache_size=moe_cache_size,
+        )
+        self.stats = SimpleNamespace(
+            kv_used_pages=kv_used_pages,
+            kv_total_pages=kv_total_pages,
+        )
+        self.cache_pools = {"moe_cache_size": moe_cache_size, "num_pages": kv_total_pages, "page_size": 16}
+        self.replies = replies
+        self.delay_s = delay_s
+        self.sent: TokenizeMsg | None = None
+        self.aborted: list[int] = []
+        self.wait_gate: asyncio.Event | None = None
+        self.late_reply_yielded = False
+
+    def new_user(self) -> int:
+        return 77
+
+    async def send_one(self, msg) -> None:
+        self.sent = msg
+
+    async def wait_for_ack(self, uid: int):
+        assert uid == 77
+        for reply in self.replies:
+            if self.wait_gate is not None:
+                await self.wait_gate.wait()
+                self.late_reply_yielded = True
+            elif self.delay_s > 0.0:
+                await asyncio.sleep(self.delay_s)
+            yield reply
+
+    async def stream_with_cancellation(self, chunks, request, uid: int):
+        completed = False
+        try:
+            async for chunk in chunks:
+                if await request.is_disconnected():
+                    self.aborted.append(uid)
+                    return
+                yield chunk
+            completed = True
+        finally:
+            if not completed and uid not in self.aborted:
+                self.aborted.append(uid)
+
+
+def _sample_timings(
+    *,
+    cache_n: int = 800,
+    prompt_n: int = 200,
+    prompt_ms: float = 125.4,
+    predicted_n: int = 51,
+    predicted_ms: float = 500.0,
+    draft_n: int = 40,
+    draft_n_accepted: int = 30,
+    kv_used_pct: float = 42.5,
+    moe_dc: float | None = 18.25,
+) -> dict:
+    t = {
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "prompt_ms": prompt_ms,
+        "predicted_n": predicted_n,
+        "predicted_ms": predicted_ms,
+        "queue_ms": 1.2,
+        "draft_n": draft_n,
+        "draft_n_accepted": draft_n_accepted,
+        "kv_used_pct": kv_used_pct,
+    }
+    if moe_dc is not None:
+        t["moe_demand_copies_per_step"] = moe_dc
+    return t
+
+
+def _build_client(state: _TelemetryFakeState) -> TestClient:
+    app = FastAPI()
+    register_openai_routes(app, lambda: state, lambda: {})
+    return TestClient(app)
+
+
+def _parse_raw_sse(raw_text: str) -> tuple[list[str], list[dict | str]]:
+    comments: list[str] = []
+    events: list[dict | str] = []
+    for frame in raw_text.split("\n\n"):
+        line = frame.strip()
+        if not line:
+            continue
+        if line.startswith(":"):
+            comments.append(line)
+        elif line.startswith("data: "):
+            payload = line[6:]
+            events.append("[DONE]" if payload == "[DONE]" else json.loads(payload))
+    return comments, events
+
+
+def test_sse_keepalive_pings_do_not_corrupt_json_or_finish_reason(monkeypatch):
+    monkeypatch.setenv("FREETOKEN_SSE_KEEPALIVE_S", "0.02")
+    state = _TelemetryFakeState(
+        [
+            UserReply(
+                uid=77,
+                incremental_output="hello ",
+                finished=False,
+                prompt_tokens_delta=1000,
+                cached_tokens=800,
+                completion_tokens_delta=1,
+            ),
+            UserReply(
+                uid=77,
+                incremental_output="world",
+                finished=True,
+                finish_reason="stop",
+                completion_tokens_delta=50,
+                timings=_sample_timings(),
+            ),
+        ],
+        delay_s=0.06,
+    )
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers={"x-session-id": "gnomon-sess_01"},
+        json={
+            "model": "qwen4-fp8",
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-augur-session-id"] == "gnomon-sess_01"
+    assert resp.headers["x-augur-kv-used-pct"] == "30.00"
+    assert resp.headers["x-augur-moe-slots"] == "2150"
+    assert resp.headers["cache-control"] == "no-cache"
+    assert resp.headers["x-accel-buffering"] == "no"
+
+    comments, events = _parse_raw_sse(resp.text)
+    assert len(comments) >= 2
+    assert all(c == ": keep-alive" for c in comments)
+    assert events[-1] == "[DONE]"
+
+    json_events = [e for e in events if isinstance(e, dict)]
+    content = "".join(
+        c["delta"].get("content", "")
+        for e in json_events
+        for c in e.get("choices", [])
+    )
+    assert content == "hello world"
+    finish_reasons = [
+        c["finish_reason"]
+        for e in json_events
+        for c in e.get("choices", [])
+        if c.get("finish_reason") is not None
+    ]
+    assert finish_reasons == ["stop"]
+
+    # augur_telemetry rides ONLY on the final usage chunk when include_usage=True.
+    carriers = [e for e in json_events if "augur_telemetry" in e]
+    assert len(carriers) == 1
+    assert carriers[0] is json_events[-1]
+    assert carriers[0]["choices"] == []
+    telem = carriers[0]["augur_telemetry"]
+    assert telem == {
+        "cache_hit_ratio": 0.8,
+        "prefill_ms": 125.4,
+        "decode_tps": 100.0,
+        "spec_accept_rate": 0.75,
+        "kv_used_pct": 42.5,
+        "moe_demand_copies_per_step": 18.25,
+        "moe_slots": 2150,
+        "session_id": "gnomon-sess_01",
+    }
+
+
+def test_sse_telemetry_on_finish_chunk_without_include_usage_and_keepalive_disabled(monkeypatch):
+    monkeypatch.setenv("FREETOKEN_SSE_KEEPALIVE_S", "0")
+    state = _TelemetryFakeState(
+        [
+            UserReply(
+                uid=77,
+                incremental_output="ok",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens_delta=100,
+                cached_tokens=25,
+                completion_tokens_delta=11,
+                timings=_sample_timings(
+                    cache_n=25,
+                    prompt_n=75,
+                    prompt_ms=40.0,
+                    predicted_n=11,
+                    predicted_ms=200.0,
+                    draft_n=0,
+                    draft_n_accepted=0,
+                    kv_used_pct=12.34,
+                    moe_dc=None,
+                ),
+            )
+        ],
+        delay_s=0.02,
+    )
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen4-fp8",
+            "stream": True,
+            "messages": [{"role": "user", "content": "ping"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert "x-augur-session-id" not in resp.headers
+    comments, events = _parse_raw_sse(resp.text)
+    assert comments == []
+    json_events = [e for e in events if isinstance(e, dict)]
+    carriers = [e for e in json_events if "augur_telemetry" in e]
+    assert len(carriers) == 1
+    assert carriers[0]["choices"][0]["finish_reason"] == "stop"
+    telem = carriers[0]["augur_telemetry"]
+    assert telem["cache_hit_ratio"] == 0.25
+    assert telem["decode_tps"] == 50.0
+    assert telem["spec_accept_rate"] is None
+    assert telem["moe_demand_copies_per_step"] is None
+    assert telem["kv_used_pct"] == 12.34
+    assert "session_id" not in telem
+
+
+def test_sse_keepalive_cancels_cleanly_on_early_disconnect(monkeypatch):
+    monkeypatch.setenv("FREETOKEN_SSE_KEEPALIVE_S", "0.01")
+    state = _TelemetryFakeState(
+        [UserReply(uid=77, incremental_output="late", finished=True, finish_reason="stop")],
+        delay_s=0.5,
+    )
+    req = ChatCompletionRequest(
+        model="qwen4-fp8",
+        stream=True,
+        messages=[{"role": "user", "content": "slow"}],
+    )
+
+    async def read_two_and_close():
+        agen = stream_chat_completion_chunks(77, req, state, session_id="s-cancel")
+        first = await agen.__anext__()
+        second = await agen.__anext__()
+        await agen.aclose()
+        return first, second
+
+    first, second = asyncio.run(read_two_and_close())
+    assert b'"role": "assistant"' in first
+    assert second == b": keep-alive\n\n"
+
+
+def test_non_stream_headers_telemetry_and_session_sanitization():
+    state = _TelemetryFakeState(
+        [
+            UserReply(
+                uid=77,
+                incremental_output="done",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens_delta=1000,
+                cached_tokens=800,
+                completion_tokens_delta=51,
+                timings=_sample_timings(),
+            )
+        ]
+    )
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers={"x-session-id": "sess/42:abc\r\nX-Injected: evil"},
+        json={
+            "model": "qwen4-fp8",
+            "stream": False,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert "\r" not in resp.headers["x-augur-session-id"]
+    assert "\n" not in resp.headers["x-augur-session-id"]
+    assert resp.headers["x-augur-session-id"] == "sess/42:abcX-Injected:evil"
+    assert resp.headers["x-augur-cache-hit-ratio"] == "0.8000"
+    assert resp.headers["x-augur-prefill-ms"] == "125.40"
+    assert resp.headers["x-augur-decode-tps"] == "100.00"
+    assert resp.headers["x-augur-spec-accept-rate"] == "0.7500"
+    assert resp.headers["x-augur-kv-used-pct"] == "42.50"
+    assert resp.headers["x-augur-moe-demand-copies-per-step"] == "18.250"
+    assert resp.headers["x-augur-moe-slots"] == "2150"
+
+    body = resp.json()
+    assert body["augur_telemetry"]["session_id"] == "sess/42:abcX-Injected:evil"
+    assert body["augur_telemetry"]["decode_tps"] == 100.0
+    assert body["augur_telemetry"]["moe_demand_copies_per_step"] == 18.25
+
+
+@pytest.mark.parametrize("effort", ["none", "off", "low", "high", "xhigh"])
+def test_reasoning_effort_parity_with_telemetry_headers(effort):
+    state = _TelemetryFakeState(
+        [
+            UserReply(
+                uid=77,
+                incremental_output="ok",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens_delta=10,
+                completion_tokens_delta=2,
+                timings=_sample_timings(draft_n=0, draft_n_accepted=0, moe_dc=None),
+            )
+        ]
+    )
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers={"x-session-id": f"eff-{effort}"},
+        json={
+            "model": "qwen4-fp8",
+            "reasoning_effort": effort,
+            "messages": [{"role": "user", "content": "test"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-augur-session-id"] == f"eff-{effort}"
+    assert "x-augur-spec-accept-rate" not in resp.headers
+    assert "x-augur-moe-demand-copies-per-step" not in resp.headers
+    assert state.sent is not None
+    ctk = state.sent.chat_template_kwargs or {}
+    if effort in ("none", "off"):
+        assert ctk.get("enable_thinking") is False
+    else:
+        assert ctk.get("enable_thinking") is True
+
+
+def test_reporting_opt_outs_hide_cache_and_timings_across_all_paths():
+    replies = [
+        UserReply(
+            uid=77,
+            incremental_output="secret",
+            finished=True,
+            finish_reason="stop",
+            prompt_tokens_delta=1000,
+            cached_tokens=800,
+            completion_tokens_delta=51,
+            timings=_sample_timings(),
+        )
+    ]
+    # Non-streamed with both flags disabled (server defaults)
+    state_ns = _TelemetryFakeState(replies, enable_cache_report=False, enable_timings_report=False)
+    client_ns = _build_client(state_ns)
+    resp_ns = client_ns.post(
+        "/v1/chat/completions",
+        headers={"x-session-id": "optout-1"},
+        json={"model": "qwen4-fp8", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp_ns.status_code == 200
+    for forbidden in (
+        "x-augur-cache-hit-ratio",
+        "x-augur-prefill-ms",
+        "x-augur-decode-tps",
+        "x-augur-spec-accept-rate",
+        "x-augur-moe-demand-copies-per-step",
+    ):
+        assert forbidden not in resp_ns.headers
+    telem_ns = resp_ns.json()["augur_telemetry"]
+    assert telem_ns["cache_hit_ratio"] is None
+    assert telem_ns["prefill_ms"] is None
+    assert telem_ns["decode_tps"] is None
+    assert telem_ns["spec_accept_rate"] is None
+    assert telem_ns["moe_demand_copies_per_step"] is None
+    assert telem_ns["kv_used_pct"] == 42.5
+    assert telem_ns["moe_slots"] == 2150
+
+    # SSE with both flags disabled
+    state_sse = _TelemetryFakeState(replies, enable_cache_report=False, enable_timings_report=False)
+    client_sse = _build_client(state_sse)
+    resp_sse = client_sse.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen4-fp8",
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp_sse.status_code == 200
+    _, events = _parse_raw_sse(resp_sse.text)
+    json_events = [e for e in events if isinstance(e, dict)]
+    telem_sse = json_events[-1]["augur_telemetry"]
+    assert telem_sse["cache_hit_ratio"] is None
+    assert telem_sse["prefill_ms"] is None
+    assert telem_sse["decode_tps"] is None
+    assert telem_sse["spec_accept_rate"] is None
+    assert telem_sse["moe_demand_copies_per_step"] is None
+
+
+def test_http_client_disconnect_mid_prefill_cancels_cleanly(monkeypatch):
+    monkeypatch.setenv("FREETOKEN_SSE_KEEPALIVE_S", "0.01")
+    app = FastAPI()
+    state = _TelemetryFakeState(
+        [UserReply(uid=77, incremental_output="late", finished=True, finish_reason="stop")],
+    )
+    register_openai_routes(app, lambda: state, lambda: {})
+
+    async def drive_asgi_disconnect():
+        state.wait_gate = asyncio.Event()
+        body_bytes = json.dumps(
+            {"model": "qwen4-fp8", "stream": True, "messages": [{"role": "user", "content": "slow"}]}
+        ).encode("utf-8")
+        sent_frames: list[bytes] = []
+        disconnect_ready = asyncio.Event()
+        recv_step = 0
+
+        async def receive():
+            nonlocal recv_step
+            if recv_step == 0:
+                recv_step = 1
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await disconnect_ready.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                chunk = message.get("body", b"")
+                if chunk:
+                    sent_frames.append(chunk)
+                    if len(sent_frames) >= 2:
+                        disconnect_ready.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body_bytes)).encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=2.0)
+        return sent_frames
+
+    frames = asyncio.run(drive_asgi_disconnect())
+    assert any(b": keep-alive\n\n" in f for f in frames)
+    assert 77 in state.aborted
+    assert state.late_reply_yielded is False
+
+
+def test_ple_backend_auto_ram_tiering_and_overrides(tmp_path, monkeypatch):
+    ple_bytes = int(23.6 * GIB)
+    nvfp4_experts = int(18.0 * GIB)
+    fp8_experts = int(33.0 * GIB)
+
+    # 128 GB workstation (110 GiB avail, uncapped Linux pin): both NVFP4 and FP8 fit pinned RAM.
+    b_nv_128, c_nv_128 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts,
+        total_ram_bytes=128 * GIB,
+        avail_ram_bytes=110 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    b_fp_128, c_fp_128 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=fp8_experts,
+        total_ram_bytes=128 * GIB,
+        avail_ram_bytes=110 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    assert (b_nv_128, c_nv_128) == ("pinned", 0)
+    assert (b_fp_128, c_fp_128) == ("pinned", 0)
+
+    # 64 GB Linux (55 GiB avail, uncapped pin): NVFP4 fits pinned RAM, FP8 streams PLE from disk.
+    b_nv_64, c_nv_64 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts,
+        total_ram_bytes=64 * GIB,
+        avail_ram_bytes=55 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    b_fp_64, c_fp_64 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=fp8_experts,
+        total_ram_bytes=64 * GIB,
+        avail_ram_bytes=55 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    assert (b_nv_64, c_nv_64) == ("pinned", 0)
+    assert (b_fp_64, c_fp_64) == ("disk", 0)
+
+    # High available RAM (55 GiB) + tight pin budget (35 GiB, e.g. Windows 55% or FREETOKEN_PIN_BUDGET_GB=35):
+    # NVFP4 banks+PLE = 41.6 GiB > 35 GiB pin cap -> must select disk (auto 2048 MiB hot cache) instead of crashing.
+    b_pin_cap, c_pin_cap = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts,
+        total_ram_bytes=64 * GIB,
+        avail_ram_bytes=55 * GIB,
+        pin_budget_bytes=35 * GIB,
+        cache_mb_env="",
+    )
+    assert (b_pin_cap, c_pin_cap) == ("disk", 2048)
+
+    # 32 GB laptop (28 GiB avail): NVFP4 uses disk + auto 2048 MiB hot-PLE cache; FP8 uses disk uncached.
+    b_nv_32, c_nv_32 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts,
+        total_ram_bytes=32 * GIB,
+        avail_ram_bytes=28 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    b_fp_32, c_fp_32 = resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=fp8_experts,
+        total_ram_bytes=32 * GIB,
+        avail_ram_bytes=28 * GIB,
+        pin_budget_bytes=None,
+        cache_mb_env="",
+    )
+    assert (b_nv_32, c_nv_32) == ("disk", 2048)
+    assert (b_fp_32, c_fp_32) == ("disk", 0)
+
+    # HF repo ID (non-existent local path) resolves expert sizing via resolved_files parent dir.
+    import freetoken.models.qwen4_exp.ple_disk as ple_mod
+    monkeypatch.setattr(ple_mod, "_DENSE_GPU_BYTES", 256)
+    hf_cache_dir = tmp_path / "hf_snap"
+    hf_cache_dir.mkdir()
+    shard = hf_cache_dir / "model-00001.safetensors"
+    shard.write_bytes(b"\0" * 1024)
+    assert ple_mod.estimate_expert_bank_bytes("org/nonexistent-repo-id", 0) == 0
+    assert ple_mod.estimate_expert_bank_bytes(
+        "org/nonexistent-repo-id", 128, resolved_files=[str(shard)]
+    ) == 1024 - 128 - 256
+
+    # Explicit overrides always win.
+    assert resolve_ple_backend(
+        "pinned", None, ple_bytes,
+        expert_bank_bytes=fp8_experts, total_ram_bytes=32 * GIB, avail_ram_bytes=20 * GIB,
+        pin_budget_bytes=16 * GIB, cache_mb_env="",
+    ) == ("pinned", 0)
+    assert resolve_ple_backend(
+        "disk", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts, total_ram_bytes=128 * GIB, avail_ram_bytes=110 * GIB,
+        pin_budget_bytes=None, cache_mb_env="",
+    ) == ("disk", 0)
+    assert resolve_ple_backend(
+        "auto", None, ple_bytes,
+        expert_bank_bytes=nvfp4_experts, total_ram_bytes=32 * GIB, avail_ram_bytes=28 * GIB,
+        pin_budget_bytes=None, cache_mb_env="0",
+    ) == ("disk", 0)
+
+
+def test_ple_backend_defaults_and_cli_auto(tmp_path):
+    assert EngineConfig.__dataclass_fields__["ple_backend"].default == "auto"
+    model_dir = tmp_path / "dummy_model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "vocab_size": 1024,
+            }
+        ),
+        encoding="utf-8",
+    )
+    args, _ = parse_args(["--model", str(model_dir)])
+    assert args.ple_backend == "auto"
+    args_disk, _ = parse_args(["--model", str(model_dir), "--ple-backend", "disk"])
+    assert args_disk.ple_backend == "disk"
+
+
+def test_striped_demand_hooks_demand_copies_per_step():
+    class _FakeDemand:
+        def __init__(self):
+            self.counters = torch.zeros((4, 3), dtype=torch.int64)
+        def reset(self):
+            self.counters.zero_()
+
+    hooks = StripedDemandHooks(num_layers=4, num_experts=16, stripes=4)
+    hooks.demand = _FakeDemand()
+    hooks.miss_base = torch.zeros((), dtype=torch.int64)
+    hooks.begin_request(uid=10)
+    # Prefill causes 10 misses before verify starts.
+    hooks.demand.counters[:, 1] = torch.tensor([2, 3, 2, 3], dtype=torch.int64)
+    assert hooks.demand_copies_per_step(uid=10) is None
+    hooks.before_verify(None, None)
+    # Verify step 1 adds 12 misses, step 2 adds 8 misses -> 20 / 2 = 10.0 dc/step.
+    hooks.demand.counters[:, 1] += torch.tensor([3, 3, 3, 3], dtype=torch.int64)
+    hooks.after_verify(None, None, None)
+    hooks.before_verify(None, None)
+    hooks.demand.counters[:, 1] += torch.tensor([2, 2, 2, 2], dtype=torch.int64)
+    hooks.after_verify(None, None, None)
+    assert hooks.demand_copies_per_step(uid=10) == 10.0
+    # Multi-request batch or mismatched UID must suppress misattribution.
+    assert hooks.demand_copies_per_step(uid=10, active_batch_size=2) is None
+    assert hooks.demand_copies_per_step(uid=99, active_batch_size=1) is None
+    # Multi-pool bypass must suppress zero/misleading metric.
+    hooks._multi_pool = True
+    assert hooks.demand_copies_per_step(uid=10) is None
+    hooks._multi_pool = False
+    # Second UID resets counters cleanly.
+    hooks.begin_request(uid=11)
+    assert hooks.rounds == 0
+    assert hooks.demand_copies_per_step(uid=11) is None
+    hooks.before_verify(None, None)
+    hooks.demand.counters[:, 1] += torch.tensor([1, 1, 1, 1], dtype=torch.int64)
+    hooks.after_verify(None, None, None)
+    assert hooks.demand_copies_per_step(uid=11) == 4.0
