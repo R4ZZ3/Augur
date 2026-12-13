@@ -68,13 +68,43 @@ def _sanitize_session_id(raw: str | None) -> str | None:
     return cleaned or None
 
 
+def _kv_thresholds() -> tuple[float, float]:
+    def _env_float(name: str, default: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            v = float(raw)
+            return v if 0.0 < v <= 100.0 else default
+        except ValueError:
+            return default
+
+    pressure = _env_float("FREETOKEN_KV_PRESSURE_PCT", 80.0)
+    critical = _env_float("FREETOKEN_KV_CRITICAL_PCT", 95.0)
+    if critical < pressure:
+        critical = pressure
+    return pressure, critical
+
+
+def _kv_status(kv_used_pct: float) -> str:
+    pressure, critical = _kv_thresholds()
+    if kv_used_pct >= critical:
+        return "critical"
+    if kv_used_pct >= pressure:
+        return "pressure"
+    return "ok"
+
+
 def _extract_session_id(request: Request | None) -> str | None:
     if request is None:
         return None
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    return _sanitize_session_id(headers.get("x-session-id"))
+    return (
+        _sanitize_session_id(headers.get("x-session-id"))
+        or _sanitize_session_id(headers.get("x-opencode-session"))
+    )
 
 
 def _state_moe_slots(state: Any) -> int:
@@ -108,8 +138,10 @@ def _state_kv_used_pct(state: Any) -> float:
 
 
 def _augur_start_headers(state: Any, request: Request | None) -> dict[str, str]:
+    kv_pct = _state_kv_used_pct(state)
     headers: dict[str, str] = {
-        "x-augur-kv-used-pct": f"{_state_kv_used_pct(state):.2f}",
+        "x-augur-kv-used-pct": f"{kv_pct:.2f}",
+        "x-augur-kv-status": _kv_status(kv_pct),
         "x-augur-moe-slots": str(_state_moe_slots(state)),
     }
     session_id = _extract_session_id(request)
@@ -171,6 +203,7 @@ def _build_augur_telemetry(
         "decode_tps": decode_tps,
         "spec_accept_rate": spec_accept_rate,
         "kv_used_pct": kv_used_pct,
+        "kv_status": _kv_status(kv_used_pct),
         "moe_demand_copies_per_step": moe_dc,
         "moe_slots": _state_moe_slots(state),
     }
@@ -185,6 +218,7 @@ def _augur_response_headers(
 ) -> dict[str, str]:
     headers = dict(start_headers)
     headers["x-augur-kv-used-pct"] = f"{telemetry['kv_used_pct']:.2f}"
+    headers["x-augur-kv-status"] = str(telemetry.get("kv_status", _kv_status(float(telemetry["kv_used_pct"]))))
     if telemetry.get("cache_hit_ratio") is not None:
         headers["x-augur-cache-hit-ratio"] = f"{telemetry['cache_hit_ratio']:.4f}"
     if telemetry.get("prefill_ms") is not None:
