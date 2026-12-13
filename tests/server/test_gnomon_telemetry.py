@@ -662,3 +662,28 @@ def test_striped_demand_hooks_demand_copies_per_step():
     hooks.demand.counters[:, 1] += torch.tensor([1, 1, 1, 1], dtype=torch.int64)
     hooks.after_verify(None, None, None)
     assert hooks.demand_copies_per_step(uid=11) == 4.0
+
+
+def test_kv_status_and_opencode_session_fallback(monkeypatch):
+    from freetoken.server.openai_api import _extract_session_id, _kv_status
+
+    # Default thresholds: 80% pressure, 95% critical.
+    monkeypatch.delenv("FREETOKEN_KV_PRESSURE_PCT", raising=False)
+    monkeypatch.delenv("FREETOKEN_KV_CRITICAL_PCT", raising=False)
+    assert _kv_status(42.5) == "ok"
+    assert _kv_status(80.0) == "pressure"
+    assert _kv_status(95.0) == "critical"
+
+    # Custom env overrides.
+    monkeypatch.setenv("FREETOKEN_KV_PRESSURE_PCT", "70")
+    monkeypatch.setenv("FREETOKEN_KV_CRITICAL_PCT", "90")
+    assert _kv_status(69.9) == "ok"
+    assert _kv_status(70.0) == "pressure"
+    assert _kv_status(90.0) == "critical"
+
+    # Session ID prefers x-session-id, falls back to x-opencode-session.
+    req_both = SimpleNamespace(headers={"x-session-id": "sess-primary", "x-opencode-session": "sess-fallback"})
+    req_fallback = SimpleNamespace(headers={"x-opencode-session": "opencode-42"})
+    assert _extract_session_id(req_both) == "sess-primary"
+    assert _extract_session_id(req_fallback) == "opencode-42"
+

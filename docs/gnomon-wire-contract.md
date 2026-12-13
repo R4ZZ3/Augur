@@ -20,7 +20,7 @@ Long multi-turn agentic prompts (16k-32k context) can spend several seconds in p
 
 | Header / Field | Direction | Behavior |
 |---|---|---|
-| `x-session-id` | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
+| `x-session-id` (fallback: `x-opencode-session`) | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
 | `reasoning_effort` | Client -> Augur | Standard OpenAI effort field (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`). Maps cleanly onto the model's `enable_thinking` chat-template toggle. |
 | `stream_options.include_usage` | Client -> Augur | Recommended `true` on streaming calls so token usage and `augur_telemetry` ride cleanly on the dedicated final summary chunk before `data: [DONE]`. |
 
@@ -52,6 +52,7 @@ Because HTTP response headers are flushed before the first SSE chunk, streaming 
 |---|---|---|
 | `x-augur-session-id` | `gnomon-sess_01` | Sanitized echo of incoming `x-session-id` (omitted if absent or empty after sanitization). |
 | `x-augur-kv-used-pct` | `30.00` | Latest reported KV page pool occupancy (%) from `StatsTracker` (may be `0.00` before the first batch or stale between turns). |
+| `x-augur-kv-status` | `ok` | Early-warning KV pressure tier (`ok`, `pressure`, `critical`) derived from `FREETOKEN_KV_PRESSURE_PCT` (default `80.0`) and `FREETOKEN_KV_CRITICAL_PCT` (default `95.0`). |
 | `x-augur-moe-slots` | `2150` | Active unified GPU MoE expert cache slot count (`0` for dense models). |
 
 ### Response Headers (Non-Streamed Responses Only)
@@ -83,6 +84,7 @@ Non-streamed responses return a single final header set (no separate start-of-st
     "decode_tps": 64.2,
     "spec_accept_rate": 0.75,
     "kv_used_pct": 42.5,
+    "kv_status": "ok",
     "moe_demand_copies_per_step": 18.25,
     "moe_slots": 2150,
     "session_id": "gnomon-sess_01"
@@ -97,6 +99,7 @@ Non-streamed responses return a single final header set (no separate start-of-st
 - `decode_tps` (`number | null`): Steady-state decode speed in tokens/sec (`1000 * max(predicted_n - 1, 0) / predicted_ms`). Gated on `--enable-timings-report`.
 - `spec_accept_rate` (`number | null`): Fraction of proposed speculative draft tokens accepted (`draft_n_accepted / draft_n`), or `null` when speculative decoding is off. Gated on `--enable-timings-report`.
 - `kv_used_pct` (`number`): Pre-free batch KV page pool occupancy percentage (`0.0` to `100.0`) captured immediately before finished-request pages are released. Useful as an early compaction signal for `prompt_loop.ts`.
+- `kv_status` (`"ok" | "pressure" | "critical"`): Engine-calibrated KV pressure tier (`>= FREETOKEN_KV_PRESSURE_PCT` -> `"pressure"`, default `80.0`; `>= FREETOKEN_KV_CRITICAL_PCT` -> `"critical"`, default `95.0`). Lets client harnesses compact or escalate before hitting `100.0%` KV saturation without hardcoding VRAM-specific thresholds.
 - `moe_demand_copies_per_step` (`number | null`): Mean GPU demand-copy misses per verify/decode step on supported single-request offload paths (`--max-running-requests 1`, single-pool cache), or `null` when unavailable (dense model, multi-pool bypass, `--max-running-requests > 1`, or `--moe-demand-copy-stripes 0` without a predictor). Gated on `--enable-timings-report`.
 - `moe_slots` (`integer`): Active GPU MoE expert cache slot capacity.
 - `session_id` (`string`, optional): Present only when a valid `x-session-id` header was supplied.
