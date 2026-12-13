@@ -31,6 +31,7 @@ from .weight import (
 
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
+_CACHE_MB_ENV = "FREETOKEN_PLE_CACHE_MB"  # optional hot-row RAM cache in MiB (0 = off)
 
 logger = init_logger(__name__)
 
@@ -164,6 +165,7 @@ class DiskRowTable:
             raise ValueError(
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
+        cache_mb = max(0, int(os.getenv(_CACHE_MB_ENV, "0")))
         self._store = PleStore(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
@@ -176,6 +178,7 @@ class DiskRowTable:
             head_offsets=offsets,
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
+            cache_mb=cache_mb,
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes

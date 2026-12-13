@@ -71,6 +71,7 @@ def test_row_aware_non_evicting_fetch_scratch():
             self.src_indices = torch.zeros((E,), dtype=torch.int32, device=dev)
             self.evict_slots = torch.zeros((E,), dtype=torch.int32, device=dev)
             self.num_indices = torch.zeros((1,), dtype=torch.int64, device=dev)
+            self.collect_stats = False
 
         def pool_state(self, layer_id):
             return self.id_of_slot, self.usage
@@ -110,6 +111,24 @@ def test_row_aware_non_evicting_fetch_scratch():
     assert cache.slot_for_id[0, 10].item() == -1
     assert cache.id_of_slot[16].item() == -1
     assert cache.slot_for_id[0, 11].item() == 0 and cache.slot_for_id[0, 0].item() == -1
+
+    # Verify learned_ensure (used by early=keep prefetch) masks -1 lanes as no-ops and preserves scratch tail.
+    from freetoken.moe.learned_evict import learned_ensure
+
+    snap_slot = cache.slot_for_id.clone()
+    snap_id = cache.id_of_slot.clone()
+    q_noop = torch.tensor([[-1, -1, -1, -1]], dtype=torch.int32, device=dev)
+    learned_ensure(cache, 0, q_noop, rule)
+    assert cache.num_indices.item() == 0
+    assert torch.equal(cache.slot_for_id, snap_slot)
+    assert torch.equal(cache.id_of_slot, snap_id)
+
+    # Even with a real missing expert mixed with -1 lanes, only the real expert copies and never into scratch tail [16..19].
+    q_mix = torch.tensor([[-1, 13, -1, -1]], dtype=torch.int32, device=dev)
+    learned_ensure(cache, 0, q_mix, rule)
+    assert cache.num_indices.item() == 1
+    assert 0 <= cache.slot_for_id[0, 13].item() < 16
+    assert (cache.id_of_slot[16:] == -1).all()
 
 
 def test_dflash_int8_codebooks_and_fp8_pruned_head():

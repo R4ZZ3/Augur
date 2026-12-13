@@ -169,8 +169,8 @@ Applying the exact same **`1207` FP8 MTP (`870 MiB`) + Track 1 + `EMA_BLEND=0.7`
 | `1207` FP8 MTP `k=5` + Track 1 (`EMA=0.7`) | 3,815 | 107.2 / 107.1 | 111.4 / 110.9 | 124.6 / 120.3 | 111.8 / 113.0 *(53.1)* | 1.865s | 55.67 | 4.361 |
 | `1207` FP8 MTP `k=6` + Track 1 (`EMA=0.7`) | 3,813 | 101.4 / 102.1 | 112.9 / 110.5 | 119.9 / 111.2 | 109.6 / 107.9 *(52.5)* | 1.967s | 56.10 | **4.556** |
 
-- **Paired 95% CI vs. `DFlash2 k=7` Track 1:** **`+18.77%` `[+8.27%, +29.59%]` (`28/40` wins)** overall — OpenCode **`+22.36%`**, Pi **`+37.21%` (`16/16` sweep)**, Math `-25.3%` (`DFlash2` still leads pure Math), plus `-0.50s` TTFT and `+17.8%` E2E.
-- **Paired 95% CI vs. 3.25-bit `GSQ-RCO IQ3_XXS`:** **`+21.41%` `[+16.26%, +26.89%]` (`38/40` wins)** — winning every bucket (`14/16` OpenCode, `16/16` Pi, `8/8` Math).
+- **Paired 95% CI vs. `DFlash2 k=7` Track 1:** **`+18.77%` `[+8.27%, +29.59%]` (`28/40` wins)** overall (OpenCode **`+22.36%`**, Pi **`+37.21%` (`16/16` sweep)**, Math `-25.3%` where `DFlash2` still leads pure Math), plus `-0.50s` TTFT and `+17.8%` E2E.
+- **Paired 95% CI vs. 3.25-bit `GSQ-RCO IQ3_XXS`:** **`+21.41%` `[+16.26%, +26.89%]` (`38/40` wins)**, winning every bucket (`14/16` OpenCode, `16/16` Pi, `8/8` Math).
 - **Single-repo convenience (`FREETOKEN_MTP_FP8=1`):** Quantizes `RadixArk/Qwen4-35B-A3B-NVFP4`'s bundled `1,638 MiB` BF16 `1207` MTP experts on the fly to `870 MiB` block-128 FP8 (`~0.3s` at load, `3,808` slots, `1.65 GiB` free VRAM, zero extra download). Or pass `--speculative-draft-model-path /path/to/Qwen4-35B-A3B-FP8` to load Qwen's FP8 MTP directly.
 
 ---
@@ -237,5 +237,53 @@ To eliminate Phase 6's synthetic boilerplate completely and scale to `v3` (`729k
 
 - **NVFP4 ship decision:** On `Qwen4-35B-A3B-NVFP4` (`3,800` slots), `v3_mtp_scratch_h8_w768` achieves the highest total decode (`114.54`), peak (`176.11`), and Math (`123.92`, `+3.9%` over `v1_scratch`) with lower `dc/step` (`50.26` vs `50.51`), while `v1_scratch` still leads median (`114.45`) and Pi (`114.92`) in a statistical tie (`+0.05%` tot, CI crosses 0). Per our strict promotion rule, we keep `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` as the `--preset qwen4-mtp` default and publish `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w768.pt` alongside it on Hugging Face for Math-heavy workloads.
 
+---
 
+## 8. Phase 8: Step Profiling, Systems Patches A-E & 278-Req Stratified ABBA Confirmation (Dec 12 - 13, 2026)
 
+### A. Microsecond Verify-Step Breakdown (`FREETOKEN_SPEC_TIMING`, RTX 4080 16 GB Native Windows)
+
+- **`Qwen4-35B-A3B-NVFP4` (`k=4`, `3,800` slots, pinned PLE, `33.60 ms/step` total, `AL=4.057`, `dc=53.3`):** `verify_forward = 23.66 ms` (`70.4%`), `draft_chain = 5.99 ms` (`17.8%`), `post_verify_mtp = 3.56 ms` (`10.6%`), `predictor = 0.29 ms` (`0.9%`).
+- **`Qwen4-35B-A3B-FP8` (`k=3`, `2,150` slots, disk PLE, `54.80 ms/step` total, `AL=3.482`, `dc=71.8`):** `verify_forward = 46.39 ms` (`84.7%`), `draft_chain = 4.51 ms` (`8.2%`), `post_verify_mtp = 3.67 ms` (`6.7%`), `predictor = 0.29 ms` (`0.5%`).
+
+### B. Phase 3 Fast40 Systems Patch Ablation (WDDM TTFT-Gated, Same Session)
+
+- **Patch A (2-Way Set-Associative Hot-PLE RAM Cache, `FREETOKEN_PLE_CACHE_MB=2048` -> `1,120 MiB` active; serialized owner / quiescence required for `clear_cache`):**
+  - On **`Qwen4-NVFP4 --ple-backend disk`** (`3,800` slots, `25 GB` RAM mode): **`105.06 / 101.03 -> 112.46 med / 111.98 tot tok/s`** (`50.06 -> 55.54 E2E`, **`+10.84%` tot, 95% CI `[+2.80%, +20.45%]`, `30/40` wins**, OpenCode `+29.9%` `83.2 -> 108.1`, matching `dc=47.81` and `AL=3.866`). Auto-enabled in `scripts/bench_ab.py` when NVFP4 selects `--ple-backend disk` with `>= 30 GB` total and `>= 26 GB` available RAM.
+  - On **`Qwen4-FP8 --ple-backend disk`**: neutral (`46.50 ms` vs `46.39 ms` `verify_fwd`) because Gen4 NVMe PLE reads already complete asynchronously behind FP8's `46.4 ms` verify forward -> kept `0` by default on FP8.
+- **Patch D (Paired 2-Row AVX-512F Block-FP8 CPU Kernel, `dot2_fp8_block_avx512f`):** Matches `float64` reference within `rel < 5e-3` and GPU decode kernel within `rel < 2e-2` in `tests/moe/test_cpu_moe_fp8_block.py` (selected Native Windows suite: `64 passed, 2 skipped`). Manual over-fetching (`frac=0.40, max=6`) regressed `-4.89%` (`[-6.77%, -2.77%]`) on FP8 and was rejected.
+- **Patch E (Opt-In Startup-Calibrated Deadline-Aware CPU/PCIe Split, `FREETOKEN_SPEC_AUTO_SPLIT=1` + `FREETOKEN_SPEC_MAX_FETCH=16`):** Calibrates CPU `C(U,R) = b + a*U + d*(R-U)` and striped PCIe `P[f]` in `~0.44-0.65s` at startup, then dynamically routes missed experts on-device inside `_learned_ensure_hybrid_kernel` via `max(P[f+1], C[U-1, R-r]) < max(P[f], C[U, R])`. Kept opt-in (`0` default) pending parity/calibration tightening; note `scripts/bench_ab.py` explicitly sets `FREETOKEN_SPEC_MAX_FETCH=4` for default presets.
+- **Rejected Negative Results (Reverted or Disabled by Default):**
+  - Patch C blind `FREETOKEN_SPEC_EARLY=keep`: regressed **`-8.16%`** (`[-12.17%, -3.89%]`) on FP8 and **`-1.44%`** on NVFP4 -> cleanly reverted.
+  - Patch B cumulative `FREETOKEN_SPEC_CONF_STOP`: regressed **`-2.61%`** (`k=4, 0.35`) on FP8 and **`-3.64%`** (`k=5, 0.40`) / **`-53.76%`** (`k=4, 0.45`, 1 error) on NVFP4 -> default locked at `0.0`.
+
+### C. Phase 4 Full 278-Request Stratified 2-Block ABBA Confirmation (Idle RTX 4080 16 GB, Native Windows)
+
+To prevent Fast40 overfitting and WDDM/thermal drift, we split our 278-request multi-domain suite (`78` coding + `100` diverse single-turn + `70` live 2-turn MT-Bench + `30` deep WildBench; `243` independent sessions) into two length- and bucket-balanced halves (`139 + 139`, keeping every 2-turn session intact), randomized arm order in Block 1 and reversed it in Block 2 (ABBA), gated every boot with an independent WDDM `probe_ttft` check (`<= 3.40s` FP8, `<= 2.35s` NVFP4, max 2 attempts), and computed session-clustered within-block paired bootstrap 95% CIs on aggregate `sum(tokens)/sum(dec_s)`. Because live MT-Bench feeds each arm's own turn-1 answer into turn 2, turn-2 prompt token counts differed in `21/35` FP8 and `20/35` NVFP4 incumbent/challenger pairs; treat these as live session throughput measurements with differing outputs.
+
+#### 1. `Qwen4-35B-A3B-FP8` (`k=3`, Pinned `2,150` Slots, `--ple-backend disk`, `35 GB` Pin Budget)
+
+| Arm (`Qwen4-FP8`, 278-Req ABBA) | Complete | Med / Tot Decode | E2E | `dc/step` | `AL` | Paired Delta (Session-Clustered 95% CI, Wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain LRU *(B1 only; B2 probe `4.006s > 3.40s`)* | 139/278 | 46.77 / 45.68 | 31.08 | - | 2.663 | B1 baseline only (B2 marked incomplete per protocol) |
+| **`v3_mtp_scratch_h8_w512` *(Kept Default)*** | **278/278** | **63.27 / 61.63** | 38.07 | 56.86 | 2.702 | **`+33.74%`** `[+31.84, +35.68]` vs LRU (B1 `139/139` wins) |
+| `fp8_k3_v5_gnomon_ft_fp8v4_h8_w768` *(experimental, unpublished)* | **278/278** | 62.89 / 61.61 | 38.13 | 56.19 | 2.674 | `-0.03%` `[-1.09, +1.03]` vs `v3_w512` (`146/278`; OpenCode **`+4.13%`**, Pi **`+4.21%`**, MT-Bench `-1.33%`) |
+| **Experimental `v5_gnomon` + Opt-In `auto_split` (`F=16` vs cap `4`)** | **278/278** | **64.51 / 63.88** | **38.99** | **47.44** | 2.689 | **`+3.68%`** `[+2.80, +4.52]` vs `v5_gnomon` (not tested on default `v3_w512`; **`211/278` wins**, B1 `+4.54%`, B2 `+2.82%`, **11/11 buckets positive**; `+39.26%` vs LRU B1) |
+
+#### 2. `Qwen4-35B-A3B-NVFP4` (`k=4`, Pinned `3,800` Slots, `--ple-backend pinned`, `44 GB` Pin Budget)
+
+| Arm (`Qwen4-NVFP4`, 278-Req ABBA) | Complete | Med / Tot Decode | E2E | `dc/step` | `AL` | Paired Delta (Session-Clustered 95% CI, Wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain LRU *(8/8 NVFP4 boots passed attempt 1/2)* | **278/278** | 63.68 / 63.29 | 45.84 | - | 2.382 | baseline |
+| **`v1_scratch` *(Kept Default)*** | **278/278** | 76.65 / 76.19 | 51.34 | 39.99 | 2.402 | **`+20.38%`** `[+19.35, +21.49]` vs LRU (**`277/278`** wins) |
+| `v4_real_scratch_h8_w768` *(experimental, unpublished)* | **278/278** | 77.27 / 76.93 | 51.49 | 37.28 | 2.395 | **`+0.98%`** `[+0.26, +1.74]` vs `v1` (`169/278`, B1 `+1.28%`, B2 `+0.68%`; `+21.56%` `278/278` vs LRU) |
+| **Experimental `v4_w768` + Opt-In `auto_split` (`F=16` vs cap `4`)** | **278/278** | **77.66 / 77.88** | **51.97** | **34.92** | 2.404 | **`+1.23%`** `[+0.59, +1.86]` vs `v4_w768` (not tested on default `v1`; `157/278`, B1 `+0.85%`, B2 `+1.62%`, 10/11 buckets; **`+23.05%`** `278/278` vs LRU) |
+
+### D. Parity & Determinism Check (`Qwen4-FP8`, 5 Single-Turn Prompts, Cold Restarts)
+
+Under `--moe-strategy hybrid`, normalized 64-char text+tool+finish SHA-256 hashes matched `12/139` for FP8 LRU vs. incumbent (B1), `25/278` for FP8 incumbent vs. `v5_gnomon` (`222/278` exact token counts), `29/278` for FP8 `v5_gnomon` vs. `auto_split` (`223/278` exact tokens), and `25-28/278` across all NVFP4 pairs (`216-219/278` exact tokens). On five single-turn FP8 prompts (`nh_t1_02/04/16/18/19`, `max_tokens=192`, cold restarts):
+- **GPU-only `--moe-strategy offload` (`Plain LRU` vs. `v3_w512`):** normalized output hashes and token counts matched `5/5`.
+- **Hybrid `--moe-strategy hybrid` same-arm A/A repeat (`v3_w512` across two cold boots):** normalized output hashes and token counts matched `5/5`.
+- **`hybrid` vs. `offload` and `hybrid + auto_split` vs. `hybrid`:** `0/5` hashes matched (`5/5` exact token counts). Hybrid cache/split policies can diverge (CPU vs. GPU rounding is plausible; root cause remains under investigation because `offload` bypasses multiple hybrid paths).
+
+Because our pre-committed Phase 4 promotion bars required `>= +1.00%` aggregate decode for predictor defaults (and `>= +2.00%` plus parity sign-off for `auto_split`), we keep `v1_scratch` (NVFP4) and `v3_mtp_scratch_h8_w512` (FP8) as defaults, keep `FREETOKEN_SPEC_AUTO_SPLIT=0` opt-in, leave `v4_w768` and `v5_gnomon` unpublished as experimental checkpoints, and ship Patch A (`FREETOKEN_PLE_CACHE_MB=2048` on NVFP4 disk-PLE) and Patch D (`dot2_fp8_block_avx512f`) in PR #7.

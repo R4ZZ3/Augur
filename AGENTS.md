@@ -2,7 +2,7 @@
 
 If a user asked you to clone, set up, and benchmark **Augur** on their NVIDIA GPU, follow this guide step by step. Do not guess flags or VRAM budgets. Always inspect the OS and hardware first, install cleanly for **Native Windows, WSL2, or Linux**, pick the matching GPU tier below, and run an apples-to-apples comparison (Plain LRU vs. Augur at the exact same VRAM and cache slot budget).
 
-**What Augur currently is:** 100% lossless acceleration relative to the **checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, `Qwen/Qwen3.6-35B-A3B-FP8`, or `FP8`/`BF16` models). Augur does **not** add extra quantization or drop target model experts.
+**What Augur currently is:** Accelerates MoE inference using the **exact expert weights of the checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen4-35B-A3B-FP8`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, or `Qwen/Qwen3.6-35B-A3B-FP8`) with **zero additional expert quantization and zero expert dropping** (KV cache and QSA indexer precision are configured separately via `--kv-cache-dtype` and `--qsa-indexer-dtype`). Normalized output hashes and token counts matched on five FP8 prompts for GPU-only `--moe-strategy offload` LRU vs. `v3` (`5/5`) and hybrid `v3` A/A (`5/5`); under `--moe-strategy hybrid`, greedy outputs can diverge across cache or split policies (rounding is plausible; cause unresolved).
 
 ---
 
@@ -36,11 +36,12 @@ Record:
 - **Disk space:** ~25 GB free for Inkling 2 Mini, ~40 GB for Qwen3.6-35B-A3B-FP8, ~45 GB for Qwen4-35B-A3B-NVFP4 + DFlash2. Put `HF_HUB_CACHE` on a spacious drive rather than a tight `C:` drive.
 
 Set `FREETOKEN_PIN_BUDGET_GB` and `--ple-backend` safely based on available host RAM (`scripts/bench_ab.py` auto-selects `pinned` vs `disk` when `--ple-backend` is omitted):
-- **32 GB RAM:** `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24` for `Qwen4-35B-A3B-NVFP4` (`~21.7 GiB` RAM); `FREETOKEN_PIN_BUDGET_GB=18` for Inkling 2 Mini.
+- **32 GB RAM:** `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24` + `FREETOKEN_PLE_CACHE_MB=2048` (`~1.1 GiB` Hot-PLE RAM cache, `+10.8%` on NVFP4 disk-PLE; auto-enabled by `scripts/bench_ab.py`) for `Qwen4-35B-A3B-NVFP4` (`~22.8 GiB` total RAM); `FREETOKEN_PIN_BUDGET_GB=18` for Inkling 2 Mini.
 - **48 to 64 GB RAM:**
-  - `Qwen4-35B-A3B-NVFP4`: `--ple-backend pinned` + `FREETOKEN_PIN_BUDGET_GB=44` when `>= 44 GB` physical RAM is free (`~37 to 40 GiB` combined PLE + embeddings + NVFP4 experts), otherwise `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24`.
-  - `Qwen4-35B-A3B-FP8`: `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=35` (`38` on Linux/WSL2; `~31.9 GiB` RAM).
+  - `Qwen4-35B-A3B-NVFP4`: `--ple-backend pinned` + `FREETOKEN_PIN_BUDGET_GB=44` when `>= 44 GB` physical RAM is free (`~37 to 40 GiB` combined PLE + embeddings + NVFP4 experts), otherwise `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24` + `FREETOKEN_PLE_CACHE_MB=2048`.
+  - `Qwen4-35B-A3B-FP8`: `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=35` (`38` on Linux/WSL2; `~31.9 GiB` RAM; keep `FREETOKEN_PLE_CACHE_MB=0` on FP8).
 - **96 to 128 GB+ RAM:** `--ple-backend pinned` for **both** `Qwen4-35B-A3B-NVFP4` (`44` GB budget) and `Qwen4-35B-A3B-FP8` (`58` GB budget: `~19.1 GiB` PLE + `~34 GiB` FP8 experts + `~1 GiB` embeddings).
+- **Opt-in Auto-Split (`FREETOKEN_SPEC_AUTO_SPLIT=1` + `FREETOKEN_SPEC_MAX_FETCH=16`):** Startup-calibrated deadline-aware CPU/PCIe split (off by default). On RTX 4080 16 GB 278-req ABBA (`F=16` vs fixed cap `4`), measured `+3.68%` (`[+2.80, +4.52]`) vs. experimental `v5_gnomon` on `Qwen4-FP8` and `+1.23%` (`[+0.59, +1.86]`) vs. experimental `v4_w768` on `Qwen4-NVFP4`.
 
 ---
 

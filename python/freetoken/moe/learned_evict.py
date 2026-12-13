@@ -81,6 +81,11 @@ class LearnedEvict:
     scratch_min_rows: int = 2
     fetch_frac: float = 0.0
     max_fetch_override: int = 0
+    # Patch E: opt-in auto-calibrated deadline-aware CPU/PCIe split (per-layer AutoSplitTable | None)
+    auto_split_tables: list | None = None
+    active_rows: torch.Tensor | None = None
+    verify_rows: int = 0
+    hybrid_cli_auto: bool = False
     # Per-pool pre-ranked victim queue (populated by bind_cache + refresh_victims)
     victim_slots: list[torch.Tensor] | None = None
     victim_scores: list[torch.Tensor] | None = None
@@ -200,9 +205,12 @@ def _learned_ensure_kernel(
     tl.store(step_ptr, step)
 
     # Phase 1, as flashlib lru_ensure._phase1: dedup the query, stamp hits, rank the misses by id.
+    # Negative query ids are masked no-ops (used by early prefetch so unused lanes never trigger copies).
     k = tl.arange(0, BLOCK_K)
-    kmask = k < K
-    q = tl.load(query_ptr + k, mask=kmask, other=-1) + id_base
+    k_in = k < K
+    q_raw = tl.load(query_ptr + k, mask=k_in, other=-1)
+    kmask = k_in & (q_raw >= 0)
+    q = q_raw + id_base
     s = tl.load(slot_of_id_ptr + q, mask=kmask, other=-1)
     hit = kmask & (s >= 0)
     miss = kmask & (s == -1)
@@ -344,7 +352,11 @@ def learned_ensure(cache, layer_id: int, expert_ids: torch.Tensor, rule: Learned
     query = expert_ids.view(-1)
     k = query.numel()
     id_of_slot, usage = cache.pool_state(layer_id)
-    num_cached = id_of_slot.numel()
+    total_slots = int(id_of_slot.numel())
+    if rule._usable_slots is not None and rule._pool_of_layer is not None:
+        num_cached = int(rule._usable_slots[rule._pool_of_layer[layer_id]])
+    else:
+        num_cached = total_slots - min(max(0, int(rule.scratch_slots)), max(0, total_slots - 16))
     assert query.dtype == torch.int32 and query.is_contiguous()
     assert usage.dtype == cache.step.dtype == torch.int64
     block_c = max(2, triton.next_power_of_2(num_cached))
@@ -363,42 +375,64 @@ def learned_ensure(cache, layer_id: int, expert_ids: torch.Tensor, rule: Learned
     )
 
 
-@triton.jit(do_not_specialize=['K', 'num_cached', 'id_base', 'layer_id', 'gate', 'E', 'M', 'max_fetch', 'Q', 'admit_margin', 'row_weight', 'scratch_slots', 'scratch_min_rows', 'fetch_frac'])
+@triton.jit(do_not_specialize=[
+    'K', 'num_cached', 'id_base', 'layer_id', 'gate', 'E', 'M', 'max_fetch', 'Q', 'admit_margin',
+    'row_weight', 'scratch_slots', 'scratch_min_rows', 'fetch_frac',
+    'top_k', 'auto_max_f', 'auto_max_u', 'auto_max_r', 'c_stride_u',
+])
 def _learned_ensure_hybrid_kernel(
     query_ptr, weights_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
     out_ptr, gpu_w_ptr, cpu_ids_ptr, src_ptr, dst_ptr, num_copy_ptr,
     keep_ptr, valid_ptr, target_of_layer_ptr, counters_ptr, protect_ptr,
     v_slots_ptr, v_scores_ptr, v_cursor_ptr,
+    p_lut_ptr, c_lut_ptr, active_rows_ptr,
     K, num_cached, id_base, layer_id, gate, E, M, max_fetch, Q, admit_margin,
     row_weight, scratch_slots, scratch_min_rows, fetch_frac,
+    top_k, auto_max_f, auto_max_u, auto_max_r, c_stride_u,
     BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, SLOT_BITS: tl.constexpr,
     USAGE_MAX: tl.constexpr, USE_QUEUE: tl.constexpr = False, ADMIT_GATE: tl.constexpr = True,
-    CLAMP: tl.constexpr = True,
+    CLAMP: tl.constexpr = True, AUTO_SPLIT: tl.constexpr = False, HAS_ACTIVE_ROWS: tl.constexpr = False,
 ):
-    """3-way learned-hybrid ensure with O(1) victim queue, row-aware priority, and non-evicting fetch_scratch:
-    - Ranks up to `eff_fetch` misses by `(row_cnt - 1) * row_weight + keep_score` (bus_by_rows + Belady).
+    """3-way learned-hybrid ensure with O(1) victim queue, row-aware priority, and non-evicting fetch_scratch.
+
+    When ``AUTO_SPLIT`` is False (default):
+    - Ranks up to ``eff_fetch`` misses by ``(row_cnt - 1) * row_weight + keep_score``.
     - Hot misses passing ADMIT_GATE evict the coldest permanent victim slot in O(1).
-    - Cold multi-row misses (`row_cnt >= scratch_min_rows`) rejected by ADMIT_GATE stage into
-      non-evicting tail scratch slots `[num_cached .. num_cached + scratch_slots - 1]` so the GPU
-      computes all their rows over 1 PCIe transfer without evicting any learned-cache resident.
+    - Cold multi-row misses (``row_cnt >= scratch_min_rows``) rejected by ADMIT_GATE stage into
+      non-evicting tail scratch slots ``[num_cached .. num_cached + scratch_slots - 1]``.
     - Remaining cold misses stay on the CPU lane with zero PCIe copy and zero eviction.
+
+    When ``AUTO_SPLIT`` is True:
+    - Counts only active rows (excluding ``q_raw < 0`` and rows ``>= active_rows`` when ``HAS_ACTIVE_ROWS``).
+    - Ranks active unique misses by descending multiplicity ``r``, then ``keep``, then ascending expert id.
+    - Moves candidate ``j`` to GPU (permanent if valid unprotected victim + ADMIT_GATE, else eligible scratch)
+      iff ``max(P[f + 1], C[U - 1, R - r]) < max(P[f], C[U, R])``, up to ``eff_fetch`` actual copies.
     """
     step = tl.load(step_ptr) + 1
     tl.store(step_ptr, step)
 
     k = tl.arange(0, BLOCK_K)
     kmask = k < K
-    q = tl.load(query_ptr + k, mask=kmask, other=-1) + id_base
+    q_raw = tl.load(query_ptr + k, mask=kmask, other=-1)
+    valid_q = kmask & (q_raw >= 0)
+    q = tl.where(valid_q, q_raw + id_base, -1)
+    q_safe = tl.where(valid_q, q, 0)
     w = tl.load(weights_ptr + k, mask=kmask, other=0.0)
-    s = tl.load(slot_of_id_ptr + q, mask=kmask, other=-1)
-    hit = kmask & (s >= 0)
-    miss = kmask & (s == -1)
-    eq_all = (q[:, None] == q[None, :]) & kmask[:, None] & kmask[None, :]
-    same = eq_all & (k[:, None] > k[None, :])
-    first = kmask & (tl.sum(same.to(tl.int32), axis=1) == 0)
-    first_miss = miss & first
-    row_cnt = tl.sum(eq_all.to(tl.int32), axis=1)
-    tl.store(usage_ptr + s, step, mask=hit)
+    s = tl.load(slot_of_id_ptr + q_safe, mask=valid_q, other=-1)
+    hit = valid_q & (s >= 0)
+    miss = valid_q & (s == -1)
+    if HAS_ACTIVE_ROWS:
+        active_limit = tl.load(active_rows_ptr)
+        active_k = valid_q & ((k // top_k) < active_limit)
+    else:
+        active_k = valid_q
+    active_miss = miss & active_k
+    eq_active = (q[:, None] == q[None, :]) & active_k[:, None] & active_k[None, :]
+    same = eq_active & (k[:, None] > k[None, :])
+    first = active_k & (tl.sum(same.to(tl.int32), axis=1) == 0)
+    first_miss = active_miss & first
+    row_cnt = tl.sum(eq_active.to(tl.int32), axis=1)
+    tl.store(usage_ptr + tl.where(hit, s, 0), step, mask=hit)
     out = tl.where(hit, s, -1)
 
     use_scores = gate != 0
@@ -406,48 +440,43 @@ def _learned_ensure_hybrid_kernel(
         use_scores = tl.load(valid_ptr) != 0
 
     n_unique_miss = tl.sum(first_miss.to(tl.int32))
+    total_miss_rows = tl.sum(tl.where(first_miss, row_cnt, 0))
     eff_fetch = max_fetch
-    if fetch_frac > 0.0:
+    if (not AUTO_SPLIT) and (fetch_frac > 0.0):
         dyn = (n_unique_miss.to(tl.float32) * fetch_frac + 0.5).to(tl.int32)
         eff_fetch = tl.where(n_unique_miss > 0, tl.minimum(max_fetch, tl.maximum(1, dyn)), 0)
 
-    # Rank up to eff_fetch highest-priority unique misses into pick_rank (0..num_cand-1).
+    # Rank candidate unique misses into pick_rank (0..num_cand-1).
     pick_rank = tl.full([BLOCK_K], -1, tl.int32)
     num_cand = tl.full((), 0, tl.int32)
     m_score = tl.full([BLOCK_K], 1.0, tl.float32)
     has_layer_scores = tl.full((), 0, tl.int32)
 
-    if eff_fetch > 0:
+    if (eff_fetch > 0) & (n_unique_miss > 0):
         cand_k = first_miss
         if use_scores:
             t_m = tl.load(target_of_layer_ptr + layer_id)
             if t_m >= 0:
                 has_layer_scores = tl.full((), 1, tl.int32)
-                local_e = tl.where(first_miss, q - id_base, 0)
+                local_e = tl.where(first_miss, q_raw, 0)
                 m_score = tl.load(keep_ptr + t_m * E + local_e, mask=first_miss, other=-1.0)
+        if AUTO_SPLIT:
+            sc_norm = tl.where(has_layer_scores != 0, tl.minimum(tl.maximum(m_score, 0.0), 1.0), 0.0)
+            # Strict lexicographic order: descending multiplicity r, then descending keep in [0,1], then ascending id.
+            prio = row_cnt.to(tl.float32) * 2.0 + sc_norm
+            for i in tl.range(n_unique_miss):
+                sc = tl.where(cand_k, prio, -float('inf'))
+                hi = tl.max(sc)
+                best_q = tl.min(tl.where(cand_k & (sc == hi), q, 0x7FFFFFFF))
+                pick = cand_k & (q == best_q)
+                pick_rank = tl.where(pick, i, pick_rank)
+                cand_k = cand_k & ~pick
+                num_cand += 1
+        else:
+            if has_layer_scores != 0:
                 prio = m_score + (row_cnt - 1).to(tl.float32) * row_weight
-                for i in tl.range(max_fetch):
-                    if (i < eff_fetch) & (tl.sum(cand_k.to(tl.int32)) > 0):
-                        sc = tl.where(cand_k, prio, -float('inf'))
-                        hi = tl.max(sc)
-                        best_q = tl.min(tl.where(cand_k & (sc == hi), q, 0x7FFFFFFF))
-                        pick = cand_k & (q == best_q)
-                        pick_rank = tl.where(pick, i, pick_rank)
-                        cand_k = cand_k & ~pick
-                        num_cand += 1
             else:
                 prio = (row_cnt - 1).to(tl.float32) * row_weight
-                for i in tl.range(max_fetch):
-                    if (i < eff_fetch) & (tl.sum(cand_k.to(tl.int32)) > 0):
-                        sc = tl.where(cand_k, prio, -float('inf'))
-                        hi = tl.max(sc)
-                        best_q = tl.min(tl.where(cand_k & (sc == hi), q, 0x7FFFFFFF))
-                        pick = cand_k & (q == best_q)
-                        pick_rank = tl.where(pick, i, pick_rank)
-                        cand_k = cand_k & ~pick
-                        num_cand += 1
-        else:
-            prio = (row_cnt - 1).to(tl.float32) * row_weight
             for i in tl.range(max_fetch):
                 if (i < eff_fetch) & (tl.sum(cand_k.to(tl.int32)) > 0):
                     sc = tl.where(cand_k, prio, -float('inf'))
@@ -461,13 +490,16 @@ def _learned_ensure_hybrid_kernel(
     admitted_mask = tl.zeros([BLOCK_K], dtype=tl.int1)
     num_gpu_miss = tl.full((), 0, tl.int32)
     scratch_used = tl.full((), 0, tl.int32)
+    rem_u = n_unique_miss
+    rem_r = total_miss_rows
+    loop_iters = num_cand if AUTO_SPLIT else tl.minimum(num_cand, max_fetch)
 
     if num_cand > 0:
         tl.debug_barrier()
         p0 = tl.load(protect_ptr)
         p1 = tl.load(protect_ptr + 1)
         used_fast = tl.full((), 0, tl.int32)
-        can_stop_early = (row_weight == 0.0) & (scratch_slots <= 0)
+        can_stop_early = (not AUTO_SPLIT) & (row_weight == 0.0) & (scratch_slots <= 0)
 
         if USE_QUEUE and use_scores:
             cur = tl.load(v_cursor_ptr)
@@ -476,23 +508,41 @@ def _learned_ensure_hybrid_kernel(
                 vi = tl.arange(0, 16)
                 v_slot = tl.load(v_slots_ptr + cur + vi)
                 v_sc = tl.load(v_scores_ptr + cur + vi)
-                v_u = tl.load(usage_ptr + v_slot, mask=(v_slot >= 0), other=USAGE_MAX)
+                v_u = tl.load(usage_ptr + tl.where(v_slot >= 0, v_slot, 0), mask=(v_slot >= 0), other=USAGE_MAX)
                 v_ok = (v_slot >= 0) & (v_u != step) & ~((v_u > p0) & (v_u <= p1))
                 cur_adv = tl.full((), 0, tl.int32)
                 stopped = tl.full((), 0, tl.int32)
-                for i in tl.range(max_fetch):
-                    if (i < num_cand) & (stopped == 0):
+                for i in tl.range(loop_iters):
+                    if (i < num_cand) & (num_gpu_miss < eff_fetch) & (stopped == 0):
                         miss_q = tl.sum(tl.where(pick_rank == i, q, 0))
                         miss_sc = tl.sum(tl.where(pick_rank == i, m_score, 0.0))
                         miss_rows = tl.sum(tl.where(pick_rank == i, row_cnt, 0))
                         v_idx = tl.min(tl.where(v_ok, vi, 999))
-                        allow = tl.full((), False, tl.int1)
+                        perm_ok = tl.full((), False, tl.int1)
                         cand_slot = tl.full((), -1, tl.int32)
                         if v_idx < 16:
                             cand_slot = tl.sum(tl.where(vi == v_idx, v_slot, 0))
                             cand_vsc = tl.sum(tl.where(vi == v_idx, v_sc, 0.0))
-                            allow = (not ADMIT_GATE) | (has_layer_scores == 0) | (cand_vsc <= 0.0) | (miss_sc + admit_margin > cand_vsc)
-                        if allow:
+                            perm_ok = (not ADMIT_GATE) | (has_layer_scores == 0) | (cand_vsc <= 0.0) | (miss_sc + admit_margin > cand_vsc)
+                        scratch_ok = (~perm_ok) & (scratch_used < scratch_slots) & (miss_rows >= scratch_min_rows)
+                        deadline_ok = tl.full((), True, tl.int1)
+                        if AUTO_SPLIT:
+                            if perm_ok | scratch_ok:
+                                f_cur = tl.minimum(num_gpu_miss, auto_max_f)
+                                f_nxt = tl.minimum(num_gpu_miss + 1, auto_max_f)
+                                u_cur = tl.minimum(tl.maximum(rem_u, 0), auto_max_u)
+                                r_cur = tl.minimum(tl.maximum(rem_r, 0), auto_max_r)
+                                u_nxt = tl.minimum(tl.maximum(rem_u - 1, 0), auto_max_u)
+                                r_nxt = tl.minimum(tl.maximum(rem_r - miss_rows, 0), auto_max_r)
+                                p_cur = tl.load(p_lut_ptr + f_cur)
+                                p_nxt = tl.load(p_lut_ptr + f_nxt)
+                                c_cur = tl.load(c_lut_ptr + u_cur * c_stride_u + r_cur)
+                                c_nxt = tl.load(c_lut_ptr + u_nxt * c_stride_u + r_nxt)
+                                cur_ms = tl.maximum(p_cur, c_cur)
+                                deadline_ok = tl.maximum(p_nxt, c_nxt) < cur_ms
+                                if p_nxt >= cur_ms:
+                                    stopped = tl.full((), 1, tl.int32)
+                        if perm_ok & deadline_ok:
                             old = tl.load(id_of_slot_ptr + cand_slot)
                             if old >= 0:
                                 tl.store(slot_of_id_ptr + old, -1)
@@ -504,9 +554,11 @@ def _learned_ensure_hybrid_kernel(
                             out = tl.where((q == miss_q) & miss, cand_slot, out)
                             admitted_mask = admitted_mask | (pick_rank == i)
                             num_gpu_miss += 1
+                            rem_u -= 1
+                            rem_r -= miss_rows
                             v_ok = v_ok & (vi > v_idx)
                             cur_adv = v_idx + 1
-                        elif (scratch_used < scratch_slots) & (miss_rows >= scratch_min_rows):
+                        elif scratch_ok & deadline_ok:
                             s_dst = num_cached + scratch_used
                             tl.store(dst_ptr + num_gpu_miss, s_dst)
                             tl.store(src_ptr + num_gpu_miss, miss_q - id_base)
@@ -514,7 +566,9 @@ def _learned_ensure_hybrid_kernel(
                             admitted_mask = admitted_mask | (pick_rank == i)
                             num_gpu_miss += 1
                             scratch_used += 1
-                        elif can_stop_early | (v_idx >= 16):
+                            rem_u -= 1
+                            rem_r -= miss_rows
+                        elif (not AUTO_SPLIT) and (can_stop_early | (v_idx >= 16)):
                             if scratch_slots <= 0:
                                 stopped = tl.full((), 1, tl.int32)
                 tl.store(v_cursor_ptr, cur + cur_adv)
@@ -536,15 +590,35 @@ def _learned_ensure_hybrid_kernel(
                 u_low = (u0 & 0xFFFFFFFF).to(tl.int64)
                 key = tl.where(evictable, (score_q << 47) | (u_low << 15) | c.to(tl.int64), 0x7FFFFFFFFFFFFFFF)
                 stopped = tl.full((), 0, tl.int32)
-                for i in tl.range(max_fetch):
-                    if (i < num_cand) & (stopped == 0):
+                for i in tl.range(loop_iters):
+                    if (i < num_cand) & (num_gpu_miss < eff_fetch) & (stopped == 0):
                         miss_q = tl.sum(tl.where(pick_rank == i, q, 0))
                         miss_sc = tl.sum(tl.where(pick_rank == i, m_score, 0.0))
                         miss_rows = tl.sum(tl.where(pick_rank == i, row_cnt, 0))
+                        min_key = tl.min(key, axis=0)
+                        has_victim = min_key < 0x7FFFFFFFFFFFFFFF
                         v = tl.argmin(key, axis=0).to(tl.int32)
                         cand_vsc = tl.sum(tl.where(c == v, score, 0.0))
-                        allow = (not ADMIT_GATE) | (has_layer_scores == 0) | (cand_vsc <= 0.0) | (miss_sc + admit_margin > cand_vsc)
-                        if allow:
+                        perm_ok = has_victim & ((not ADMIT_GATE) | (has_layer_scores == 0) | (cand_vsc <= 0.0) | (miss_sc + admit_margin > cand_vsc))
+                        scratch_ok = (~perm_ok) & (scratch_used < scratch_slots) & (miss_rows >= scratch_min_rows)
+                        deadline_ok = tl.full((), True, tl.int1)
+                        if AUTO_SPLIT:
+                            if perm_ok | scratch_ok:
+                                f_cur = tl.minimum(num_gpu_miss, auto_max_f)
+                                f_nxt = tl.minimum(num_gpu_miss + 1, auto_max_f)
+                                u_cur = tl.minimum(tl.maximum(rem_u, 0), auto_max_u)
+                                r_cur = tl.minimum(tl.maximum(rem_r, 0), auto_max_r)
+                                u_nxt = tl.minimum(tl.maximum(rem_u - 1, 0), auto_max_u)
+                                r_nxt = tl.minimum(tl.maximum(rem_r - miss_rows, 0), auto_max_r)
+                                p_cur = tl.load(p_lut_ptr + f_cur)
+                                p_nxt = tl.load(p_lut_ptr + f_nxt)
+                                c_cur = tl.load(c_lut_ptr + u_cur * c_stride_u + r_cur)
+                                c_nxt = tl.load(c_lut_ptr + u_nxt * c_stride_u + r_nxt)
+                                cur_ms = tl.maximum(p_cur, c_cur)
+                                deadline_ok = tl.maximum(p_nxt, c_nxt) < cur_ms
+                                if p_nxt >= cur_ms:
+                                    stopped = tl.full((), 1, tl.int32)
+                        if perm_ok & deadline_ok:
                             old = tl.load(id_of_slot_ptr + v)
                             if old >= 0:
                                 tl.store(slot_of_id_ptr + old, -1)
@@ -556,8 +630,10 @@ def _learned_ensure_hybrid_kernel(
                             out = tl.where((q == miss_q) & miss, v, out)
                             admitted_mask = admitted_mask | (pick_rank == i)
                             num_gpu_miss += 1
+                            rem_u -= 1
+                            rem_r -= miss_rows
                             key = tl.where(c == v, 0x7FFFFFFFFFFFFFFF, key)
-                        elif (scratch_used < scratch_slots) & (miss_rows >= scratch_min_rows):
+                        elif scratch_ok & deadline_ok:
                             s_dst = num_cached + scratch_used
                             tl.store(dst_ptr + num_gpu_miss, s_dst)
                             tl.store(src_ptr + num_gpu_miss, miss_q - id_base)
@@ -565,46 +641,90 @@ def _learned_ensure_hybrid_kernel(
                             admitted_mask = admitted_mask | (pick_rank == i)
                             num_gpu_miss += 1
                             scratch_used += 1
-                        elif can_stop_early:
+                            rem_u -= 1
+                            rem_r -= miss_rows
+                        elif (not AUTO_SPLIT) and can_stop_early:
                             stopped = tl.full((), 1, tl.int32)
                 tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
                 tl.debug_barrier()
             else:
                 umax = tl.full([BLOCK_C], USAGE_MAX, u0.dtype)
                 u = tl.where(evictable, u0, umax)
-                for i in tl.range(max_fetch):
-                    if i < num_cand:
+                stopped = tl.full((), 0, tl.int32)
+                for i in tl.range(loop_iters):
+                    if (i < num_cand) & (num_gpu_miss < eff_fetch) & (stopped == 0):
+                        min_u = tl.min(u, axis=0)
+                        has_victim = min_u < USAGE_MAX
                         v = tl.argmin(u, axis=0).to(tl.int32)
                         miss_q = tl.sum(tl.where(pick_rank == i, q, 0))
-                        old = tl.load(id_of_slot_ptr + v)
-                        if old >= 0:
-                            tl.store(slot_of_id_ptr + old, -1)
-                        tl.store(id_of_slot_ptr + v, miss_q)
-                        tl.store(slot_of_id_ptr + miss_q, v)
-                        tl.store(usage_ptr + v, step)
-                        tl.store(dst_ptr + num_gpu_miss, v)
-                        tl.store(src_ptr + num_gpu_miss, miss_q - id_base)
-                        out = tl.where((q == miss_q) & miss, v, out)
-                        admitted_mask = admitted_mask | (pick_rank == i)
-                        num_gpu_miss += 1
-                        u = tl.where(c == v, umax, u)
+                        miss_rows = tl.sum(tl.where(pick_rank == i, row_cnt, 0))
+                        perm_ok = has_victim
+                        scratch_ok = (~perm_ok) & (scratch_used < scratch_slots) & (miss_rows >= scratch_min_rows)
+                        deadline_ok = tl.full((), True, tl.int1)
+                        if AUTO_SPLIT:
+                            if perm_ok | scratch_ok:
+                                f_cur = tl.minimum(num_gpu_miss, auto_max_f)
+                                f_nxt = tl.minimum(num_gpu_miss + 1, auto_max_f)
+                                u_cur = tl.minimum(tl.maximum(rem_u, 0), auto_max_u)
+                                r_cur = tl.minimum(tl.maximum(rem_r, 0), auto_max_r)
+                                u_nxt = tl.minimum(tl.maximum(rem_u - 1, 0), auto_max_u)
+                                r_nxt = tl.minimum(tl.maximum(rem_r - miss_rows, 0), auto_max_r)
+                                p_cur = tl.load(p_lut_ptr + f_cur)
+                                p_nxt = tl.load(p_lut_ptr + f_nxt)
+                                c_cur = tl.load(c_lut_ptr + u_cur * c_stride_u + r_cur)
+                                c_nxt = tl.load(c_lut_ptr + u_nxt * c_stride_u + r_nxt)
+                                cur_ms = tl.maximum(p_cur, c_cur)
+                                deadline_ok = tl.maximum(p_nxt, c_nxt) < cur_ms
+                                if p_nxt >= cur_ms:
+                                    stopped = tl.full((), 1, tl.int32)
+                        if perm_ok & deadline_ok:
+                            old = tl.load(id_of_slot_ptr + v)
+                            if old >= 0:
+                                tl.store(slot_of_id_ptr + old, -1)
+                            tl.store(id_of_slot_ptr + v, miss_q)
+                            tl.store(slot_of_id_ptr + miss_q, v)
+                            tl.store(usage_ptr + v, step)
+                            tl.store(dst_ptr + num_gpu_miss, v)
+                            tl.store(src_ptr + num_gpu_miss, miss_q - id_base)
+                            out = tl.where((q == miss_q) & miss, v, out)
+                            admitted_mask = admitted_mask | (pick_rank == i)
+                            num_gpu_miss += 1
+                            rem_u -= 1
+                            rem_r -= miss_rows
+                            u = tl.where(c == v, umax, u)
+                        elif scratch_ok & deadline_ok:
+                            s_dst = num_cached + scratch_used
+                            tl.store(dst_ptr + num_gpu_miss, s_dst)
+                            tl.store(src_ptr + num_gpu_miss, miss_q - id_base)
+                            out = tl.where((q == miss_q) & miss, s_dst, out)
+                            admitted_mask = admitted_mask | (pick_rank == i)
+                            num_gpu_miss += 1
+                            scratch_used += 1
+                            rem_u -= 1
+                            rem_r -= miss_rows
 
     tl.store(num_copy_ptr, num_gpu_miss.to(tl.int64))
     gpu_miss = miss & (tl.sum(((q[:, None] == q[None, :]) & admitted_mask[None, :]).to(tl.int32), axis=1) > 0)
-    is_cpu_route = miss & ~gpu_miss
-    tl.store(cpu_ids_ptr + k, tl.where(is_cpu_route, q - id_base, -1), mask=kmask)
-    tl.store(gpu_w_ptr + k, tl.where(is_cpu_route, 0.0, w), mask=kmask)
-    tl.store(out_ptr + k, tl.where(is_cpu_route, 0 if CLAMP else -1, out), mask=kmask)
+    is_cpu_route = (miss & active_k) & ~gpu_miss
+    if AUTO_SPLIT:
+        zero_gpu = is_cpu_route | (~active_k)
+    else:
+        zero_gpu = is_cpu_route | ((miss & ~active_k) & ~gpu_miss) | (~valid_q)
+    tl.store(cpu_ids_ptr + k, tl.where(is_cpu_route, q_raw, -1), mask=kmask)
+    tl.store(gpu_w_ptr + k, tl.where(zero_gpu, 0.0, w), mask=kmask)
+    tl.store(out_ptr + k, tl.where(zero_gpu, 0 if CLAMP else -1, out), mask=kmask)
 
 
 def learned_ensure_hybrid(
     cache, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, rule: LearnedEvict,
-    max_fetch: int = 2, clamp: bool = True,
+    max_fetch: int = 2, clamp: bool = True, fetch_cap: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """3-way learned-hybrid ensure: O(1) victim queue, row-aware priority, and non-evicting fetch_scratch."""
+    """3-way learned-hybrid ensure: O(1) victim queue, row-aware priority, non-evicting fetch_scratch,
+    and opt-in auto-calibrated deadline-aware CPU/PCIe split."""
     query = expert_ids.view(-1)
     w_flat = weights.contiguous().view(-1)
     k = query.numel()
+    top_k = int(expert_ids.shape[-1]) if expert_ids.ndim >= 2 else max(1, int(k))
     id_of_slot, usage = cache.pool_state(layer_id)
     total_slots = int(id_of_slot.numel())
     use_q = bool(rule.use_victim_queue and rule.victim_slots is not None and rule._pool_of_layer is not None)
@@ -615,8 +735,58 @@ def learned_ensure_hybrid(
     else:
         scratch_slots = min(max(0, int(rule.scratch_slots)), max(0, total_slots - 16))
         num_cached = total_slots - scratch_slots
-    if rule.max_fetch_override > 0:
-        max_fetch = int(rule.max_fetch_override)
+
+    table = None
+    if rule.auto_split_tables is not None and layer_id < len(rule.auto_split_tables):
+        table = rule.auto_split_tables[layer_id]
+    use_auto = table is not None
+    if use_auto:
+        # Explicit cap 0 is always hard-off; otherwise honor max_fetch_override, CLI-auto, or explicit max_fetch.
+        if max_fetch <= 0:
+            eff_max_fetch = 0
+        elif rule.max_fetch_override > 0:
+            eff_max_fetch = int(rule.max_fetch_override)
+        elif rule.hybrid_cli_auto or getattr(cache, "hybrid_fetch_fraction", None) is not None:
+            eff_max_fetch = int(table.max_f)
+        else:
+            eff_max_fetch = int(max_fetch)
+        # Apply physical bounds LAST.
+        plan_cap = int(cache.src_indices.numel())
+        pool_cap = num_cached + scratch_slots
+        eff_max_fetch = min(eff_max_fetch, int(table.max_f), plan_cap, pool_cap, int(cache.num_experts), k)
+        if fetch_cap is not None:
+            eff_max_fetch = min(eff_max_fetch, int(fetch_cap))
+        eff_max_fetch = max(0, eff_max_fetch)
+        p_lut = table.p_ns
+        c_lut = table.c_ns
+        auto_max_f = int(table.max_f)
+        auto_max_u = int(table.max_u)
+        auto_max_r = int(table.max_r)
+        c_stride_u = int(c_lut.stride(0))
+    else:
+        if max_fetch <= 0:
+            eff_max_fetch = 0
+        elif rule.max_fetch_override > 0:
+            eff_max_fetch = int(rule.max_fetch_override)
+        else:
+            eff_max_fetch = int(max_fetch)
+        if fetch_cap is not None:
+            eff_max_fetch = min(eff_max_fetch, int(fetch_cap))
+        eff_max_fetch = max(0, eff_max_fetch)
+        p_lut = rule.valid
+        c_lut = rule.valid
+        auto_max_f = 0
+        auto_max_u = 0
+        auto_max_r = 0
+        c_stride_u = 1
+
+    has_active_rows = (
+        use_auto
+        and rule.active_rows is not None
+        and (rule.verify_rows <= 0 or (expert_ids.ndim >= 2 and int(expert_ids.shape[0]) == int(rule.verify_rows)))
+    )
+    active_rows_ptr = rule.active_rows if has_active_rows else cache.step
+
     assert query.dtype == torch.int32 and query.is_contiguous()
     gpu_w = torch.empty_like(w_flat)
     cpu_ids = torch.empty_like(query)
@@ -638,12 +808,15 @@ def learned_ensure_hybrid(
         query, gpu_w, cpu_ids, cache.src_indices, cache.evict_slots, cache.num_indices,
         rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
         v_slots, v_scores, v_cursor,
+        p_lut, c_lut, active_rows_ptr,
         k, num_cached, layer_id * cache.num_experts, layer_id, int(layer_id >= rule.start_layer),
-        cache.num_experts, rule.keep.shape[0], int(max_fetch), q_len, float(rule.admit_margin),
+        cache.num_experts, rule.keep.shape[0], int(eff_max_fetch), q_len, float(rule.admit_margin),
         float(rule.row_weight), int(scratch_slots), int(rule.scratch_min_rows), float(rule.fetch_frac),
+        int(top_k), auto_max_f, auto_max_u, auto_max_r, c_stride_u,
         BLOCK_K=max(2, triton.next_power_of_2(k)), BLOCK_C=block_c, SLOT_BITS=slot_bits,
         USAGE_MAX=torch.iinfo(torch.int64).max,
         USE_QUEUE=use_q, ADMIT_GATE=bool(rule.admit_gate), CLAMP=bool(clamp),
+        AUTO_SPLIT=use_auto, HAS_ACTIVE_ROWS=has_active_rows,
         num_warps=4 if use_q else (8 if block_c >= 2048 else 4),
     )
     return expert_ids, gpu_w.view_as(weights), cpu_ids.view_as(expert_ids)

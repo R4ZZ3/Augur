@@ -106,7 +106,75 @@ float dot_fp8_block_avx512f(const uint8_t* w, const float* xe, const float* xo, 
   if (k0 < K) acc += fp8_block_tail(w, x, k0, K, e4m3) * bf16_to_f32(s[b]);
   return acc;
 }
+CPU_MOE_TARGET("avx512f,avx2,fma,f16c")
+void dot2_fp8_block_avx512f(const uint8_t* wa, const bf16_t* sa, const uint8_t* wb,
+                            const bf16_t* sb, const float* xe, const float* xo, const bf16_t* x,
+                            int K, const float* e4m3, float& out_a, float& out_b) {
+  const __m256i keep = _mm256_set1_epi16((short)0xBF80);
+  __m512 tot_a = _mm512_setzero_ps();
+  __m512 tot_b = _mm512_setzero_ps();
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(wa + k0) + PF_AHEAD, _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(wb + k0) + PF_AHEAD, _MM_HINT_T0);
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+    __m512 b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+    for (int j = 0; j < FP8_BLK; j += 64) {
+      const float* pe = xe + (k0 + j) / 2;
+      const float* po = xo + (k0 + j) / 2;
+      const __m512 xe0 = _mm512_loadu_ps(pe);
+      const __m512 xo0 = _mm512_loadu_ps(po);
+      const __m512 xe1 = _mm512_loadu_ps(pe + 16);
+      const __m512 xo1 = _mm512_loadu_ps(po + 16);
+
+      const __m256i va0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wa + k0 + j));
+      const __m256i va1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wa + k0 + j + 32));
+      const __m256i oa0 = _mm256_and_si256(_mm256_srai_epi16(va0, 1), keep);
+      const __m256i ea0 = _mm256_and_si256(_mm256_srai_epi16(_mm256_slli_epi16(va0, 8), 1), keep);
+      const __m256i oa1 = _mm256_and_si256(_mm256_srai_epi16(va1, 1), keep);
+      const __m256i ea1 = _mm256_and_si256(_mm256_srai_epi16(_mm256_slli_epi16(va1, 8), 1), keep);
+      a0 = _mm512_fmadd_ps(_mm512_cvtph_ps(ea0), xe0, a0);
+      a1 = _mm512_fmadd_ps(_mm512_cvtph_ps(oa0), xo0, a1);
+      a2 = _mm512_fmadd_ps(_mm512_cvtph_ps(ea1), xe1, a2);
+      a3 = _mm512_fmadd_ps(_mm512_cvtph_ps(oa1), xo1, a3);
+
+      const __m256i vb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + k0 + j));
+      const __m256i vb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + k0 + j + 32));
+      const __m256i ob0 = _mm256_and_si256(_mm256_srai_epi16(vb0, 1), keep);
+      const __m256i eb0 = _mm256_and_si256(_mm256_srai_epi16(_mm256_slli_epi16(vb0, 8), 1), keep);
+      const __m256i ob1 = _mm256_and_si256(_mm256_srai_epi16(vb1, 1), keep);
+      const __m256i eb1 = _mm256_and_si256(_mm256_srai_epi16(_mm256_slli_epi16(vb1, 8), 1), keep);
+      b0 = _mm512_fmadd_ps(_mm512_cvtph_ps(eb0), xe0, b0);
+      b1 = _mm512_fmadd_ps(_mm512_cvtph_ps(ob0), xo0, b1);
+      b2 = _mm512_fmadd_ps(_mm512_cvtph_ps(eb1), xe1, b2);
+      b3 = _mm512_fmadd_ps(_mm512_cvtph_ps(ob1), xo1, b3);
+    }
+    const __m512 ba = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+    const __m512 bb = _mm512_add_ps(_mm512_add_ps(b0, b1), _mm512_add_ps(b2, b3));
+    tot_a = _mm512_fmadd_ps(ba, _mm512_set1_ps(bf16_to_f32(sa[b]) * 256.0f), tot_a);
+    tot_b = _mm512_fmadd_ps(bb, _mm512_set1_ps(bf16_to_f32(sb[b]) * 256.0f), tot_b);
+  }
+  out_a = _mm512_reduce_add_ps(tot_a);
+  out_b = _mm512_reduce_add_ps(tot_b);
+  if (k0 < K) {
+    out_a += fp8_block_tail(wa, x, k0, K, e4m3) * bf16_to_f32(sa[b]);
+    out_b += fp8_block_tail(wb, x, k0, K, e4m3) * bf16_to_f32(sb[b]);
+  }
+}
 #endif  // CPU_MOE_X86
+
+using fp8_block_dot2_fn = void (*)(const uint8_t*, const bf16_t*, const uint8_t*, const bf16_t*,
+                                   const float*, const float*, const bf16_t*, int, const float*,
+                                   float&, float&);
+
+fp8_block_dot2_fn select_fp8_block_dot2() {
+#if CPU_MOE_X86
+  if (pick_isa() >= ISA_AVX512) return dot2_fp8_block_avx512f;
+#endif
+  return nullptr;
+}
 
 fp8_block_dot_fn select_fp8_block_dot() {
   const IsaTier t = pick_isa();
@@ -121,7 +189,8 @@ fp8_block_dot_fn select_fp8_block_dot() {
 
 class Fp8BlockFormat final : public MoeFormat {
  public:
-  Fp8BlockFormat(const MoeParams& p, const FormatArgs& a) : MoeFormat(p), dot_(select_fp8_block_dot()) {
+  Fp8BlockFormat(const MoeParams& p, const FormatArgs& a)
+      : MoeFormat(p), dot_(select_fp8_block_dot()), dot2_(select_fp8_block_dot2()) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     down_ = a.bank("down");
@@ -157,6 +226,22 @@ class Fp8BlockFormat final : public MoeFormat {
     const bf16_t* scale = static_cast<const bf16_t*>(tbl_at(gu_scale_, layer));
     const float* xe = xe_.data() + (size_t)tok * (H / 2);
     const float* xo = xo_.data() + (size_t)tok * (H / 2);
+    if (dot2_ != nullptr && p.act == ACT_SILU) {
+      const size_t base_row = (size_t)e * (2 * I);
+      const size_t sb_per_e = (size_t)((2 * I + FP8_BLK - 1) / FP8_BLK);
+      for (int i = i0; i < i1; ++i) {
+        const uint8_t* wg = packed + (base_row + i) * (size_t)H;
+        const uint8_t* wu = packed + (base_row + I + i) * (size_t)H;
+        const bf16_t* sg = scale + ((size_t)e * sb_per_e + i / FP8_BLK) * (size_t)gu_scale_stride_;
+        const bf16_t* su = scale + ((size_t)e * sb_per_e + (I + i) / FP8_BLK) * (size_t)gu_scale_stride_;
+        float gate = 0.0f, up = 0.0f;
+        dot2_(wg, sg, wu, su, xe, xo, x, H, e4m3_lut_, gate, up);
+        gate *= w_in;
+        up *= w_in;
+        g[i] = f32_to_bf16((gate / (1.0f + std::exp(-gate))) * up);
+      }
+      return;
+    }
     gated_rows(p, i0, i1, w_in, g, [&](int row) {
       const uint8_t* w = packed + ((size_t)e * (2 * I) + row) * (size_t)H;
       const bf16_t* sc = scale + ((size_t)e * ((2 * I + FP8_BLK - 1) / FP8_BLK) + row / FP8_BLK) *
@@ -169,12 +254,41 @@ class Fp8BlockFormat final : public MoeFormat {
     const int H = p.H, I = p.I;
     const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(down_, layer));
     const bf16_t* scale = static_cast<const bf16_t*>(tbl_at(dn_scale_, layer));
+    const size_t sb_per_e = (size_t)((H + FP8_BLK - 1) / FP8_BLK);
+    if (dot2_ != nullptr) {
+      int h = h0;
+      for (; h + 1 < h1; h += 2) {
+        const size_t sb0 = (size_t)(h / FP8_BLK);
+        const size_t sb1 = (size_t)((h + 1) / FP8_BLK);
+        for (int j = 0; j < n; ++j) {
+          const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
+          const uint8_t* w0 = packed + (e * H + h) * (size_t)I;
+          const uint8_t* w1 = w0 + (size_t)I;
+          const bf16_t* sc0 = scale + (e * sb_per_e + sb0) * (size_t)dn_scale_stride_;
+          const bf16_t* sc1 = scale + (e * sb_per_e + sb1) * (size_t)dn_scale_stride_;
+          float v0 = 0.0f, v1 = 0.0f;
+          dot2_(w0, sc0, w1, sc1, ge_.data() + r * (I / 2), go_.data() + r * (I / 2), routes[j].g, I,
+                e4m3_lut_, v0, v1);
+          out[j * kRowBlock + h - h0] = v0;
+          out[j * kRowBlock + h + 1 - h0] = v1;
+        }
+      }
+      for (; h < h1; ++h) {
+        for (int j = 0; j < n; ++j) {
+          const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
+          const uint8_t* w = packed + (e * H + h) * (size_t)I;
+          const bf16_t* sc = scale + (e * sb_per_e + h / FP8_BLK) * (size_t)dn_scale_stride_;
+          out[j * kRowBlock + h - h0] =
+              dot_(w, ge_.data() + r * (I / 2), go_.data() + r * (I / 2), routes[j].g, sc, I, e4m3_lut_);
+        }
+      }
+      return;
+    }
     for (int h = h0; h < h1; ++h) {
       for (int j = 0; j < n; ++j) {
         const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
         const uint8_t* w = packed + (e * H + h) * (size_t)I;
-        const bf16_t* sc = scale + (e * ((H + FP8_BLK - 1) / FP8_BLK) + h / FP8_BLK) *
-                                       (size_t)dn_scale_stride_;
+        const bf16_t* sc = scale + (e * sb_per_e + h / FP8_BLK) * (size_t)dn_scale_stride_;
         out[j * kRowBlock + h - h0] =
             dot_(w, ge_.data() + r * (I / 2), go_.data() + r * (I / 2), routes[j].g, sc, I, e4m3_lut_);
       }
@@ -183,6 +297,7 @@ class Fp8BlockFormat final : public MoeFormat {
 
  private:
   fp8_block_dot_fn dot_;
+  fp8_block_dot2_fn dot2_;
   // e4m3 rows [E,2I,H] and [E,H,I] with one bf16 scale per 128x128 block.
   const uint64_t* gate_up_ = nullptr;
   const uint64_t* gu_scale_ = nullptr;

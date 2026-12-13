@@ -104,8 +104,9 @@ def ensure_experts_hybrid(
 
         gpu_slots, gpu_w, cpu_ids = learned_ensure_hybrid(
             cache, layer_id, expert_ids, weights, rule,
-            max_fetch=min(max_fetch, cache.num_experts if fetch_cap is None else fetch_cap),
+            max_fetch=max_fetch,
             clamp=clamp,
+            fetch_cap=cache.num_experts if fetch_cap is None else fetch_cap,
         )
         return HybridRoutes(gpu_slots, gpu_w, cpu_ids)
     # Q16 fixed point: the kernel caps in integers.

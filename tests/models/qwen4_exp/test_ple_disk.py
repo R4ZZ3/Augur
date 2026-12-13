@@ -167,6 +167,30 @@ def test_store_stages_bitwise_rows(tmp_path):
     store.flush(flag.data_ptr())
     assert int(flag[0]) == 1, "empty flush must still signal"
 
+    # hot-row RAM cache on PleStore must stay bitwise identical and avoid repeat disk reads
+    args2 = parse_config(toy_hf_config()).qwen4_args
+    m2, s2, o2 = hash_constants(args2)
+    cached = _row_store.PleStore(
+        paths=[str(tmp_path / "ple-table.bin")],
+        extent_file=[0],
+        extent_base=[0],
+        rows_per_extent=int(o2[-1] + s2[-1]),
+        row_bytes=args2.ngram_head_dim,
+        row_stride=args2.ngram_head_dim,
+        multipliers=m2.tolist(),
+        head_vocab_sizes=s2.tolist(),
+        head_offsets=o2.tolist(),
+        eos_token_id=EOS,
+        use_io_uring=False,
+        cache_mb=1,
+    )
+    first = _fill(cached, args2, (EOS, EOS), seq)
+    assert torch.equal(first, whole), "cached PleStore cold pass vs oracle"
+    reads_after_cold = cached.disk_reads
+    second = _fill(cached, args2, (EOS, EOS), seq)
+    assert torch.equal(second, whole), "cached PleStore warm pass vs oracle"
+    assert cached.disk_reads == reads_after_cold and cached.cache_hits > 0
+
 
 def test_layouts_readers_and_errors(tmp_path):
     # 4 extents in 2 files, out of order, unaligned junk between; the last extent ends at EOF

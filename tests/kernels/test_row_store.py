@@ -85,3 +85,49 @@ def test_geometry_and_bounds_are_checked_up_front(tmp_path):
     with pytest.raises(RuntimeError, match="exceeds a page"):
         _row_store.RowStore(paths=[str(path)], extent_file=[0], extent_base=[0], rows_per_extent=1,
                             row_bytes=4097, row_stride=4097, use_io_uring=False)
+
+
+def test_hot_row_ram_cache_is_bitwise_and_avoids_disk_reads(tmp_path):
+    per_extent = 512
+    table = _table(2 * per_extent, seed=11)
+    f0 = tmp_path / "c0.bin"
+    f1 = tmp_path / "c1.bin"
+    f0.write_bytes(table[:per_extent].numpy().tobytes())
+    f1.write_bytes(table[per_extent:].numpy().tobytes())
+    store = _row_store.RowStore(
+        paths=[str(f0), str(f1)],
+        extent_file=[0, 1],
+        extent_base=[0, 0],
+        rows_per_extent=per_extent,
+        row_bytes=ROW_BYTES,
+        row_stride=ROW_BYTES,
+        use_io_uring=False,
+        cache_mb=1,
+    )
+    assert store.cache_capacity_rows > 0
+    assert "ram-cache" in store.io_backend()
+
+    # First pass misses cache and populates every row (with same-fill dedup on row 7).
+    ids1 = torch.tensor([0, 7, 511, 512, 7, 1023, 42], dtype=torch.int64)
+    assert torch.equal(_stage(store, ids1), table[ids1])
+    assert store.cache_hits == 0
+    assert store.cache_misses == ids1.numel()
+    assert store.disk_reads == 6  # row 7 deduped into 1 disk read
+
+    # Second pass with the exact same rows must hit 100% RAM cache with zero new disk reads.
+    reads_before = store.disk_reads
+    assert torch.equal(_stage(store, ids1), table[ids1])
+    assert store.disk_reads == reads_before
+    assert store.cache_hits == ids1.numel()
+
+    # Larger sweep exercising cache eviction & refill must stay 100% bitwise exact.
+    gen = torch.Generator().manual_seed(99)
+    many = torch.randint(0, 2 * per_extent, (4000,), dtype=torch.int64, generator=gen)
+    assert torch.equal(_stage(store, many), table[many])
+    assert store.cache_hits > 0
+
+    # clear_cache resets counters and forces fresh disk reads while preserving exactness.
+    store.clear_cache()
+    assert store.cache_hits == 0 and store.cache_misses == 0 and store.disk_reads == 0
+    assert torch.equal(_stage(store, ids1[:3]), table[ids1[:3]])
+    assert store.disk_reads == 3
