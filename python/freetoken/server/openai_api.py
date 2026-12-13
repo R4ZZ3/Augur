@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -46,6 +49,153 @@ from .generation import (
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
 _ACCEPTED_EFFORTS = (*KNOWN_REASONING_EFFORTS, "off")
+_SESSION_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._:/-]")
+_SSE_KEEPALIVE_FRAME = b": keep-alive\n\n"
+
+
+def _sse_keepalive_interval() -> float:
+    raw = os.environ.get("FREETOKEN_SSE_KEEPALIVE_S", "5.0").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return 5.0
+
+
+def _sanitize_session_id(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = _SESSION_ID_UNSAFE_RE.sub("", raw.strip())[:128]
+    return cleaned or None
+
+
+def _extract_session_id(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    return _sanitize_session_id(headers.get("x-session-id"))
+
+
+def _state_moe_slots(state: Any) -> int:
+    last = getattr(state, "last_rebuild", None) or {}
+    if last.get("moe_cache_size") is not None:
+        return int(last["moe_cache_size"])
+    pools = getattr(state, "cache_pools", None) or {}
+    if pools.get("moe_cache_size"):
+        return int(pools["moe_cache_size"])
+    config = getattr(state, "config", None)
+    if config is None:
+        return 0
+    try:
+        from .model_meta import moe_cache_size as configured_moe_cache_size
+
+        return int(configured_moe_cache_size(config) or 0)
+    except Exception:
+        val = getattr(config, "moe_cache_size", 0)
+        return int(val) if isinstance(val, int) and val > 0 else 0
+
+
+def _state_kv_used_pct(state: Any) -> float:
+    stats = getattr(state, "stats", None)
+    if stats is None:
+        return 0.0
+    total = int(getattr(stats, "kv_total_pages", 0) or 0)
+    used = int(getattr(stats, "kv_used_pages", 0) or 0)
+    if total <= 0:
+        return 0.0
+    return round(100.0 * used / total, 2)
+
+
+def _augur_start_headers(state: Any, request: Request | None) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "x-augur-kv-used-pct": f"{_state_kv_used_pct(state):.2f}",
+        "x-augur-moe-slots": str(_state_moe_slots(state)),
+    }
+    session_id = _extract_session_id(request)
+    if session_id is not None:
+        headers["x-augur-session-id"] = session_id
+    return headers
+
+
+def _build_augur_telemetry(
+    state: Any,
+    timings: dict[str, Any] | None,
+    prompt_tokens: int,
+    cached_tokens: int,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    config = getattr(state, "config", None) if state is not None else None
+    cache_report = bool(getattr(config, "enable_cache_report", False))
+    timings_report = bool(getattr(config, "enable_timings_report", False))
+
+    cache_hit_ratio: float | None = None
+    prefill_ms: float | None = None
+    decode_tps: float | None = None
+    spec_accept_rate: float | None = None
+    kv_used_pct = _state_kv_used_pct(state)
+    moe_dc: float | None = None
+
+    if cache_report:
+        cache_hit_ratio = 0.0
+        if timings is not None:
+            t_cache = int(timings.get("cache_n", 0) or 0)
+            t_prompt = int(timings.get("prompt_n", 0) or 0)
+            total_prompt = t_cache + t_prompt
+            if total_prompt > 0:
+                cache_hit_ratio = round(max(0.0, min(1.0, t_cache / total_prompt)), 4)
+            elif prompt_tokens > 0:
+                cache_hit_ratio = round(max(0.0, min(1.0, cached_tokens / prompt_tokens)), 4)
+        elif prompt_tokens > 0:
+            cache_hit_ratio = round(max(0.0, min(1.0, cached_tokens / prompt_tokens)), 4)
+
+    if timings is not None:
+        if timings.get("kv_used_pct") is not None:
+            kv_used_pct = round(float(timings["kv_used_pct"]), 2)
+        if timings_report:
+            prefill_ms = round(float(timings.get("prompt_ms", 0.0) or 0.0), 2)
+            predicted_n = int(timings.get("predicted_n", 0) or 0)
+            predicted_ms = float(timings.get("predicted_ms", 0.0) or 0.0)
+            gen_steps = max(predicted_n - 1, 0)
+            decode_tps = round(1e3 * gen_steps / predicted_ms, 2) if (predicted_ms > 0.0 and gen_steps > 0) else 0.0
+            draft_n = int(timings.get("draft_n", 0) or 0)
+            if draft_n > 0:
+                draft_acc = int(timings.get("draft_n_accepted", 0) or 0)
+                spec_accept_rate = round(max(0.0, min(1.0, draft_acc / draft_n)), 4)
+            if timings.get("moe_demand_copies_per_step") is not None:
+                moe_dc = round(float(timings["moe_demand_copies_per_step"]), 3)
+
+    telemetry: dict[str, Any] = {
+        "cache_hit_ratio": cache_hit_ratio,
+        "prefill_ms": prefill_ms,
+        "decode_tps": decode_tps,
+        "spec_accept_rate": spec_accept_rate,
+        "kv_used_pct": kv_used_pct,
+        "moe_demand_copies_per_step": moe_dc,
+        "moe_slots": _state_moe_slots(state),
+    }
+    if session_id is not None:
+        telemetry["session_id"] = session_id
+    return telemetry
+
+
+def _augur_response_headers(
+    start_headers: dict[str, str],
+    telemetry: dict[str, Any],
+) -> dict[str, str]:
+    headers = dict(start_headers)
+    headers["x-augur-kv-used-pct"] = f"{telemetry['kv_used_pct']:.2f}"
+    if telemetry.get("cache_hit_ratio") is not None:
+        headers["x-augur-cache-hit-ratio"] = f"{telemetry['cache_hit_ratio']:.4f}"
+    if telemetry.get("prefill_ms") is not None:
+        headers["x-augur-prefill-ms"] = f"{telemetry['prefill_ms']:.2f}"
+    if telemetry.get("decode_tps") is not None:
+        headers["x-augur-decode-tps"] = f"{telemetry['decode_tps']:.2f}"
+    if telemetry.get("spec_accept_rate") is not None:
+        headers["x-augur-spec-accept-rate"] = f"{telemetry['spec_accept_rate']:.4f}"
+    if telemetry.get("moe_demand_copies_per_step") is not None:
+        headers["x-augur-moe-demand-copies-per-step"] = f"{telemetry['moe_demand_copies_per_step']:.3f}"
+    return headers
 
 
 def _thinking_type(req: Any) -> str | None:
@@ -219,11 +369,19 @@ async def handle_chat_completion(
     except GenerationError as exc:
         return create_error_response(str(exc), code=exc.code)
 
+    session_id = _extract_session_id(request)
+    start_headers = _augur_start_headers(state, request)
+
     if req.stream:
-        chunks = stream_chat_completion_chunks(uid, req, state, spec)
+        chunks = stream_chat_completion_chunks(uid, req, state, spec, session_id=session_id)
         if request is not None:
             chunks = state.stream_with_cancellation(chunks, request, uid)
-        return StreamingResponse(chunks, media_type="text/event-stream")
+        stream_headers = {
+            **start_headers,
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        return StreamingResponse(chunks, media_type="text/event-stream", headers=stream_headers)
 
     try:
         result = await generate_full(uid, spec, state, source="/v1/chat/completions")
@@ -235,6 +393,13 @@ async def handle_chat_completion(
     if result.tool_calls:
         message["tool_calls"] = _tool_calls_to_openai(result.tool_calls)
 
+    telemetry = _build_augur_telemetry(
+        state,
+        result.timings,
+        result.prompt_tokens,
+        result.cached_tokens,
+        session_id=session_id,
+    )
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
         "object": "chat.completion",
@@ -252,9 +417,15 @@ async def handle_chat_completion(
             result.completion_tokens,
             _reported_cached(state, result.cached_tokens),
         ),
+        "augur_telemetry": telemetry,
     }
     if (timings := timings_block(state, result.timings)) is not None:
         response["timings"] = timings
+    if request is not None:
+        return JSONResponse(
+            content=response,
+            headers=_augur_response_headers(start_headers, telemetry),
+        )
     return response
 
 
@@ -263,6 +434,8 @@ async def stream_chat_completion_chunks(
     req: ChatCompletionRequest,
     state: Any,
     spec: GenSpec | None = None,
+    *,
+    session_id: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Format generate_events() into the OpenAI chat.completion.chunk SSE stream."""
     if spec is None:
@@ -280,6 +453,7 @@ async def stream_chat_completion_chunks(
     # for one, otherwise the finish chunk
     include_usage = bool(req.stream_options and req.stream_options.include_usage)
     continuous_usage = include_usage and bool(req.stream_options.continuous_usage_stats)
+    keepalive_s = _sse_keepalive_interval()
     # the final usage chunk reads it too, so a stream cut by an error reports what it produced
     usage = GenUsage()
 
@@ -295,114 +469,143 @@ async def stream_chat_completion_chunks(
     tool_calls_sent = 0
     open_tool: dict[str, Any] | None = None
     events = generate_events(uid, spec, state, source="/v1/chat/completions", usage=usage)
-    while True:
-        try:
-            ev = await events.__anext__()
-        except StopAsyncIteration:
-            break
-        except GenerationError as exc:
-            # Request failed before producing output — emit an error chunk + [DONE] so the
-            # client gets a terminal signal instead of a stalled stream.
-            yield _sse(
-                {"error": {"message": str(exc), "type": _reply_error_type(exc.code), "code": exc.code}}
-            )
-            break
-        if isinstance(ev, ReasoningDelta):
-            yield emit(
-                _chat_chunk(
-                    req,
-                    uid,
-                    [{"delta": {"reasoning_content": ev.text}, "index": 0, "finish_reason": None}],
+    next_task: asyncio.Task[Any] | None = None
+    try:
+        while True:
+            try:
+                if keepalive_s > 0.0:
+                    next_task = asyncio.create_task(events.__anext__())
+                    while True:
+                        done_set, _ = await asyncio.wait({next_task}, timeout=keepalive_s)
+                        if next_task in done_set:
+                            ev = next_task.result()
+                            next_task = None
+                            break
+                        yield _SSE_KEEPALIVE_FRAME
+                else:
+                    ev = await events.__anext__()
+            except StopAsyncIteration:
+                next_task = None
+                break
+            except GenerationError as exc:
+                next_task = None
+                # Request failed before producing output — emit an error chunk + [DONE] so the
+                # client gets a terminal signal instead of a stalled stream.
+                yield _sse(
+                    {"error": {"message": str(exc), "type": _reply_error_type(exc.code), "code": exc.code}}
                 )
-            )
-        elif isinstance(ev, ContentDelta):
-            yield emit(
-                _chat_chunk(
-                    req,
-                    uid,
-                    [{"delta": {"content": ev.text}, "index": 0, "finish_reason": None}],
+                break
+            if isinstance(ev, ReasoningDelta):
+                yield emit(
+                    _chat_chunk(
+                        req,
+                        uid,
+                        [{"delta": {"reasoning_content": ev.text}, "index": 0, "finish_reason": None}],
+                    )
                 )
-            )
-        elif isinstance(ev, ToolCallStart):
-            open_tool = {
-                "index": tool_calls_sent,
-                "ordinal": ev.tool_index,
-                "sent": "",
-                "stable": ev.args_prefix_stable,
-            }
-            yield emit(
-                _chat_chunk(
-                    req, uid,
-                    [{
-                        "delta": {"tool_calls": [{
-                            "index": open_tool["index"],
-                            "id": _tool_call_id(ev.name, open_tool["index"]),
-                            "type": "function",
-                            "function": {"name": ev.name, "arguments": ""},
-                        }]},
-                        "index": 0, "finish_reason": None,
-                    }],
+            elif isinstance(ev, ContentDelta):
+                yield emit(
+                    _chat_chunk(
+                        req,
+                        uid,
+                        [{"delta": {"content": ev.text}, "index": 0, "finish_reason": None}],
+                    )
                 )
-            )
-        elif isinstance(ev, ToolCallArgsDelta):
-            # Clients concatenate argument fragments, so only prefix-stable
-            # fragments stream; otherwise the full arguments arrive at close.
-            if open_tool is not None and open_tool["stable"] and ev.fragment:
-                open_tool["sent"] += ev.fragment
+            elif isinstance(ev, ToolCallStart):
+                open_tool = {
+                    "index": tool_calls_sent,
+                    "ordinal": ev.tool_index,
+                    "sent": "",
+                    "stable": ev.args_prefix_stable,
+                }
                 yield emit(
                     _chat_chunk(
                         req, uid,
                         [{
                             "delta": {"tool_calls": [{
                                 "index": open_tool["index"],
-                                "function": {"arguments": ev.fragment},
+                                "id": _tool_call_id(ev.name, open_tool["index"]),
+                                "type": "function",
+                                "function": {"name": ev.name, "arguments": ""},
                             }]},
                             "index": 0, "finish_reason": None,
                         }],
                     )
                 )
-        elif isinstance(ev, ToolCallsDelta):
-            for call in ev.calls:
-                if open_tool is not None and open_tool["ordinal"] == call.tool_index:
-                    # Close of a ToolCallStart-opened call: send whatever of the
-                    # final (authoritative) arguments wasn't streamed yet.
-                    final = call.parameters or ""
-                    remainder = (
-                        final[len(open_tool["sent"]):]
-                        if final.startswith(open_tool["sent"])
-                        else final if not open_tool["sent"] else ""
-                    )
-                    if remainder:
-                        yield emit(
-                            _chat_chunk(
-                                req, uid,
-                                [{
-                                    "delta": {"tool_calls": [{
-                                        "index": open_tool["index"],
-                                        "function": {"arguments": remainder},
-                                    }]},
-                                    "index": 0, "finish_reason": None,
-                                }],
-                            )
-                        )
-                    open_tool = None
-                    tool_calls_sent += 1
-                    continue
-                # Standalone complete call (buffered fallback path).
-                for delta in _tool_call_deltas([call], start_index=tool_calls_sent):
+            elif isinstance(ev, ToolCallArgsDelta):
+                # Clients concatenate argument fragments, so only prefix-stable
+                # fragments stream; otherwise the full arguments arrive at close.
+                if open_tool is not None and open_tool["stable"] and ev.fragment:
+                    open_tool["sent"] += ev.fragment
                     yield emit(
                         _chat_chunk(
                             req, uid,
-                            [{"delta": {"tool_calls": [delta]}, "index": 0, "finish_reason": None}],
+                            [{
+                                "delta": {"tool_calls": [{
+                                    "index": open_tool["index"],
+                                    "function": {"arguments": ev.fragment},
+                                }]},
+                                "index": 0, "finish_reason": None,
+                            }],
                         )
                     )
-                tool_calls_sent += 1
-        elif isinstance(ev, GenDone):
-            timings = ev.timings
-            done = _chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": ev.finish_reason}])
-            if not include_usage and (t := timings_block(state, timings)) is not None:
-                done["timings"] = t
-            yield emit(done)
+            elif isinstance(ev, ToolCallsDelta):
+                for call in ev.calls:
+                    if open_tool is not None and open_tool["ordinal"] == call.tool_index:
+                        # Close of a ToolCallStart-opened call: send whatever of the
+                        # final (authoritative) arguments wasn't streamed yet.
+                        final = call.parameters or ""
+                        remainder = (
+                            final[len(open_tool["sent"]):]
+                            if final.startswith(open_tool["sent"])
+                            else final if not open_tool["sent"] else ""
+                        )
+                        if remainder:
+                            yield emit(
+                                _chat_chunk(
+                                    req, uid,
+                                    [{
+                                        "delta": {"tool_calls": [{
+                                            "index": open_tool["index"],
+                                            "function": {"arguments": remainder},
+                                        }]},
+                                        "index": 0, "finish_reason": None,
+                                    }],
+                                )
+                            )
+                        open_tool = None
+                        tool_calls_sent += 1
+                        continue
+                    # Standalone complete call (buffered fallback path).
+                    for delta in _tool_call_deltas([call], start_index=tool_calls_sent):
+                        yield emit(
+                            _chat_chunk(
+                                req, uid,
+                                [{"delta": {"tool_calls": [delta]}, "index": 0, "finish_reason": None}],
+                            )
+                        )
+                    tool_calls_sent += 1
+            elif isinstance(ev, GenDone):
+                timings = ev.timings
+                done = _chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": ev.finish_reason}])
+                if not include_usage:
+                    if (t := timings_block(state, timings)) is not None:
+                        done["timings"] = t
+                    done["augur_telemetry"] = _build_augur_telemetry(
+                        state,
+                        timings,
+                        ev.prompt_tokens,
+                        ev.cached_tokens,
+                        session_id=session_id,
+                    )
+                yield emit(done)
+    finally:
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, GenerationError):
+                await next_task
+        with contextlib.suppress(asyncio.CancelledError, GeneratorExit):
+            await events.aclose()
 
     if include_usage:
         final: dict[str, Any] = {
@@ -412,6 +615,13 @@ async def stream_chat_completion_chunks(
             "model": req.model,
             "choices": [],
             "usage": _reported_usage(state, usage),
+            "augur_telemetry": _build_augur_telemetry(
+                state,
+                timings,
+                usage.prompt_tokens,
+                usage.cached_tokens,
+                session_id=session_id,
+            ),
         }
         if (t := timings_block(state, timings)) is not None:
             final["timings"] = t

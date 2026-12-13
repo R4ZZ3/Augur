@@ -187,7 +187,23 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 emb.attach_table(ZeroTable(offsets[-1] + sizes[-1], args.ngram_head_dim))
             return 0
 
-        if engine_config.ple_backend == "disk":
+        resolved_ple_backend = engine_config.ple_backend
+        auto_cache_mb: int | None = None
+        row_source = None
+        if resolved_ple_backend in ("auto", "disk"):
+            from .ple_disk import DiskRowTable, resolve_ple_backend, resolve_row_source
+
+            row_source = resolve_row_source(engine_config.model_path)
+            ple_bytes = row_source.total_rows * row_source.row_bytes
+            resolved_ple_backend, resolved_cache_mb = resolve_ple_backend(
+                resolved_ple_backend,
+                engine_config.model_path,
+                ple_bytes,
+                resolved_files=row_source.paths,
+            )
+            auto_cache_mb = resolved_cache_mb
+
+        if resolved_ple_backend == "disk":
             from .ple_disk import DiskRowTable, resolve_row_source
 
             # one WAIT node per captured graph: the flag protocol supports a single consume
@@ -204,12 +220,13 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
             }
             rows = engine_config.decode_rows_per_req
             disk_table = DiskRowTable(
-                resolve_row_source(engine_config.model_path),
+                row_source if row_source is not None else resolve_row_source(engine_config.model_path),
                 constants,
                 # verify graphs stop at max_running_req requests, decode graphs at cuda_graph_max_bs
                 max_graph_rows=engine_config.max_running_req * rows if rows > 1 else max(256, engine_config.cuda_graph_max_bs or 0),
                 # an eager decode or verify step stages max_running_req * rows tokens, which can exceed a prefill chunk
                 max_eager_tokens=max(engine_config.max_extend_tokens, engine_config.max_running_req * rows),
+                cache_mb=auto_cache_mb,
             )
             self._ple_table = disk_table
             for ple in ple_layers:

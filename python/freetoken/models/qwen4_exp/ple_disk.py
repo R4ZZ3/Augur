@@ -5,11 +5,13 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Sequence
 
 import safetensors
@@ -32,8 +34,175 @@ from .weight import (
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
 _CACHE_MB_ENV = "FREETOKEN_PLE_CACHE_MB"  # optional hot-row RAM cache in MiB (0 = off)
+_OS_HEADROOM_BYTES = 8 * (1 << 30)  # reserve >=8 GiB unpinned RAM for OS + runtime
+_EMBED_OVERHEAD_BYTES = 1 * (1 << 30)  # untied token embeddings on host
+_DENSE_GPU_BYTES = 4 * (1 << 30)  # dense attention/LM-head weights resident on GPU
+_NVFP4_EXPERT_THRESHOLD_BYTES = 25 * (1 << 30)  # distinguish NVFP4 (~18 GiB) vs FP8 (~33 GiB) experts
 
 logger = init_logger(__name__)
+
+
+def query_host_ram_bytes() -> tuple[int, int]:
+    """Return (total_ram_bytes, avail_ram_bytes) cross-platform without external deps."""
+    if sys.platform == "win32":
+        try:
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MemStatusEx(dwLength=ctypes.sizeof(_MemStatusEx))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return int(ms.ullTotalPhys), int(ms.ullAvailPhys)
+        except Exception:
+            pass
+        return 0, 0
+    try:
+        tot = avail = 0
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                tot = int(ln.split()[1]) * 1024
+            elif ln.startswith("MemAvailable:"):
+                avail = int(ln.split()[1]) * 1024
+        return tot, avail
+    except Exception:
+        return 0, 0
+
+
+_UNSET = object()
+
+
+def _query_pin_budget_bytes(total_ram_bytes: int | None = None) -> int | None:
+    """Mirror Engine._pin_budget_bytes(reserved=0): explicit FREETOKEN_PIN_BUDGET_GB,
+    Native Windows 55% of physical RAM, WSL 40%, or None (uncapped) on plain Linux."""
+    if env := os.environ.get("FREETOKEN_PIN_BUDGET_GB"):
+        try:
+            return max(0, int(float(env) * (1 << 30)))
+        except ValueError:
+            pass
+    if sys.platform == "win32":
+        tot = total_ram_bytes if total_ram_bytes is not None else query_host_ram_bytes()[0]
+        return int(tot * 0.55) if tot and tot > 0 else None
+    if hasattr(os, "uname") and "microsoft" in os.uname().release.lower():
+        tot = total_ram_bytes if total_ram_bytes is not None else query_host_ram_bytes()[0]
+        return int(tot * 0.40) if tot and tot > 0 else None
+    return None
+
+
+def estimate_expert_bank_bytes(
+    model_path: str,
+    ple_bytes: int,
+    *,
+    resolved_files: Sequence[str] | None = None,
+) -> int:
+    """Estimate host expert-bank footprint from local checkpoint shard sizes minus PLE and dense layers."""
+    p = Path(model_path) if model_path else None
+    if (p is None or not p.exists()) and resolved_files:
+        first = Path(resolved_files[0])
+        p = first.parent if first.exists() else first
+    if p is None or not p.exists():
+        total_ckpt = 0
+    elif p.is_file():
+        total_ckpt = p.stat().st_size
+    elif p.is_dir():
+        total_ckpt = sum(f.stat().st_size for f in p.glob("*.safetensors"))
+        if total_ckpt == 0:
+            total_ckpt = sum(f.stat().st_size for f in p.glob("*.gguf"))
+    else:
+        total_ckpt = 0
+    if total_ckpt <= 0:
+        return 0
+    return max(0, total_ckpt - ple_bytes - _DENSE_GPU_BYTES)
+
+
+def resolve_ple_backend(
+    requested: str,
+    model_path: str,
+    ple_bytes: int,
+    *,
+    resolved_files: Sequence[str] | None = None,
+    expert_bank_bytes: int | None = None,
+    total_ram_bytes: int | None = None,
+    avail_ram_bytes: int | None = None,
+    pin_budget_bytes: int | None | object = _UNSET,
+    cache_mb_env: str | None = None,
+) -> tuple[str, int]:
+    """Resolve ``--ple-backend`` ('auto' | 'pinned' | 'disk') and optional Hot-PLE RAM cache MiB.
+
+    Explicit 'pinned' or 'disk' always wins. Under 'auto', selects 'pinned' only when BOTH live
+    available host RAM covers expert banks + PLE + embeddings + 8 GiB OS headroom AND combined
+    expert banks + PLE fit inside the host pin budget (FREETOKEN_PIN_BUDGET_GB, Windows 55%,
+    WSL 40%, or uncapped plain Linux). Otherwise selects 'disk' and auto-enables a 2048 MiB
+    Hot-PLE RAM cache on NVFP4-sized checkpoints when host RAM has >=30 GiB total and >=26 GiB
+    available (unless FREETOKEN_PLE_CACHE_MB is set).
+    """
+    env_raw = os.getenv(_CACHE_MB_ENV) if cache_mb_env is None else cache_mb_env
+    explicit_cache_mb = max(0, int(env_raw)) if (env_raw is not None and str(env_raw).strip() != "") else None
+    tot, avail = (
+        (total_ram_bytes, avail_ram_bytes)
+        if (total_ram_bytes is not None and avail_ram_bytes is not None)
+        else query_host_ram_bytes()
+    )
+    experts = (
+        estimate_expert_bank_bytes(model_path, ple_bytes, resolved_files=resolved_files)
+        if expert_bank_bytes is None
+        else max(0, expert_bank_bytes)
+    )
+    pin_cap: int | None = (
+        _query_pin_budget_bytes(tot) if pin_budget_bytes is _UNSET else pin_budget_bytes  # type: ignore[assignment]
+    )
+
+    if requested == "pinned":
+        return "pinned", 0
+
+    if requested == "disk":
+        return "disk", (explicit_cache_mb if explicit_cache_mb is not None else 0)
+
+    if requested != "auto":
+        raise ValueError(f"Unknown ple_backend={requested!r}; expected 'auto', 'pinned', or 'disk'")
+
+    need_pinned = experts + ple_bytes + _EMBED_OVERHEAD_BYTES + _OS_HEADROOM_BYTES
+    need_pin_cap = experts + ple_bytes
+    gib = float(1 << 30)
+    pin_cap_ok = pin_cap is None or need_pin_cap <= pin_cap
+    if avail > 0 and experts > 0 and avail >= need_pinned and pin_cap_ok:
+        cap_str = "uncapped" if pin_cap is None else f"{pin_cap / gib:.1f} GiB"
+        logger.info(
+            "PLE backend auto-selected: pinned (avail=%.1f GiB >= need=%.1f GiB; pin_need=%.1f GiB <= pin_cap=%s)",
+            avail / gib,
+            need_pinned / gib,
+            need_pin_cap / gib,
+            cap_str,
+        )
+        return "pinned", 0
+
+    # Disk mode: auto-enable 2048 MiB Hot-PLE cache on NVFP4-sized checkpoints when RAM headroom allows
+    auto_cache_mb = 0
+    if explicit_cache_mb is not None:
+        auto_cache_mb = explicit_cache_mb
+    elif 0 < experts < _NVFP4_EXPERT_THRESHOLD_BYTES and tot >= 30 * (1 << 30) and avail >= 26 * (1 << 30):
+        auto_cache_mb = 2048
+
+    cap_str = "uncapped" if pin_cap is None else f"{pin_cap / gib:.1f} GiB"
+    logger.info(
+        "PLE backend auto-selected: disk (avail=%.1f GiB vs ram_need=%.1f GiB; pin_need=%.1f GiB vs pin_cap=%s; experts=%.1f GiB, PLE=%.1f GiB, hot_cache_mb=%d)",
+        avail / gib,
+        need_pinned / gib,
+        need_pin_cap / gib,
+        cap_str,
+        experts / gib,
+        ple_bytes / gib,
+        auto_cache_mb,
+    )
+    return "disk", auto_cache_mb
 
 
 def _context(ids: torch.Tensor, position: int, eos: int) -> list[int]:
@@ -143,6 +312,7 @@ class DiskRowTable:
         max_graph_rows: int = 256,
         max_eager_tokens: int = 8192,
         dtype: torch.dtype = torch.bfloat16,
+        cache_mb: int | None = None,
     ) -> None:
         from freetoken.kernel.row_store import PleStore
         from freetoken.layers.quantization.ggml_types import float_dtype
@@ -165,7 +335,7 @@ class DiskRowTable:
             raise ValueError(
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
-        cache_mb = max(0, int(os.getenv(_CACHE_MB_ENV, "0")))
+        resolved_cache_mb = max(0, int(os.getenv(_CACHE_MB_ENV, "0"))) if cache_mb is None else max(0, int(cache_mb))
         self._store = PleStore(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
@@ -178,7 +348,7 @@ class DiskRowTable:
             head_offsets=offsets,
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
-            cache_mb=cache_mb,
+            cache_mb=resolved_cache_mb,
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes

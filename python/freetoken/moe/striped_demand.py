@@ -148,16 +148,24 @@ class StripedDemandHooks(DecodeHooks):
         self.log_misses = log_misses
         self.uid: int | None = None
         self.steps = 0
+        self.rounds = 0
+        self.miss_base: torch.Tensor | None = None
+        self._multi_pool = False
+        self._single_req_only = True
 
     def reserve(self, engine) -> None:
         num_layers, num_experts, stripes = self.shape
         # without a predictor no stage exists; one slot keeps the kernel's stage lookup trivial
         self.demand = StripedDemand(num_layers, num_experts, stripes, stage_slots=1, device=engine.device)
+        self.miss_base = torch.zeros((), dtype=torch.int64, device=engine.device)
         if self.position_folder is not None:
             self.positions = PositionCounters(self.position_folder, engine.device)
 
     def bind(self, engine, cache) -> None:
-        if len(cache.pool_sizes) == 1:
+        self._multi_pool = len(cache.pool_sizes) > 1
+        cfg = getattr(engine, "config", None)
+        self._single_req_only = int(getattr(cfg, "max_running_req", 1) or 1) == 1
+        if not self._multi_pool:
             self.demand.check_cache(cache)
         if self.log_misses:
             logger.info("striped demand: miss log on")
@@ -172,10 +180,14 @@ class StripedDemandHooks(DecodeHooks):
                         self.uid, self.steps, self.demand.counters[:, 1].tolist())
         if self.positions is not None and uid != self.uid and self.steps:
             self.positions.write(self.uid, self.steps, [0, *self.demand.counters[:, :2].sum(0).tolist()])
+        if uid != self.uid:
+            self.rounds = 0
         self.uid, self.steps = uid, 0
         self.demand.reset()
 
     def before_decode(self, step: int) -> None:
+        if step == 0 and self.demand is not None and self.miss_base is not None:
+            self.miss_base.copy_(self.demand.counters[:, 1].sum())
         if self.positions is not None and step == 0:
             self.positions.snap(0, None, self.demand.counters[:, :2].sum(0))
 
@@ -183,6 +195,29 @@ class StripedDemandHooks(DecodeHooks):
         self.steps = step + 1
         if self.positions is not None:
             self.positions.snap(step + 1, None, self.demand.counters[:, :2].sum(0))
+
+    def before_verify(self, batch, proposer) -> None:
+        if self.rounds == 0 and self.demand is not None and self.miss_base is not None:
+            self.miss_base.copy_(self.demand.counters[:, 1].sum())
+
+    def after_verify(self, batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
+        self.rounds += 1
+
+    def demand_copies_per_step(
+        self,
+        uid: int | None = None,
+        *,
+        active_batch_size: int = 1,
+    ) -> float | None:
+        if self._multi_pool or not self._single_req_only or active_batch_size > 1:
+            return None
+        if uid is not None and self.uid is not None and uid != self.uid:
+            return None
+        steps = self.rounds if self.rounds > 0 else self.steps
+        if steps <= 0 or self.demand is None or self.miss_base is None:
+            return None
+        misses = int(self.demand.counters[:, 1].sum() - self.miss_base)
+        return round(max(misses, 0) / steps, 3)
 
     def copy_missing(self, cache, layer_id: int) -> bool:
         if len(cache.pool_sizes) > 1:

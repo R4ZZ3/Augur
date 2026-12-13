@@ -49,6 +49,25 @@ logger = init_logger(__name__)
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
 
+def _stamp_moe_telemetry(
+    engine,
+    timings: dict,
+    *,
+    uid: int | None = None,
+    active_batch_size: int = 1,
+    max_running_req: int = 1,
+) -> None:
+    """Attach terminal MoE demand-copy telemetry once per finished single-request turn."""
+    if max_running_req > 1 or active_batch_size > 1:
+        return
+    hooks = getattr(engine, "decode_hooks", None)
+    dc_fn = getattr(hooks, "demand_copies_per_step", None)
+    if callable(dc_fn):
+        dc = dc_fn(uid=uid, active_batch_size=active_batch_size)
+        if dc is not None:
+            timings["moe_demand_copies_per_step"] = dc
+
+
 def _gib(n_bytes: int) -> str:
     return f"{n_bytes / (1 << 30):.2f} GiB"
 
@@ -340,6 +359,10 @@ class Scheduler(SchedulerIOMixin):
         reply: List[DetokenizeMsg] = []
         new_finished_reqs: Set[Req] = set()
         generated = None
+        # Capture pre-free batch KV occupancy so terminal request telemetry reflects live
+        # KV occupancy before _free_req_resources releases active pages (not a per-turn HWM).
+        prefree_kv_used, prefree_kv_total = self._kv_usage_pages()
+        prefree_kv_pct = round(100.0 * prefree_kv_used / prefree_kv_total, 2) if prefree_kv_total > 0 else 0.0
         with self.cache_manager.lazy_free_region():
             if batch.phase == "verify":
                 generated = self._drain_verify(batch, output, reply, new_finished_reqs)
@@ -376,6 +399,15 @@ class Scheduler(SchedulerIOMixin):
                     # a timings_per_token request gets the snapshot on every reply, growing
                     if msg.finished or req.sampling_params.timings_per_token:
                         msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
+                        msg.timings["kv_used_pct"] = prefree_kv_pct
+                        if msg.finished:
+                            _stamp_moe_telemetry(
+                                getattr(self, "engine", None),
+                                msg.timings,
+                                uid=req.uid,
+                                active_batch_size=len(batch.reqs),
+                                max_running_req=int(getattr(getattr(self, "config", None), "max_running_req", 1) or 1),
+                            )
                     finished = msg.finished
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -412,6 +444,8 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+                if m.timings is not None and "kv_used_pct" not in m.timings:
+                    m.timings["kv_used_pct"] = prefree_kv_pct
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -448,6 +482,14 @@ class Scheduler(SchedulerIOMixin):
             # a timings_per_token request gets the snapshot on every reply, growing
             if msg.finished or req.sampling_params.timings_per_token:
                 msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
+                if msg.finished:
+                    _stamp_moe_telemetry(
+                        getattr(self, "engine", None),
+                        msg.timings,
+                        uid=req.uid,
+                        active_batch_size=len(batch.reqs),
+                        max_running_req=int(getattr(getattr(self, "config", None), "max_running_req", 1) or 1),
+                    )
             req.commit_pending(n)
             self.cache_manager.rollback_tail(req, req.cached_len, cached + k + 1)
             counts.append(n)
