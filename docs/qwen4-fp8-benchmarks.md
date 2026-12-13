@@ -270,9 +270,11 @@ To prevent Fast40 overfitting and WDDM/thermal drift, we split our 278-request m
 | `fp8_k3_v5_gnomon_ft_fp8v4_h8_w768` *(experimental, unpublished)* | **278/278** | 62.89 / 61.61 | 38.13 | 56.19 | 2.674 | `-0.03%` `[-1.09, +1.03]` vs `v3_w512` (`146/278`; OpenCode **`+4.13%`**, Pi **`+4.21%`**, MT-Bench `-1.33%`) |
 | **Experimental `v5_gnomon` + Opt-In `auto_split` (`F=16` vs cap `4`)** | **278/278** | **64.51 / 63.88** | **38.99** | **47.44** | 2.689 | **`+3.68%`** `[+2.80, +4.52]` vs `v5_gnomon` (not tested on default `v3_w512`; **`211/278` wins**, B1 `+4.54%`, B2 `+2.82%`, **11/11 buckets positive**; `+39.26%` vs LRU B1) |
 
-#### 2. `Qwen4-35B-A3B-NVFP4` (`k=4`, Pinned `3,800` Slots, `--ple-backend pinned`, `44 GB` Pin Budget)
+#### 2. `Qwen4-35B-A3B-NVFP4` (`k=4`, Pinned `3,800` Slots, `--ple-backend pinned`, `44 GB` Pin Budget, Pre-1207 Bundled MTP `7d83fac3`)
 
-| Arm (`Qwen4-NVFP4`, 278-Req ABBA) | Complete | Med / Tot Decode | E2E | `dc/step` | `AL` | Paired Delta (Session-Clustered 95% CI, Wins) |
+*Important drafter disclosure: this 278-req NVFP4 ABBA run accidentally invoked `FREETOKEN_MTP_FP8=1` against our local Dec 5 snapshot of `RadixArk/Qwen4-35B-A3B-NVFP4` (`7d83fac3`, pre-1207 MTP head, `AL=2.40`) instead of the updated Dec 7 `1207` MTP head (`b5e5f103` / `Qwen/Qwen4-35B-A3B-FP8`, `AL=3.9-4.0` used in Fast40). Absolute tok/s below (`63.3-77.9`) therefore reflects the older pre-1207 MTP head rather than `1207` MTP; relative cache/split deltas remain matched across all 4 arms on the exact same drafter.*
+
+| Arm (`Qwen4-NVFP4`, 278-Req ABBA, pre-1207 MTP) | Complete | Med / Tot Decode | E2E | `dc/step` | `AL` | Paired Delta (Session-Clustered 95% CI, Wins) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | Plain LRU *(8/8 NVFP4 boots passed attempt 1/2)* | **278/278** | 63.68 / 63.29 | 45.84 | - | 2.382 | baseline |
 | **`v1_scratch` *(Kept Default)*** | **278/278** | 76.65 / 76.19 | 51.34 | 39.99 | 2.402 | **`+20.38%`** `[+19.35, +21.49]` vs LRU (**`277/278`** wins) |
