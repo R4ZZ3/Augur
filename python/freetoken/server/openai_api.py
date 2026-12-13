@@ -101,8 +101,10 @@ def _extract_session_id(request: Request | None) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("x-session-id") or headers.get("x-opencode-session")
-    return _sanitize_session_id(raw)
+    return (
+        _sanitize_session_id(headers.get("x-session-id"))
+        or _sanitize_session_id(headers.get("x-opencode-session"))
+    )
 
 
 def _state_moe_slots(state: Any) -> int:

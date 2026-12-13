@@ -174,6 +174,7 @@ def test_sse_keepalive_pings_do_not_corrupt_json_or_finish_reason(monkeypatch):
     assert resp.status_code == 200
     assert resp.headers["x-augur-session-id"] == "gnomon-sess_01"
     assert resp.headers["x-augur-kv-used-pct"] == "30.00"
+    assert resp.headers["x-augur-kv-status"] == "ok"
     assert resp.headers["x-augur-moe-slots"] == "2150"
     assert resp.headers["cache-control"] == "no-cache"
     assert resp.headers["x-accel-buffering"] == "no"
@@ -210,6 +211,7 @@ def test_sse_keepalive_pings_do_not_corrupt_json_or_finish_reason(monkeypatch):
         "decode_tps": 100.0,
         "spec_accept_rate": 0.75,
         "kv_used_pct": 42.5,
+        "kv_status": "ok",
         "moe_demand_copies_per_step": 18.25,
         "moe_slots": 2150,
         "session_id": "gnomon-sess_01",
@@ -684,6 +686,8 @@ def test_kv_status_and_opencode_session_fallback(monkeypatch):
     # Session ID prefers x-session-id, falls back to x-opencode-session.
     req_both = SimpleNamespace(headers={"x-session-id": "sess-primary", "x-opencode-session": "sess-fallback"})
     req_fallback = SimpleNamespace(headers={"x-opencode-session": "opencode-42"})
+    req_blank_primary = SimpleNamespace(headers={"x-session-id": " \r\n ", "x-opencode-session": "opencode-43"})
     assert _extract_session_id(req_both) == "sess-primary"
     assert _extract_session_id(req_fallback) == "opencode-42"
+    assert _extract_session_id(req_blank_primary) == "opencode-43"
 
