@@ -4,11 +4,11 @@
 
 # Augur
 
-**Trace-trained expert caching and speculation control for consumer GPUs (exact checkpoint weights, zero expert dropping).**
+**Trace-trained expert caching and speculation control for consumer GPUs.**
 
-Big MoE models do not fit in 8 to 16 GB consumer VRAM. Hybrid engines keep hot experts on the GPU and offload the rest to RAM, while speculative decoding adds extra cache pressure by verifying several draft tokens at once.
+> *"A production line, you see. Its workers, you monitor. Future needs, you learn."*
 
-**What Augur currently is:** Augur runs the **exact expert weights of the checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen4-35B-A3B-FP8`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, or `Qwen/Qwen3.6-35B-A3B-FP8`) with **zero additional expert quantization and zero expert dropping** (KV cache and QSA indexer precision are configured explicitly via `--kv-cache-dtype` and `--qsa-indexer-dtype`). Normalized output hashes and token counts matched on five FP8 prompts for GPU-only `--moe-strategy offload` LRU vs. `v3` (`5/5`) and hybrid `v3` A/A (`5/5`). Under `--moe-strategy hybrid`, greedy outputs can diverge across cache or split policies (CPU vs. GPU rounding is plausible; root cause remains under investigation). Opt-in lossy tiers may be added later and will always be labeled separately.
+Large MoE models do not fit in 8 to 16 GB consumer VRAM. Augur splits them automatically across **VRAM + Host RAM + NVMe SSD** (`--ple-backend auto`), runs the **exact expert weights** of the checkpoint you load (`Qwen4-35B-A3B` NVFP4/FP8, `Inkling-2-Mini`, `Qwen3.6-35B-A3B`; zero extra expert quantization and zero expert dropping), and learns routing patterns from real traces so speculative decoding stays fast instead of thrashing PCIe. *(Opt-in lossy tiers may be added later and will always be labeled separately; see the parity note under Summary Results.)*
 
 ---
 
