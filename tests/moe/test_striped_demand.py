@@ -84,7 +84,8 @@ def test_hooks_reset_per_request_and_replace_the_engine_copy():
     hooks.demand = demand
     hooks.begin_request(3)
     assert not demand.choices.any() and not demand.counters.any()
-    assert hooks.copy_missing(object(), 7) is True and calls == [7]
+    cache = SimpleNamespace(pool_sizes=(4,))
+    assert hooks.copy_missing(cache, 7) is True and calls == [7]
     assert hooks.single_request is False
 
 
