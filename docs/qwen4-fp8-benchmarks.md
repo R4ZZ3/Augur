@@ -289,3 +289,48 @@ Under `--moe-strategy hybrid`, normalized 64-char text+tool+finish SHA-256 hashe
 - **`hybrid` vs. `offload` and `hybrid + auto_split` vs. `hybrid`:** `0/5` hashes matched (`5/5` exact token counts). Hybrid cache/split policies can diverge (CPU vs. GPU rounding is plausible; root cause remains under investigation because `offload` bypasses multiple hybrid paths).
 
 Because our pre-committed Phase 4 promotion bars required `>= +1.00%` aggregate decode for predictor defaults (and `>= +2.00%` plus parity sign-off for `auto_split`), we keep `v1_scratch` (NVFP4) and `v3_mtp_scratch_h8_w512` (FP8) as defaults, keep `FREETOKEN_SPEC_AUTO_SPLIT=0` opt-in, leave `v4_w768` and `v5_gnomon` unpublished as experimental checkpoints, and ship Patch A (`FREETOKEN_PLE_CACHE_MB=2048` on NVFP4 disk-PLE) and Patch D (`dot2_fp8_block_avx512f`) in PR #7.
+
+---
+
+## 9. Week 2 Parity Diagnostic, Joint FP8 v6 & Quiet-Host 278-Req Confirmation (Dec 14, 2026)
+
+### A. 10-Prompt Greedy Parity Diagnostic & Cross-Run Same-Arm Repeatability
+
+To isolate greedy (`temperature=0.0`, `max_tokens=192`) divergence under `--moe-strategy hybrid`, we ran a targeted 10-prompt diagnostic plus real Layer-0 Qwen4 expert micro-benchmarks (`H=2048, I=512, top_k=8, bs=4`, 6 seeds):
+
+- **Layer-0 CPU vs. GPU Expert Micro-Benchmarks:**
+  - `Qwen4-FP8` (`fp8_block`, `avx512f`): CPU vs. FP32 `cosine=0.999998`, `rel_l2=0.002221`; GPU vs. FP32 `cosine=0.999994`, `rel_l2=0.003525`; CPU vs. GPU `cosine=0.999992`, `rel_l2=0.004090`, `max_abs=0.001953`.
+  - `Qwen4-NVFP4`: scalar CPU vs. FP32 `cosine=0.999998`, `rel_l2=0.002191`; GPU Marlin vs. FP32 `cosine=0.999994`, `rel_l2=0.003532`; `avx512+vnni (w4a8)` CPU vs. GPU `cosine=0.999957`, `rel_l2=0.009301`, `max_abs=0.005152`.
+- **10-Prompt End-to-End Parity Matrix:** On these ten prompts, normalized response hashes (64-char SHA-256 of canonical `content`, `reasoning_content`, `tool_calls`, `finish_reason`) and completion counts matched for the tested same-arm A/A pairs (`fp8_offload`, `fp8_hybrid`, `nvfp4_hybrid`: all `10/10`) and matched GPU-only `--moe-strategy offload` (`FREETOKEN_OVERLAP_RESIDENT=0`, matched `stream=True`) cross-predictor comparisons (`fp8` `v3` vs. `v4`: `10/10`; `nvfp4` `v1` vs. `v4`: `10/10`). Hybrid cross-predictor hashes matched `2/10` FP8 (`8/10` completion counts) and `3/10` NVFP4 (`9/10` completion counts; same `3/10` under scalar CPU NVFP4; `4/10` `v1` and `2/10` `v4` for `scalar` vs. `w4a8` same-predictor).
+- **Cross-Run Same-Arm Repeatability (278-Req Suite):** Joining raw outputs by request ID across separate benchmark runs (`day_nvfp4_1207` vs. `w2_nvfp4_1207` and `night_fp8_v5` vs. `w2_fp8_v6`) confirmed **`278/278` exact same-arm `output_sha256` repeatability** for every repeated arm (`NVFP4 v1`, `NVFP4 v4`, `FP8 v3`, `FP8 v4`), even across runs with different throughput. Cross-predictor hashes on the 278-req hybrid runs matched `30/278` NVFP4 `v1` vs. `v4` (`224/278` completion counts), `24/278` FP8 `v3` vs. `v4` (`221/278` completion counts), and `25/278` FP8 `v3` vs. `v6` (`218/278` completion counts; note completion token counts are not token IDs). Exact cross-policy hybrid parity remains open, so the promotion parity gate stays in place.
+
+### B. Joint FP8 `v6` Training (`base FP8` + Fixed `gnomon_v2`)
+
+We trained two `h=8, w=768` FP8 candidates (`fp8_k3_v6_joint_ft_fp8v4_h8_w768` and `fp8_k3_v6_joint_scratch_h8_w768`) on `6,480` valid traces total (`4,994` train / `657` validation / `829` test; `587,944` steps) combining `RASMUS/qwen4-fp8-mtp1207-traces` (`38` shards) and `RASMUS/qwen4-fp8-mtp1207-gnomon-v2-traces` (`15` shards; `gnomon_v2` grouped by repo/task into `25/3/3` train/val/test groups, base buckets split by per-tag index). Note that because `v6_joint_ft` warm-starts from `fp8_v4_w768` and offline test replay was used for candidate screening, offline replay is directional only (`v6_joint_ft`: `164.33` misses/step overall at `2,150` slots vs. `165.73` `v4`, `174.79` `v3`, `206.47` LRU; `gnomon_v2` `195.12` vs. `199.61` `v4`, `205.96` `v3`, `236.35` LRU; staged on `RASMUS/qwen4-fp8-mtp1207-traces/ckpts_v6/` with SHA-256 `8eb1ec2ae7bd3527af38f0e5f8694556c8f0ad9ef9946fd8c02daaf1fb29620e`).
+
+### C. Quiet-Host 278-Req Stratified 2-Block ABBA Confirmations (Fixed MT Turn-2, 1 Hz Telemetry)
+
+Both confirmations below ran on Native Windows RTX 4080 16 GB (`Precog-spec` commit `99c879b5`, `wsl --shutdown`, `>52 GB` free RAM preflight, fixed frozen MT-Bench turn-1 replies so turn-2 prompt lengths match identically across arms, 1 Hz `nvidia-smi` SM-clock/temp/VRAM/RAM logging, and per-request epoch timestamps). Treat 278-req as a reused multi-domain benchmark; session-clustered within-block 95% CIs omit boot-to-boot variance.
+
+#### 1. `Qwen4-35B-A3B-NVFP4` (Synced Bundled `b5e5f103` `1207` MTP, `k=4`, `3,800` Slots, `--ple-backend pinned`)
+
+All 4 boots passed attempt `1/2` (`vram=14,043-14,071 MiB`, `probe_ttft=2.03-2.16s <= 2.45s`, SM clock `2,760-2,790 MHz`, median temp `48-49C`, `10.9-12.4 GB` free RAM, no comparable tail collapse; note B2 `oc_request_0010` dipped below `55 tok/s` on both arms at `44.16` / `47.69`).
+
+| Arm (`Qwen4-NVFP4` bundled `1207` MTP, 278-Req) | Pooled Med / Tot Decode | E2E | B1 / B2 Tot | `dc/step` | `AL` | Paired Delta vs. `v1_scratch` (Session 95% CI, Wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v1_scratch` (`w=512`, Kept Default)** | **92.59 / 90.57** | **57.27** | 89.95 / 91.19 | 36.94 | 2.908 | baseline |
+| `nvfp4_v4_w768` (`w=768`, experimental) | 89.46 / 88.71 | 56.86 | 88.17 / 89.25 | **34.83** | 2.933 | **`-2.05%`** `[-3.07, -1.06]` (`100/278`; B1 `-1.98%`, B2 `-2.13%`; Coding `+0.89%`, Diverse Single `-3.44%`, Multi-turn `-2.03%`) |
+
+- **Verdict:** `nvfp4_v4_w768` cut `dc/step` (`36.94 -> 34.83`) and edged ahead on coding buckets (`long_coding_1024 +3.75%`, `opencode +1.07%`, `pi +0.91%`), but lost overall in both blocks (`-2.05%`, `[-3.07%, -1.06%]`). **`v1_scratch` (`w=512`) remains the NVFP4 default.** Whether the regression is driven by `w=768` forward-pass cost vs. training-mix skew remains a hypothesis until predictor `ms/step` and exposed CPU/DMA wait are profiled; matched-data `w=512` is the planned next ablation.
+
+#### 2. `Qwen4-35B-A3B-FP8` (`k=3`, `2,150` Slots, `--ple-backend auto -> disk`, `stripes=16`, `auto_split=0`)
+
+All 6 boots failed attempt `1/2` (`probe_ttft=4.20-4.51s > 3.55s`) and passed attempt `2/2` after the 20s settle (`vram=13,879-13,889 MiB`, `probe_ttft=3.31-3.48s <= 3.55s`, SM clock `2,760-2,790 MHz`, median temp `48C`, `18.0-19.0 GB` free RAM, `--ple-backend auto` resolved to `disk` with `hot_cache_mb=0` on all 6 boots, `0` request errors).
+
+| Arm (`Qwen4-FP8`, 278-Req ABBA) | Pooled Med / Tot Decode | E2E | B1 / B2 Tot | `dc/step` | `AL` | Paired Delta vs. `v3_w512` (Session 95% CI, Wins) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v3_mtp_scratch_h8_w512` (`w=512`, Kept Default)** | 57.78 / 57.12 | 35.77 | 57.31 / 56.93 | 56.86 | 2.700 | baseline |
+| `fp8_v4_w768` (`w=768`, experimental) | 58.45 / 57.28 | 35.67 | 57.29 / 57.27 | **55.84** | 2.691 | `+0.28%` `[-0.88, +1.42]` (`151/278`; B1 `-0.03%`, B2 `+0.59%`; exploratory Coding `+2.39%`) |
+| `fp8_v6_joint_ft_w768` (`w=768`, experimental) | **58.62 / 57.50** | **35.85** | 56.61 / 58.42 | 56.06 | 2.698 | `+0.67%` `[-0.34, +1.72]` (`153/278`; B1 `-1.22%`, B2 `+2.61%`; exploratory Coding `+3.54%`; vs. `v4`: `+0.39%` `[-0.39, +1.19]`) |
+
+- **Verdict:** `fp8_v6_joint_ft_w768` achieved the highest pooled decode/E2E (exploratory Coding `+3.54%` vs. `v3_w512`), while `v6` vs. `v4` (`+0.39%`, 95% CI `[-0.39%, +1.19%]`) is inconclusive. Because the primary pooled 95% CI crosses zero (`[-0.34%, +1.72%]`), block deltas reversed (`-1.22%` / `+2.61%`), and exact hybrid cross-policy parity remains open, **`v3_mtp_scratch_h8_w512` remains the FP8 default.** Next planned ablation: matched-data `w=512` training on the balanced `v6` mix plus predictor/DMA step profiling.
