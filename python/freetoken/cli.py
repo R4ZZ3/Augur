@@ -17,6 +17,7 @@ Commands:
   launch      Configure and launch an agent against a FreeToken server
   checkpoint  Convert an HF safetensors checkpoint to FTW
   bench       Run a benchmark ("bench bw" = CPU vs PCIe bandwidth, "bench serve" = API speed)
+  probe       Inspect GPU/CPU/RAM/CUDA and print auto-configured Augur settings
 
 Use "ft <command> --help" for command-specific options.
 Use "ft --version" to print the FreeToken version.""",
@@ -95,6 +96,12 @@ def _run_bench(argv: list[str]) -> int:
     return 2
 
 
+def _run_probe(argv: list[str]) -> int:
+    from freetoken.probe import main
+
+    return main(argv, prog="ft probe")
+
+
 COMMANDS = {
     "serve": "_run_serve",
     "shell": "_run_shell",
@@ -103,6 +110,7 @@ COMMANDS = {
     "launch": "_run_launch",
     "checkpoint": "_run_checkpoint",
     "bench": "_run_bench",
+    "probe": "_run_probe",
 }
 
 
