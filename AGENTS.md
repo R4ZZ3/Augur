@@ -2,13 +2,21 @@
 
 If a user asked you to clone, set up, and benchmark **Augur** on their NVIDIA GPU, follow this guide step by step. Do not guess flags or VRAM budgets. Always inspect the OS and hardware first, install cleanly for **Native Windows, WSL2, or Linux**, pick the matching GPU tier below, and run an apples-to-apples comparison (Plain LRU vs. Augur at the exact same VRAM and cache slot budget).
 
-**What Augur currently is:** Accelerates MoE inference using the **exact expert weights of the checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen4-35B-A3B-FP8`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, or `Qwen/Qwen3.6-35B-A3B-FP8`) with **zero additional expert quantization and zero expert dropping** (KV cache and QSA indexer precision are configured separately via `--kv-cache-dtype` and `--qsa-indexer-dtype`). Normalized output hashes and token counts matched on five FP8 prompts for GPU-only `--moe-strategy offload` LRU vs. `v3` (`5/5`) and hybrid `v3` A/A (`5/5`); under `--moe-strategy hybrid`, greedy outputs can diverge across cache or split policies (rounding is plausible; cause unresolved).
+**What Augur currently is:** Accelerates MoE inference using the **exact expert weights of the checkpoint you load** (`RadixArk/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen4-35B-A3B-FP8`, `thinkingmachines/Inkling-2-Mini` SF4+MX8, or `Qwen/Qwen3.6-35B-A3B-FP8`) with **zero additional expert quantization and zero expert dropping** (KV cache and QSA indexer precision are configured separately via `--kv-cache-dtype` and `--qsa-indexer-dtype`). On a 10-prompt diagnostic (`temp=0.0`, `max_tokens=192`), normalized response hashes and completion counts matched for tested same-arm A/A pairs (`10/10`) and matched GPU-only `--moe-strategy offload` (`FREETOKEN_OVERLAP_RESIDENT=0`) cross-predictor pairs (`10/10`), and repeated full 278-req hybrid arms matched `278/278` same-arm output hashes across runs; under `--moe-strategy hybrid`, cross-policy greedy outputs can diverge (`2/10` FP8 `v3` vs. `v4`, `3/10` NVFP4 `v1` vs. `v4`; exact hybrid cross-policy parity remains open).
 
 ---
 
-## 1. Check the Machine First
+## 1. Check & Auto-Probe the Machine First
 
-Run these read-only checks before installing or downloading models:
+Once installed (Section 2), the fastest hardware-agnostic way for any agent to inspect the machine and compute safe VRAM, RAM, PLE, and context flags is the built-in zero-VRAM probe:
+
+```bash
+python -m freetoken.cli probe          # human-readable summary + recommended command
+python -m freetoken.cli probe --json   # machine-readable JSON for coding agents
+python -m freetoken.cli probe --preset qwen4-fp8 --json
+```
+
+Before installing (or if `freetoken` is not installed yet), run these read-only checks:
 
 **Linux / WSL2:**
 ```bash
@@ -41,7 +49,9 @@ Set `FREETOKEN_PIN_BUDGET_GB` and `--ple-backend` safely based on available host
   - `Qwen4-35B-A3B-NVFP4`: `--ple-backend pinned` + `FREETOKEN_PIN_BUDGET_GB=44` when `>= 44 GB` physical RAM is free (`~37 to 40 GiB` combined PLE + embeddings + NVFP4 experts), otherwise `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=24` + `FREETOKEN_PLE_CACHE_MB=2048`.
   - `Qwen4-35B-A3B-FP8`: `--ple-backend disk` + `FREETOKEN_PIN_BUDGET_GB=35` (`38` on Linux/WSL2; `~31.9 GiB` RAM; keep `FREETOKEN_PLE_CACHE_MB=0` on FP8).
 - **96 to 128 GB+ RAM:** `--ple-backend pinned` for **both** `Qwen4-35B-A3B-NVFP4` (`44` GB budget) and `Qwen4-35B-A3B-FP8` (`58` GB budget: `~19.1 GiB` PLE + `~34 GiB` FP8 experts + `~1 GiB` embeddings).
-- **Opt-in Auto-Split (`FREETOKEN_SPEC_AUTO_SPLIT=1` + `FREETOKEN_SPEC_MAX_FETCH=16`):** Startup-calibrated deadline-aware CPU/PCIe split (off by default). On RTX 4080 16 GB 278-req ABBA (`F=16` vs fixed cap `4`), measured `+3.68%` (`[+2.80, +4.52]`) vs. experimental `v5_gnomon` on `Qwen4-FP8` and `+1.23%` (`[+0.59, +1.86]`) vs. experimental `v4_w768` on `Qwen4-NVFP4`.
+- **Engine Auto-Config Defaults (`--ple-backend auto` + `--moe-cache-auto`):** `--ple-backend auto` (now default for Qwen4) inspects live host RAM and platform pin limits at startup to pick `pinned` (full RAM) vs. `disk` (direct NVMe streaming, auto-enabling `FREETOKEN_PLE_CACHE_MB=2048` on NVFP4 disk when `>= 30 GiB` total and `>= 26 GiB` available RAM). Use `python -m freetoken.cli probe --json` to get an estimated hardware-adaptive starting `FREETOKEN_PIN_BUDGET_GB` and command for the host rather than hardcoding another machine's values.
+- **Opt-in Host-Core Headroom (`FREETOKEN_CPU_MOE_RESERVE_HOST_CORES=1`):** In `cpu_executor.py`, auto thread sizing (`--moe-cpu-threads 0`) normally assigns `N_phys - 1` workers plus `1` pinned coordinator (`N_phys / N_phys` physical cores). Setting `FREETOKEN_CPU_MOE_RESERVE_HOST_CORES=1` leaves 1 physical core unused by the CPU MoE pool (reducing contention with host OS / CUDA driver / `--ple-backend disk` NVMe I/O) while keeping the coordinator pinned (exact-output; `16/16` pilot response hashes, token counts, and block demand-copy totals matched on a 6-core Windows host; opt-in pending full 278-req confirmation).
+- **Opt-in Adaptive PCIe/CPU Split (`FREETOKEN_SPEC_AUTO_SPLIT=1` + `FREETOKEN_SPEC_MAX_FETCH=16`):** Startup-calibrated deadline-aware CPU/PCIe split (off by default) that measures each host's actual PCIe H2D and CPU GEMV curves at boot instead of assuming fixed `fetch_frac=0.30, max_fetch=4`. On RTX 4080 16 GB 278-req ABBA (`F=16` vs. fixed cap `4`), measured `+3.68%` (`[+2.80, +4.52]`) vs. experimental `v5_gnomon` on `Qwen4-FP8` and `+1.23%` (`[+0.59, +1.86]`) vs. experimental `v4_w768` on `Qwen4-NVFP4`.
 
 ---
 

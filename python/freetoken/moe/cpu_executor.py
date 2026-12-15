@@ -24,6 +24,13 @@ import weakref
 import torch
 
 from freetoken.kernel.pinned import alloc_pinned_tensor
+from freetoken.moe.cpu_topology import (
+    _process_allowed_cpus,
+    _win_physical_core_cpus,
+    physical_core_cpus,
+    resolve_auto_pool_layout,
+    resolve_threads_and_affinity,
+)
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
@@ -87,75 +94,6 @@ def compiled_extension_supports(activation: str) -> bool:
     return _ACT_IDS[activation] <= getattr(_cpu_moe, "max_generic_act_id", lambda: 2)()
 
 
-def _process_allowed_cpus() -> list[int]:
-    try:
-        return sorted(os.sched_getaffinity(0))
-    except AttributeError:
-        return list(range(os.cpu_count() or 1))
-
-
-def _win_physical_core_cpus() -> list[int]:
-    """Return one logical CPU index per physical core on Windows via GetLogicalProcessorInformationEx."""
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    RelationProcessorCore = 0
-    buf_len = wintypes.DWORD(0)
-    kernel32.GetLogicalProcessorInformationEx(RelationProcessorCore, None, ctypes.byref(buf_len))
-    if buf_len.value == 0:
-        return []
-    buf = (ctypes.c_ubyte * buf_len.value)()
-    if not kernel32.GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ctypes.byref(buf_len)):
-        return []
-    # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header: DWORD Relationship, DWORD Size;
-    # PROCESSOR_RELATIONSHIP (offset 8): BYTE Flags, BYTE EfficiencyClass, BYTE Reserved[20],
-    # WORD GroupCount (offset 30), GROUP_AFFINITY GroupMask[1] (offset 32: KAFFINITY Mask [8B], WORD Group, WORD Res[3])
-    reps: list[int] = []
-    off = 0
-    raw = bytes(buf)
-    while off + 8 <= buf_len.value:
-        rel = int.from_bytes(raw[off : off + 4], "little")
-        size = int.from_bytes(raw[off + 4 : off + 8], "little")
-        if size < 48 or off + size > buf_len.value:
-            break
-        if rel == RelationProcessorCore:
-            mask = int.from_bytes(raw[off + 32 : off + 40], "little")
-            group = int.from_bytes(raw[off + 40 : off + 42], "little")
-            if mask:
-                lsb = (mask & -mask).bit_length() - 1
-                reps.append(group * 64 + lsb)
-        off += size
-    return sorted(set(reps))
-
-
-def physical_core_cpus() -> list[int]:
-    """One logical CPU per physical core, restricted to this process's affinity.
-
-    MoE decode is memory-bandwidth-bound, so SMT siblings only contend for the
-    same core's load ports without adding bandwidth. Picking one logical CPU per
-    physical core (and pinning to it) gives the best, most stable bandwidth.
-    Falls back to the full affinity set when topology is unavailable.
-    """
-    allowed = _process_allowed_cpus()
-    if sys.platform == "win32":
-        reps = [c for c in _win_physical_core_cpus() if c in set(allowed)]
-        return reps or allowed or [0]
-    reps: list[int] = []
-    seen: set[str] = set()
-    for cpu in allowed:
-        try:
-            with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
-                key = f.read().strip()
-        except OSError:
-            reps.append(cpu)
-            continue
-        if key not in seen:
-            seen.add(key)
-            reps.append(cpu)
-    return reps or allowed or [0]
-
-
 def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
     """Spin only if each pool thread owns a distinct CPU and two CPUs stay free for the main and CUDA callback threads."""
     if not _SPIN_WAIT:
@@ -167,31 +105,6 @@ def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
         return False
     spare = set(_process_allowed_cpus()) - set(pool)
     return len(spare) >= 2
-
-
-def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
-    """Return (num_threads, core_ids) for the worker pool.
-
-    ``requested == 0`` -> one thread per physical core, pinned to it (best for the
-    bandwidth-bound GEMV: SMT siblings only contend for a core's load ports and the
-    spin-barrier degrades badly when oversubscribed). An explicit count is honored,
-    spreading first across physical cores, then across the remaining logical CPUs
-    (so distinct hardware threads are used before any core is doubled up).
-    """
-    reps = physical_core_cpus()
-    if requested and requested > 0:
-        n = int(requested)
-        try:
-            allowed = sorted(os.sched_getaffinity(0))
-        except AttributeError:
-            allowed = list(range(os.cpu_count() or 1))
-        # physical-core reps first, then the rest of the logical CPUs.
-        order = reps + [c for c in allowed if c not in set(reps)]
-        if not order:
-            order = [0]
-        core_ids = [order[i % len(order)] for i in range(n)]
-        return n, core_ids
-    return len(reps), list(reps)
 
 
 def _format_label(name: str, opts: tuple) -> str:
@@ -326,14 +239,15 @@ class CpuMoeExecutor:
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
-        nthreads, core_ids = resolve_threads_and_affinity(num_threads)
-        coord_core = -1
-        if self._flag_sync and num_threads == 0 and nthreads > 2:
-            # Auto sizing: give the coordinator the last physical core instead of
-            # oversubscribing (workers drop from N to N-1).
-            coord_core = core_ids[-1]
-            nthreads -= 1
-            core_ids = core_ids[:-1]
+        reserve_host_env = os.environ.get("FREETOKEN_CPU_MOE_RESERVE_HOST_CORES", "").strip()
+        reserve_host = int(reserve_host_env) if reserve_host_env else 0
+        pin_coord_exp = os.environ.get("FREETOKEN_CPU_MOE_PIN_COORD", "0").strip() == "1"
+        nthreads, core_ids, coord_core = resolve_auto_pool_layout(
+            num_threads,
+            flag_sync=self._flag_sync,
+            reserve_host_cores=reserve_host,
+            pin_coord_explicit=pin_coord_exp,
+        )
         self._coord_core = coord_core
         alloc_io = (
             (lambda *shape, dtype: torch.empty(*shape, dtype=dtype))
@@ -432,7 +346,7 @@ class CpuMoeExecutor:
         fmt_label = "; ".join(f"{_format_label(name, opts)}: {n} layers" for (name, opts), n in layer_counts.items())
         logger.info_rank0(
             f"CPU MoE executor ready: threads={nthreads} (pinned to cores "
-            f"{core_ids[0]}..{core_ids[-1]}) isa={self.isa} "
+            f"{core_ids[0]}..{core_ids[-1]}, coord_core={self._coord_core}) isa={self.isa} "
             f"fmt={fmt_label} "
             f"H={self.H} I={self.I} experts={self.num_experts} layers={self.num_layers} "
             f"top_k={self.top_k} act={activation} max_tokens={self.max_tokens} "
