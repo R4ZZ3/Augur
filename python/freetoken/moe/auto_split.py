@@ -73,10 +73,18 @@ def _solve_linear(a: list[list[float]], b: list[float]) -> list[float] | None:
     return [m[i][n] for i in range(n)]
 
 
-def fit_cpu_cost_model(samples: list[tuple[int, int, float]]) -> tuple[float, float, float] | None:
+def fit_cpu_cost_model(
+    samples: list[tuple[int, int, float]],
+    *,
+    relative_weights: bool = True,
+) -> tuple[float, float, float] | None:
     """Fit nonnegative ``C(U, R) = b + a * U + d * (R - U)`` (ns) by exact active-set NNLS.
 
     ``samples`` is a sequence of ``(U, R, time_ns)`` with ``U >= 1`` and ``R >= U``.
+    When ``relative_weights`` is True (default), applies scale-normalized weights
+    ``w_i = (median(y) / y_i)^2`` to BOTH the normal equations and the active-set SSE so
+    small-U knots (e.g., ``(1, 1)``) and large-R knots receive balanced relative accuracy
+    with unit-independent weights.
     Returns ``(b, a, d)`` or ``None`` if samples are empty, non-finite, or degenerate.
     """
     clean: list[tuple[float, float, float, float]] = []
@@ -87,15 +95,20 @@ def fit_cpu_cost_model(samples: list[tuple[int, int, float]]) -> tuple[float, fl
     if not clean:
         return None
 
-    # Build 3x3 normal equations X^T X and X^T y.
+    y_scale = statistics.median(row[3] for row in clean)
+    if not math.isfinite(y_scale) or y_scale <= 0.0:
+        return None
+    weights = [((y_scale / row[3]) ** 2 if relative_weights else 1.0) for row in clean]
+
+    # Build 3x3 weighted normal equations X^T W X and X^T W y.
     xtx = [[0.0] * 3 for _ in range(3)]
     xty = [0.0] * 3
-    for x0, x1, x2, y in clean:
+    for (x0, x1, x2, y), w in zip(clean, weights):
         xs = (x0, x1, x2)
         for i in range(3):
-            xty[i] += xs[i] * y
+            xty[i] += w * xs[i] * y
             for j in range(3):
-                xtx[i][j] += xs[i] * xs[j]
+                xtx[i][j] += w * xs[i] * xs[j]
 
     best_sse = float("inf")
     best_theta: tuple[float, float, float] | None = None
@@ -112,7 +125,10 @@ def fit_cpu_cost_model(samples: list[tuple[int, int, float]]) -> tuple[float, fl
         theta = [0.0, 0.0, 0.0]
         for idx, val in zip(active, sol):
             theta[idx] = max(0.0, val)
-        sse = sum((theta[0] * x0 + theta[1] * x1 + theta[2] * x2 - y) ** 2 for x0, x1, x2, y in clean)
+        sse = sum(
+            w * ((theta[0] * x0 + theta[1] * x1 + theta[2] * x2 - y) ** 2)
+            for (x0, x1, x2, y), w in zip(clean, weights)
+        )
         if sse < best_sse:
             best_sse = sse
             best_theta = (theta[0], theta[1], theta[2])
@@ -279,10 +295,12 @@ def _probe_cpu_kind(
     E: int,
     deadline_ns: int,
     *,
+    prewarm: int = 8,
     warmups: int = 2,
     iters: int = 7,
+    out_stats: dict[tuple[int, int], tuple[float, float]] | None = None,
 ) -> list[tuple[int, int, float]] | None:
-    """Measure median CPU MoE latency (ns) over feasible (U, R) points within ``deadline_ns``."""
+    """Measure pooled-median CPU MoE latency (ns) over interleaved forward/reverse (U, R) passes."""
     io = executor._io
     max_routes = rows * top_k
     max_single = min(E, max_routes)
@@ -307,16 +325,26 @@ def _probe_cpu_kind(
     try:
         io["x"][:rows].fill_(0.0625)
         io["w"][:rows].fill_(1.0 / max(1, top_k))
-        results: list[tuple[int, int, float]] = []
         step_idx = 0
-        for u, r in pts:
+        # Global pool pre-warmup so turbo/P-states and thread spin-wait stabilize before timing (1, 1).
+        pw_u, pw_r = pts[min(1, len(pts) - 1)]
+        for _ in range(max(0, prewarm)):
+            if time.perf_counter_ns() >= deadline_ns:
+                return None
+            _fill_cpu_probe_ids(io["ids"], rows, top_k, pw_u, pw_r, E, step_idx)
+            step_idx += 1
+            executor._ext.run(layer_id, rows)
+
+        # Interleave forward and reverse knot order and pool samples by median to reduce order bias.
+        pooled: dict[tuple[int, int], list[float]] = {pt: [] for pt in pts}
+        schedule = list(pts) + list(reversed(pts))
+        for u, r in schedule:
             for _ in range(warmups):
                 if time.perf_counter_ns() >= deadline_ns:
                     return None
                 _fill_cpu_probe_ids(io["ids"], rows, top_k, u, r, E, step_idx)
                 step_idx += 1
                 executor._ext.run(layer_id, rows)
-            samples: list[float] = []
             for _ in range(iters):
                 if time.perf_counter_ns() >= deadline_ns:
                     return None
@@ -324,11 +352,18 @@ def _probe_cpu_kind(
                 step_idx += 1
                 t0 = time.perf_counter_ns()
                 executor._ext.run(layer_id, rows)
-                samples.append(float(time.perf_counter_ns() - t0))
-            med = statistics.median(samples)
+                pooled[(u, r)].append(float(time.perf_counter_ns() - t0))
+
+        results: list[tuple[int, int, float]] = []
+        for pt in pts:
+            samps = pooled[pt]
+            med = statistics.median(samps)
             if not math.isfinite(med) or med <= 0.0:
                 return None
-            results.append((u, r, med))
+            if out_stats is not None:
+                mad = statistics.median([abs(x - med) for x in samps])
+                out_stats[pt] = (med, mad)
+            results.append((pt[0], pt[1], med))
         return results
     finally:
         io["x"][:rows].copy_(saved_x)
@@ -533,8 +568,9 @@ def calibrate_auto_split(
         rep_layer = layer_ids[0]
         _, _, _, copy_backend, _, f_cap = gkey
         use_striped = copy_backend == "striped"
+        cpu_stats: dict[tuple[int, int], tuple[float, float]] = {}
         try:
-            cpu_samples = _probe_cpu_kind(executor, rep_layer, rows, top_k, E, deadline_ns)
+            cpu_samples = _probe_cpu_kind(executor, rep_layer, rows, top_k, E, deadline_ns, out_stats=cpu_stats)
             if cpu_samples is None:
                 logger.warning("auto-split: CPU probe incomplete for %s; falling back to baseline", group_labels[gkey])
                 continue
@@ -564,12 +600,20 @@ def calibrate_auto_split(
         p1_us = p_lut[min(1, f_cap)] / 1e3
         p4_us = p_lut[min(4, f_cap)] / 1e3
         pf_us = p_lut[f_cap] / 1e3
+        c11_fit_us = b_us + a_us
+        c11_raw_us = (cpu_stats[(1, 1)][0] / 1e3) if (1, 1) in cpu_stats else float("nan")
+        knots_str = " ".join(
+            f"({u},{r})={med/1e3:.1f}+-{mad/1e3:.1f}us"
+            for (u, r), (med, mad) in cpu_stats.items()
+        )
         elapsed_ms = (time.perf_counter_ns() - t_start_ns) / 1e6
         logger.info(
             "auto-split: %d %s layers (%s, rows=%d, threads=%d, F=%d): "
-            "CPU b=%.1fus a=%.1fus d=%.1fus | PCIe P[1]=%.1fus P[4]=%.1fus P[%d]=%.1fus (%.1fms)",
+            "CPU b=%.1fus a=%.1fus d=%.1fus | C11 fit=%.1fus raw=%.1fus (fit-P1=%+.1fus raw-P1=%+.1fus) | "
+            "PCIe P[1]=%.1fus P[4]=%.1fus P[%d]=%.1fus | knots=[%s] (%.1fms)",
             len(layer_ids), group_labels[gkey], copy_backend, rows, executor.num_threads, f_cap,
-            b_us, a_us, d_us, p1_us, p4_us, f_cap, pf_us, elapsed_ms,
+            b_us, a_us, d_us, c11_fit_us, c11_raw_us, c11_fit_us - p1_us, c11_raw_us - p1_us,
+            p1_us, p4_us, f_cap, pf_us, knots_str, elapsed_ms,
         )
 
     if calibrated == 0:

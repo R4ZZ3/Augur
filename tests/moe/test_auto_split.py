@@ -241,6 +241,15 @@ def test_auto_split_deadline_cases(use_queue: bool, valid: int):
     fetched = _assert_invariants(cache, rule, q, w, gs, gw, ci, num_cached=num_cached)
     assert fetched == []
 
+    # 6) Exact tied singleton: C(1, 1) == P[1] == 25 -> strict `<` must fetch ZERO and keep on CPU.
+    cache, rule, num_cached = _make_setup(use_queue=use_queue, valid=valid, p_per_f=25, c_per_r=25)
+    q = torch.tensor([[10, 1]], dtype=torch.int32, device=dev)
+    w = torch.full_like(q, 0.5, dtype=torch.float32)
+    gs, gw, ci = learned_ensure_hybrid(cache, 0, q.clone(), w, rule, max_fetch=8, clamp=False)
+    fetched = _assert_invariants(cache, rule, q, w, gs, gw, ci, num_cached=num_cached)
+    assert fetched == []
+    assert int(ci[0, 0].item()) == 10
+
 
 def test_auto_split_ties_and_keep_ordering():
     dev = torch.device("cuda")
@@ -561,3 +570,140 @@ def test_calibrate_auto_split_orchestration_and_state_restore():
     assert cache.num_indices.item() == 3
     assert (demand.counters == 7).all()
     assert (demand.choices == 11).all()
+
+
+def test_fit_cpu_cost_model_scale_invariance_and_high_r_outlier():
+    # Exact ns vs us equivalence under normalized relative weights (no 1e-12 pivot collapse).
+    samples_us = [
+        (1, 1, 84.8),
+        (4, 4, 246.5),
+        (8, 8, 462.1),
+        (1, 5, 116.8),
+        (4, 20, 374.5),
+    ]
+    samples_ns = [(u, r, y * 1000.0) for u, r, y in samples_us]
+    fit_us = fit_cpu_cost_model(samples_us)
+    fit_ns = fit_cpu_cost_model(samples_ns)
+    assert fit_us is not None and fit_ns is not None
+    for v_us, v_ns in zip(fit_us, fit_ns):
+        assert v_ns == pytest.approx(v_us * 1000.0, rel=1e-6)
+
+    # High-R outlier (+60 us at (4, 20)) must perturb C(1, 1) far less under relative weights than unweighted SSE.
+    noisy_ns = [
+        (1, 1, 85_000.0),
+        (4, 4, 247_000.0),
+        (8, 8, 463_000.0),
+        (1, 5, 117_000.0),
+        (4, 20, 435_000.0),  # +60 us outlier on largest knot
+    ]
+    fit_rel = fit_cpu_cost_model(noisy_ns, relative_weights=True)
+    fit_unw = fit_cpu_cost_model(noisy_ns, relative_weights=False)
+    assert fit_rel is not None and fit_unw is not None
+    err_rel = abs((fit_rel[0] + fit_rel[1]) - 85_000.0)
+    err_unw = abs((fit_unw[0] + fit_unw[1]) - 85_000.0)
+    assert err_rel < err_unw
+
+
+def test_auto_split_table_preserves_zero_and_tied_threshold():
+    dev = torch.device("cpu")
+    p_lut = [0, 100_000, 200_000]
+    table = build_auto_split_table(p_lut, (40_000.0, 60_000.0, 5_000.0), max_u=4, max_r=8, device=dev)
+    assert table.c_ns[0, 0].item() == 0
+    assert (table.c_ns[0, :] == 0).all()
+    assert (table.c_ns[:, 0] == 0).all()
+    # Exact tie: C(1, 1) == P[1] == 100_000 ns -> strict `<` keeps on CPU (does not fetch).
+    assert table.c_ns[1, 1].item() == table.p_ns[1].item() == 100_000
+    assert not (max(table.p_ns[1].item(), table.c_ns[0, 0].item()) < max(table.p_ns[0].item(), table.c_ns[1, 1].item()))
+
+
+def test_probe_cpu_kind_tiny_geometry_and_interleaved_order_and_restore(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from freetoken.moe import auto_split as mod
+
+    # Tiny geometry (E=1, rows=1, top_k=1) has <2 distinct knots -> returns None cleanly without mutating IO.
+    io_tiny = {
+        "x": torch.full((1, 4), 3.0),
+        "w": torch.full((1, 1), 0.5),
+        "ids": torch.full((1, 1), -3, dtype=torch.int32),
+        "y": torch.full((1, 4), 9.0),
+    }
+    exec_tiny = SimpleNamespace(_io=io_tiny, _ext=SimpleNamespace(run=lambda l, r: None))
+    assert mod._probe_cpu_kind(exec_tiny, 0, rows=1, top_k=1, E=1, deadline_ns=time.perf_counter_ns() + 5_000_000_000) is None
+    assert (io_tiny["ids"] == -3).all()
+
+    # Interleaved forward + reverse passes + global prewarm + MAD stats + exact IO restoration.
+    rows, top_k, E = 4, 4, 16
+    io = {
+        "x": torch.full((rows, 8), 1.5),
+        "w": torch.full((rows, top_k), 0.25),
+        "ids": torch.full((rows, top_k), -5, dtype=torch.int32),
+        "y": torch.full((rows, 8), 2.5),
+    }
+    observed_ur: list[tuple[int, int]] = []
+    fake_clock = [1_000_000]
+
+    class _FakeExt:
+        def run(self, layer_id: int, bs: int) -> None:
+            valid = io["ids"][:bs]
+            mask = valid >= 0
+            u = int(torch.unique(valid[mask]).numel()) if mask.any() else 0
+            r = int(mask.sum().item())
+            observed_ur.append((u, r))
+            fake_clock[0] += 30_000 + 50_000 * u + 8_000 * max(r - u, 0)
+
+    monkeypatch.setattr(mod.time, "perf_counter_ns", lambda: fake_clock[0])
+    stats: dict[tuple[int, int], tuple[float, float]] = {}
+    res = mod._probe_cpu_kind(
+        SimpleNamespace(_io=io, _ext=_FakeExt()),
+        0,
+        rows=rows,
+        top_k=top_k,
+        E=E,
+        deadline_ns=10**18,
+        prewarm=4,
+        warmups=1,
+        iters=3,
+        out_stats=stats,
+    )
+    assert res is not None
+    # 4 prewarm calls at (4, 4) + 5 knots forward + 5 knots reverse, each (1 warmup + 3 iters) = 4 + 40 = 44 calls.
+    assert len(observed_ur) == 44
+    assert observed_ur[:4] == [(4, 4)] * 4
+    # First measured knot is (1,1), last measured knot is also (1,1) (reversed pass).
+    assert observed_ur[4] == (1, 1)
+    assert observed_ur[-1] == (1, 1)
+    assert stats[(1, 1)] == (80_000.0, 0.0)
+    fit = fit_cpu_cost_model(res)
+    assert fit is not None
+    assert fit[0] == pytest.approx(30_000.0, rel=1e-5)
+    assert fit[1] == pytest.approx(50_000.0, rel=1e-5)
+    assert fit[2] == pytest.approx(8_000.0, rel=1e-5)
+    assert (io["ids"] == -5).all()
+    assert (io["x"] == 1.5).all()
+    assert (io["w"] == 0.25).all()
+    assert (io["y"] == 2.5).all()
+
+    # Fake-clock timeout mid-probe with mutated y must return None and restore all IO tensors exactly.
+    class _MutatingExt:
+        def run(self, layer_id: int, bs: int) -> None:
+            io["y"][:bs].fill_(-999.0)
+            fake_clock[0] += 500_000
+
+    fake_clock[0] = 0
+    timed_out = mod._probe_cpu_kind(
+        SimpleNamespace(_io=io, _ext=_MutatingExt()),
+        0,
+        rows=rows,
+        top_k=top_k,
+        E=E,
+        deadline_ns=3_000_000,
+        prewarm=4,
+        warmups=1,
+        iters=3,
+    )
+    assert timed_out is None
+    assert (io["ids"] == -5).all()
+    assert (io["x"] == 1.5).all()
+    assert (io["w"] == 0.25).all()
+    assert (io["y"] == 2.5).all()
