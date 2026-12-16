@@ -206,6 +206,10 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
         spec = reg.resolve_model_spec(args.model)
         tier = reg.select_vram_tier(spec, args.vram)
         env = dict(spec.default_env)
+        if spec.default_predictor_file:
+            env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
+        if spec.default_accept_head_file:
+            env.setdefault("FREETOKEN_SPEC_ACCEPT_HEAD", "auto")
         warnings: list[str] = []
         collect_list = [c.strip() for c in args.collect.split(",") if c.strip()] if args.collect else []
         if collect_list:

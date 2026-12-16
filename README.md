@@ -16,7 +16,7 @@ Runs natively on **Windows 11 (zero WSL2, CUDA 13)**, **WSL2**, and **Linux x86_
 
 ## Supported Models
 
-Pretrained predictors download automatically via the benchmark presets below (or via `FREETOKEN_SPEC_PREDICTOR=auto` for DFlash2/DSpark/Swift/ThinkingCap; see Pretrained Predictors below for exact URIs).
+Pretrained predictors download automatically via `FREETOKEN_SPEC_PREDICTOR=auto` (automatically matching your model, speculative algorithm, and quantization).
 
 | Model | Size | Min GPU / RAM | RTX 4080 16 GB | Preset |
 | :--- | :---: | :---: | :---: | :---: |
@@ -148,11 +148,11 @@ VRAM (hot experts + KV)        Lightweight neural predictor     GPU computes res
 <details>
 <summary><b>Click to expand: Pretrained Predictors &amp; Adapting Augur to Your Own Workload</b></summary>
 
-All predictors are hosted publicly on Hugging Face. `scripts/bench_ab.py` presets select the matching MTP or DFlash2 checkpoint automatically; bare `FREETOKEN_SPEC_PREDICTOR=auto` resolves stock Qwen4 IDs to the DFlash2 checkpoint and Swift/ThinkingCap/Inkling/Qwen3.6 IDs to their matching defaults:
+All predictors are hosted publicly on Hugging Face. Setting `FREETOKEN_SPEC_PREDICTOR=auto` inspects `--model`, `--speculative-algorithm` (`mtp` vs. `dflash` / `dspark`), and checkpoint quantization (`nvfp4` vs. `fp8`) to download the matching checkpoint automatically:
 
-| Model | Hugging Face Repo | Checkpoint(s) |
+| Model | Hugging Face Repo | Auto-Resolved Checkpoint(s) |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (NVFP4 MTP), `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt` (FP8 MTP), `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` (DFlash2 / `auto`) |
+| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (NVFP4 MTP), `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt` (FP8 MTP), `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` (DFlash2) |
 | **Swift-Qwen4-35B-A3B-FP8** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt` |
 | **ThinkingCap-Qwen4-35B-A3B-NVFP4** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (zero-shot) |
 | **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt` + `accept_head_v17_inkling.pt` |
@@ -162,8 +162,8 @@ To record traces and fine-tune a predictor on your own prompts or repository in 
 
 ```bash
 python tools/predictor_cli.py models
-python tools/predictor_cli.py traces --model qwen4
-python tools/predictor_cli.py serve-config --model qwen4 --vram 16 --collect routing
+python tools/predictor_cli.py traces --model qwen4-mtp
+python tools/predictor_cli.py serve-config --model qwen4-mtp --vram 16 --collect routing
 ```
 
 </details>
@@ -185,7 +185,7 @@ See [docs/gnomon-wire-contract.md](docs/gnomon-wire-contract.md) for the HTTP/SS
 
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=35   # 35 on Native Windows, 38 on Linux/WSL2 (58 for pinned PLE on 96-128 GB+ RAM)
-export FREETOKEN_SPEC_PREDICTOR=hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt
+export FREETOKEN_SPEC_PREDICTOR=auto
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT=1
 export FREETOKEN_SPEC_EVICT_GLOBAL=1

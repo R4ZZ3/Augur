@@ -159,10 +159,20 @@ class SpecRouteHooks(StripedDemandHooks):
             or getattr(engine.config.model_config, "model_type", None)
             or ""
         )
+        self._spec_algo = getattr(engine.config, "speculative_algorithm", None)
+        self._expert_quant = getattr(engine.config.model_config, "expert_quant", None)
+        self._model_type = getattr(engine.config.model_config, "model_type", None)
         if self.predictor_path:
             from freetoken.moe.model_registry import resolve_checkpoint_path
 
-            resolved = resolve_checkpoint_path(self.predictor_path, model_hint=self._model_hint, kind="predictor")
+            resolved = resolve_checkpoint_path(
+                self.predictor_path,
+                model_hint=self._model_hint,
+                kind="predictor",
+                spec_algo=self._spec_algo,
+                expert_quant=self._expert_quant,
+                model_type=self._model_type,
+            )
             if resolved != self.predictor_path:
                 logger.info("spec routes: resolved predictor %s -> %s", self.predictor_path, resolved)
                 self.predictor_path = resolved
@@ -266,7 +276,12 @@ class SpecRouteHooks(StripedDemandHooks):
             from freetoken.moe.model_registry import resolve_checkpoint_path
 
             accept_head_path = resolve_checkpoint_path(
-                accept_head_path, model_hint=getattr(self, "_model_hint", None), kind="accept_head"
+                accept_head_path,
+                model_hint=getattr(self, "_model_hint", None),
+                kind="accept_head",
+                spec_algo=getattr(self, "_spec_algo", None),
+                expert_quant=getattr(self, "_expert_quant", None),
+                model_type=getattr(self, "_model_type", None),
             )
         if accept_head_path:
             ah_ckpt = torch.load(accept_head_path, map_location="cpu", weights_only=True)
@@ -298,7 +313,14 @@ class SpecRouteHooks(StripedDemandHooks):
             if early:
                 from freetoken.moe.model_registry import resolve_checkpoint_path
 
-                early = resolve_checkpoint_path(early, model_hint=getattr(self, "_model_hint", None), kind="predictor")
+                early = resolve_checkpoint_path(
+                    early,
+                    model_hint=getattr(self, "_model_hint", None),
+                    kind="predictor",
+                    spec_algo=getattr(self, "_spec_algo", None),
+                    expert_quant=getattr(self, "_expert_quant", None),
+                    model_type=getattr(self, "_model_type", None),
+                )
                 if self.token_share is None:
                     raise ValueError("FREETOKEN_SPEC_EARLY needs a predictor with the token input")
                 self.early = {name: value.float().to(dev) for name, value in torch.load(early, map_location="cpu", weights_only=True)["state"].items()}

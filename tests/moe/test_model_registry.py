@@ -24,7 +24,8 @@ def test_resolve_models_and_vram_tiers():
 
     q4 = resolve_model_spec("qwen4")
     assert q4.hf_id == "RadixArk/Qwen4-35B-A3B-NVFP4"
-    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4").key == "qwen4"
+    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4").key == "qwen4-mtp"
+    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4", spec_algo="dflash").key == "qwen4"
     assert select_vram_tier(q4, 16).num_pages == 384
     assert select_vram_tier(q4, 16).context_tokens == 24576
     assert q4.default_env["FREETOKEN_SPEC_CONF_STOP"] == "0.0"
@@ -86,6 +87,10 @@ def test_resolve_checkpoint_path(tmp_path, monkeypatch):
     )
     assert (
         resolve_checkpoint_path("auto", model_hint="/mnt/e/qwen4_nvfp4_model_dir", kind="predictor")
+        == f"/cached/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/{MODEL_SPECS['qwen4-mtp'].default_predictor_file}"
+    )
+    assert (
+        resolve_checkpoint_path("auto", model_hint="/mnt/e/qwen4_nvfp4_model_dir", kind="predictor", spec_algo="dflash")
         == f"/cached/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/{MODEL_SPECS['qwen4'].default_predictor_file}"
     )
     assert (
@@ -93,4 +98,4 @@ def test_resolve_checkpoint_path(tmp_path, monkeypatch):
         == "/cached/RASMUS/inkling-2-mini-spec-predictor/accept_head_v17_inkling.pt"
     )
     assert resolve_checkpoint_path("auto", model_hint="qwen4", kind="accept_head") == ""
-    assert len(calls) == 5
+    assert len(calls) == 6
