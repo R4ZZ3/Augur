@@ -76,9 +76,9 @@ Augur speeds up **offloaded MoE models** (models whose experts do not all fit in
 | GPU VRAM | Example Cards | Recommended Native Model | Context (`--num-pages` / `--max-seq-len-override`) | Memory / Cache Flags | Augur Lossless Policy |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **8 GB** | RTX 3060 Ti, 3070, 4060 | `thinkingmachines/Inkling-2-Mini` (20.2 GB, best default) **or** `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB, `sm_89+` + 48-64 GB RAM) | Inkling: `16384` or `24284`<br/>Qwen3.6: `8448` or `16384` | `--memory-ratio 0.84 --moe-cache-auto --embed-weights host` | **Inkling:** `v17` Evict + SpecDec++ + Track 1 (`PREFETCH=0`)<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch + 3-Way CPU |
-| **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini`, `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 48-64 GB RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` | Inkling: `24284` or `65536`<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` | `--memory-ratio 0.84` (Win/WSL2) or `0.86` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend pinned`) | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless (`conf_stop=0`, `PREFETCH=0`)<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
-| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (24k) | Qwen4: `--num-pages 384` (24k)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` | **Qwen4:** DFlash2 + `v3` Evict + Track 1 Lossless<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
-| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB), `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, official 8-bit), or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4-FP8 uses `--ple-backend disk` natively on Windows, WSL2, and Linux) | Qwen4-NVFP4: `1207` MTP `k=4` (or DFlash2) + Track 1 \| Qwen4-FP8: `1207` MTP `k=3` + native `ft_v3` (`EMA=0.0`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
+| **12 GB** | RTX 3060 12 GB, 4070, 4070 Super | `thinkingmachines/Inkling-2-Mini`, `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 32 GB+ RAM), **or** `Qwen/Qwen3.6-35B-A3B-FP8` | Inkling: `24284` or `65536`<br/>Qwen4: `--num-pages 384` (24k, `page_size=64`)<br/>Qwen3.6: `24448` | `--memory-ratio 0.84` (Win/WSL2) or `0.86` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 --ple-backend auto`) | **Qwen4:** `1207` MTP `k=4` (`FREETOKEN_MTP_FP8=1`, `v1_scratch`) or DFlash2 (`v3`) + Track 1 (`conf_stop=0`, `PREFETCH=0`)<br/>**Inkling:** `v17` Evict + SpecDec++ + Track 1<br/>**Qwen3.6:** `v13` Evict + Paced Prefetch |
+| **16 GB** | RTX 4080, 4080 Super, 4060 Ti 16 GB, 5070 Ti | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB, 24k), `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, `sm_89+`), `thinkingmachines/Inkling-2-Mini` (24k or 64k), **or** `Qwen/Qwen3.6-35B-A3B-FP8` (24k) | Qwen4: `--num-pages 384` (24k)<br/>Inkling: `24284` or `65536`<br/>Qwen3.6: `24448` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 adds `--ple-backend auto`) | **Qwen4-NVFP4:** `1207` MTP `k=4` (`v1_scratch`, `FREETOKEN_MTP_FP8=1`) or DFlash2 + Track 1<br/>**Qwen4-FP8:** `1207` MTP `k=3` (`v3_mtp_scratch_h8_w512`) + Track 1<br/>**Inkling:** `v17` + SpecDec++ + Track 1 \| **Qwen3.6:** `v13` + Prefetch |
+| **24 GB** | RTX 3090, 4090 | `RadixArk/Qwen4-35B-A3B-NVFP4` (43.7 GB), `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, `sm_89+` RTX 4090), or `Qwen/Qwen3.6-35B-A3B-FP8` (35.0 GB) *(Inkling 2 Mini mostly fits in 24 GB)* | Qwen4: `--num-pages 1024` (64k)<br/>Qwen3.6: `24448` or `65536` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (Qwen4 uses `--ple-backend auto`) | Qwen4-NVFP4: `1207` MTP `k=4` (or DFlash2) + Track 1 \| Qwen4-FP8: `1207` MTP `k=3` + `v3_mtp_scratch_h8_w512` (`EMA=0.0`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
 | **32 GB+** | RTX 5090, A6000 48 GB | `Qwen/Qwen4-35B-A3B-FP8` (56.0 GiB, overflows 32 GB VRAM) or `Qwen/Qwen3.6-35B-A3B-FP8` (64k-128k) *(Note: `Qwen4-35B-A3B-NVFP4` active weights are ~25 GiB and fit 100% inside 32 GB VRAM with zero MoE offload)* | Qwen4-FP8: `--num-pages 1024` (64k)<br/>Qwen3.6: `65536` or `131072` | `--memory-ratio 0.86` (Win/WSL2) or `0.88` (Linux) + `--moe-cache-auto --embed-weights host` (`--ple-backend disk` on 64 GB RAM; `pinned` on 96 GB+ RAM) | Qwen4-FP8: `1207` MTP `k=3` + `v3_mtp_scratch_h8_w512` (`EMA=0.0`) + Track 1 \| Qwen3.6: `v13` Evict + Prefetch |
 
 **Honest note for 8 GB cards:** `Qwen/Qwen3.6-35B-A3B-FP8` has a `~4.1 GiB` non-cache GPU base, leaving `~2.5 to 3.2 GiB` (`~800 to 1,050` expert slots) on an 8 GB `sm_89+` GPU (needs 48-64 GB host RAM). `RadixArk/Qwen4-35B-A3B-NVFP4` has a `~6.2 GiB` base, so use **12 GB+** for Qwen4 to avoid WDDM spill.
@@ -134,12 +134,13 @@ Add `--auto-slots-b` to also measure the extra slots freed by Track 1's pruned F
 
 ## 5. Manual Server Launch Commands
 
-### Qwen4-35B-A3B-NVFP4 + DFlash2 (Augur `v3` + Track 1 Lossless)
+### Qwen4-35B-A3B-NVFP4 (Bundled `1207` MTP `k=4`, Single-Repo Default Winner)
 
-Pretrained predictors download automatically via `FREETOKEN_SPEC_PREDICTOR=auto`:
+`FREETOKEN_SPEC_PREDICTOR=auto` automatically inspects `--model`, `--speculative-algorithm`, and the checkpoint's expert quantization to download the matching predictor (`v1_scratch` for NVFP4 MTP, `v3_mtp_scratch_h8_w512` for FP8 MTP, `swift_v8c_ft_v3_w512` for Swift FP8, or `v3_h8_w512_base` for DFlash2):
 
 ```bash
-export FREETOKEN_PIN_BUDGET_GB=44
+export FREETOKEN_PIN_BUDGET_GB=44   # 44 for pinned PLE (64 GB+ RAM) or 24 for disk PLE (32 GB RAM)
+export FREETOKEN_MTP_FP8=1
 export FREETOKEN_SPEC_PREDICTOR=auto
 export FREETOKEN_SPEC_PREFETCH=0
 export FREETOKEN_SPEC_EVICT=1
@@ -153,7 +154,6 @@ export FREETOKEN_SPEC_ADMIT_MARGIN=0.0
 export FREETOKEN_SPEC_VICTIM_QUEUE=1
 export FREETOKEN_SPEC_CONF_STOP=0.0
 export FREETOKEN_SPEC_CONF_MIN_ROWS=1
-# Track 1 (100% lossless)
 export FREETOKEN_NVFP4_SKIP_INACTIVE=1
 export FREETOKEN_OVERLAP_RESIDENT=1
 export FREETOKEN_SPEC_ROW_WEIGHT=1.0
@@ -161,8 +161,7 @@ export FREETOKEN_SPEC_FETCH_SCRATCH=4
 export FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2
 export FREETOKEN_SPEC_MAX_FETCH=4
 export FREETOKEN_SPEC_FETCH_FRAC=0.30
-export FREETOKEN_DFLASH_PRUNE_VOCAB=1
-export FREETOKEN_DFLASH_MLP_FP8=1
+export FREETOKEN_SPEC_EMA_BLEND=0.0
 
 python -m freetoken.cli serve \
   --model RadixArk/Qwen4-35B-A3B-NVFP4 \
@@ -171,15 +170,17 @@ python -m freetoken.cli serve \
   --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
   --memory-ratio 0.86 \
   --num-pages 384 --max-seq-len-override 24576 \
-  --ple-backend pinned --embed-weights host \
+  --ple-backend auto --embed-weights host \
   --expert-load bounded --pretouch-host-banks \
   --moe-strategy hybrid --moe-hybrid-max-fetch 2 \
+  --moe-demand-copy-stripes 16 \
   --moe-cache-scope unified --moe-cache-auto \
-  --speculative-algorithm dflash --speculative-num-steps 7 \
-  --speculative-draft-model-path RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --speculative-algorithm mtp --speculative-num-steps 4 \
   --max-running-requests 1 --cuda-graph-max-bs 1 \
   --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
+
+*(For **`Qwen/Qwen4-35B-A3B-FP8`** or **`ukisai/Swift-Qwen4-35B-A3B-FP8`**, swap `--model`, use `--speculative-num-steps 3`, set `FREETOKEN_PIN_BUDGET_GB=35` on Windows / `38` on Linux (`58` on 96-128 GB+ RAM), and omit `FREETOKEN_MTP_FP8=1` and `FREETOKEN_NVFP4_SKIP_INACTIVE=1`. For optional **DFlash2 `k=7`** on Math-heavy workloads, pass `--speculative-algorithm dflash --speculative-num-steps 7 --speculative-draft-model-path RadixArk/Qwen4-35B-A3B-Dflash2` with `FREETOKEN_DFLASH_PRUNE_VOCAB=1` and `FREETOKEN_DFLASH_MLP_FP8=1`; `FREETOKEN_SPEC_PREDICTOR=auto` selects the DFlash2 predictor automatically.)*
 
 ### Inkling 2 Mini + DSpark (Augur `v17` + Track 1 Lossless)
 

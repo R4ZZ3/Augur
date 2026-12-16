@@ -330,11 +330,41 @@ def test_model_registry_and_bench_ab_swift_and_thinkingcap():
     assert tcap.default_predictor_file == "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
     assert resolve_model_spec(r"E:\thinkingcap_qwen4_nvfp4_model_dir").key == "thinkingcap-nvfp4"
 
-    # Existing stock Qwen4 lookup and negative parent-dir / substring cases remain unchanged.
-    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4").key == "qwen4"
-    assert resolve_model_spec("Qwen4-35B-A3B-FP8").key == "qwen4"
-    assert resolve_model_spec("Qwen/Qwen4-35B-A3B-FP8").key == "qwen4"
-    assert resolve_model_spec(r"E:\swift\Qwen4-35B-A3B-NVFP4").key == "qwen4"
+    # Drafter- and quant-aware resolution for stock Qwen4 (MTP is default winner; DFlash2 selected when spec_algo='dflash').
+    nvfp4_mtp = resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4")
+    assert nvfp4_mtp.key == "qwen4-mtp"
+    assert nvfp4_mtp.default_predictor_file == "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
+    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4", spec_algo="mtp", expert_quant="nvfp4").key == "qwen4-mtp"
+    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4", spec_algo="dflash", expert_quant="nvfp4").key == "qwen4"
+    assert resolve_model_spec("qwen4").key == "qwen4"
+    assert resolve_model_spec("qwen4", spec_algo="mtp", expert_quant="nvfp4").key == "qwen4-mtp"
+    assert resolve_model_spec("qwen4", spec_algo="mtp", expert_quant="fp8_block").key == "qwen4-fp8"
+
+    fp8_mtp = resolve_model_spec("Qwen/Qwen4-35B-A3B-FP8")
+    assert fp8_mtp.key == "qwen4-fp8"
+    assert fp8_mtp.default_predictor_file == "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+    assert resolve_model_spec("Qwen4-35B-A3B-FP8").key == "qwen4-fp8"
+    assert resolve_model_spec("Qwen/Qwen4-35B-A3B-FP8", spec_algo="mtp", expert_quant="fp8_block").key == "qwen4-fp8"
+    assert resolve_model_spec("Qwen/Qwen4-35B-A3B-FP8", spec_algo="dflash", expert_quant="fp8_block").key == "qwen4"
+
+    # Arbitrary local folder name without 'qwen4'/'fp8' in path falls back cleanly via (model_type, expert_quant, spec_algo).
+    assert resolve_model_spec(r"E:\models\m1", spec_algo="mtp", expert_quant="fp8_block", model_type="qwen4_exp").key == "qwen4-fp8"
+    assert resolve_model_spec(r"E:\models\m1", spec_algo="mtp", expert_quant="nvfp4", model_type="qwen4_exp").key == "qwen4-mtp"
+    assert resolve_model_spec(r"E:\models\m1", spec_algo="dflash", expert_quant="nvfp4", model_type="qwen4_exp").key == "qwen4"
+
+    # Negative parent-dir checks, runtime model_type priority, relative dir + dflash override, and HF cache snapshot paths.
+    assert resolve_model_spec(r"E:\swift\Qwen4-35B-A3B-NVFP4").key == "qwen4-mtp"
+    assert resolve_model_spec(r"E:\qwen4\Inkling-2-Mini", spec_algo="dspark", model_type="inkling2_loop").key == "inkling2"
+    assert resolve_model_spec(r"E:\qwen4\Inkling-2-Mini").key == "inkling2"
+    assert resolve_model_spec(r"E:\qwen4\Qwen3.6-35B-A3B-FP8", spec_algo="dflash", model_type="qwen3_5_moe").key == "qwen36"
+    assert resolve_model_spec(r"E:\qwen4\Qwen3.6-35B-A3B-FP8").key == "qwen36"
+    # Bare vs ./ relative path symmetry under runtime metadata + conflicting basename with runtime model_type.
+    assert resolve_model_spec("qwen4-mtp", spec_algo="mtp", expert_quant="fp8_block", model_type="qwen4_exp").key == "qwen4-fp8"
+    assert resolve_model_spec("./qwen4-mtp", spec_algo="mtp", expert_quant="fp8_block", model_type="qwen4_exp").key == "qwen4-fp8"
+    assert resolve_model_spec("qwen4-fp8", spec_algo="mtp", expert_quant="nvfp4", model_type="qwen4_exp").key == "qwen4-mtp"
+    assert resolve_model_spec("./qwen4-fp8", spec_algo="mtp", expert_quant="nvfp4", model_type="qwen4_exp").key == "qwen4-mtp"
+    assert resolve_model_spec("qwen4-fp8", spec_algo="dflash").key == "qwen4"
+    assert resolve_model_spec(r"E:\models\inkling2", spec_algo="mtp", expert_quant="fp8_block", model_type="qwen4_exp").key == "qwen4-fp8"
     assert resolve_model_spec("/cache/models--ukisai--Swift-Qwen4-35B-A3B-FP8/snapshots/abc123").key == "qwen4-swift-fp8"
     assert resolve_model_spec("/cache/models--bottlecapai--ThinkingCap-Qwen4-35B-A3B-NVFP4/snapshots/abc123").key == "thinkingcap-nvfp4"
 
@@ -351,3 +381,42 @@ def test_model_registry_and_bench_ab_swift_and_thinkingcap():
     _, common_tcap, env_tcap = bench_ab.build_preset(args_tcap, 16376)
     assert "FREETOKEN_MTP_FP8" not in common_tcap
     assert env_tcap["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt")
+
+
+@pytest.mark.parametrize(
+    "model_hint,spec_algo,expert_quant,model_type,expected_file",
+    [
+        ("RadixArk/Qwen4-35B-A3B-NVFP4", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+        ("RadixArk/Qwen4-35B-A3B-NVFP4", "dflash", "nvfp4", "qwen4_exp", "predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt"),
+        ("Qwen/Qwen4-35B-A3B-FP8", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
+        ("ukisai/Swift-Qwen4-35B-A3B-FP8", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt"),
+        ("bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+        (r"E:\opaque_local_folder", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
+        (r"E:\opaque_local_folder", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+        ("thinkingmachines/Inkling-2-Mini", "dspark", "nvfp4", "inkling2", "predictor_dspark_k7_token_v17_inkling_base.pt"),
+    ],
+)
+def test_resolve_checkpoint_path_auto_is_drafter_and_quant_aware(
+    monkeypatch, model_hint, spec_algo, expert_quant, model_type, expected_file
+):
+    import huggingface_hub
+    from freetoken.moe.model_registry import resolve_checkpoint_path
+
+    seen = {}
+
+    def _fake_dl(*, repo_id: str, filename: str):
+        seen["repo_id"] = repo_id
+        seen["filename"] = filename
+        return f"/cache/{repo_id}/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+    out = resolve_checkpoint_path(
+        "auto",
+        model_hint=model_hint,
+        kind="predictor",
+        spec_algo=spec_algo,
+        expert_quant=expert_quant,
+        model_type=model_type,
+    )
+    assert seen["filename"] == expected_file
+    assert out.endswith(f"/{expected_file}")
