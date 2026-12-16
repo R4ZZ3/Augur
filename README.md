@@ -35,7 +35,7 @@ python scripts/bench_ab.py \
   --model RadixArk/Qwen4-35B-A3B-NVFP4
 ```
 
-*(Also supports `--preset qwen4` for DFlash2, `--preset qwen4-fp8` for official 8-bit FP8, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
+*(Also supports `--preset qwen4` for DFlash2, `--preset qwen4-fp8` for official 8-bit FP8, `--preset qwen4-swift-fp8` for `ukisai/Swift-Qwen4-35B-A3B-FP8`, `--preset thinkingcap-nvfp4` for `bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4`, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
 
 ---
 
@@ -51,7 +51,7 @@ python scripts/bench_ab.py \
 | **Inkling 2 Mini SF4+MX8** (20.2 GB, 64k FP8 KV) | 36-req OpenCode 64k (Track 1 + `v17`) | **66.3 med / 67.3 tot tok/s** | **+18.0%** over `v17` (`+16.1%` at same slots)<br/>**1.47x to 2.02x** vs. Strata SQ-20 live | WSL2 |
 | **Qwen3.6-35B-A3B FP8** (35.0 GB, 24k ctx) | 60-req unseen single-turn (`v13`) | **91.1 med / 91.1 tot tok/s** | **+28.0% dec / +48.8% E2E** vs. Strata Q4<br/>**+41% to +45%** vs. upstream FreeToken | WSL2 |
 
-*All speeds are greedy (`temperature=0.0`) decode tok/s on the same RTX 4080 16 GB using exact checkpoint expert weights (no additional expert quantization or expert dropping). Note: the NVFP4 278-req ABBA row ran on a local Dec 5 `RadixArk/Qwen4-35B-A3B-NVFP4` snapshot (`7d83fac3`, pre-1207 MTP head, `AL=2.40`) rather than the Dec 7 `1207` MTP head (`b5e5f103`, `AL=3.9-4.0`, used in Fast40 above); fresh HF downloads of `RadixArk/Qwen4-35B-A3B-NVFP4` include `1207` MTP automatically. Normalized output hashes and token counts matched on five FP8 prompts for GPU-only `--moe-strategy offload` LRU vs. `v3` (`5/5`) and hybrid `v3` A/A (`5/5`). Under `--moe-strategy hybrid`, greedy outputs can diverge across cache or split policies (rounding is plausible; cause unresolved).*
+*All speeds are greedy (`temperature=0.0`) decode tok/s on the same RTX 4080 16 GB using exact checkpoint expert weights (no additional expert quantization or expert dropping). Note: the NVFP4 278-req ABBA row above ran on a Dec 5 `RadixArk/Qwen4-35B-A3B-NVFP4` snapshot (`7d83fac3`, pre-1207 MTP head, `AL=2.40`); a subsequent quiet-host 278-req confirmation on the synced Dec 7 bundled `1207` MTP head (`b5e5f103`, `AL=2.91`, `3,800` slots) reached `92.6 med / 90.6 tot tok/s` (`57.3 E2E`) for default `v1_scratch` (see [`docs/qwen4-fp8-benchmarks.md`](docs/qwen4-fp8-benchmarks.md#9-week-2-parity-diagnostic-joint-fp8-v6--quiet-host-278-req-confirmation-dec-14-2026)). Parity: on a 10-prompt diagnostic (`temp=0.0`, `max_tokens=192`), normalized response hashes and completion counts matched for tested same-arm A/A pairs (`10/10`) and matched GPU-only `--moe-strategy offload` (`FREETOKEN_OVERLAP_RESIDENT=0`) cross-predictor pairs (`10/10`), and repeated full 278-req hybrid arms matched `278/278` same-arm output hashes across runs; however, hybrid cross-predictor hashes matched `2/10` FP8 (`v3` vs. `v4`) and `3/10` NVFP4 (`v1` vs. `v4`) (`24/278` FP8 `v3` vs. `v4`, `25/278` FP8 `v3` vs. `v6`, and `30/278` NVFP4 `v1` vs. `v4` on 278-req; exact hybrid cross-policy parity remains open).*
 
 ---
 
@@ -169,7 +169,7 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 
 </details>
 
-Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** and **`1207` FP8 MTP (`k=3..6`)** benchmarks are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
+Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`**, **`1207` FP8 MTP (`k=3..6`)**, and exploratory **`Swift-Qwen4-35B-A3B-FP8`** & **`ThinkingCap-Qwen4-35B-A3B-NVFP4`** trials (including swapping the `1207` FP8 MTP head onto ThinkingCap for `99.23 med / 87.74 tot tok/s`, `AL=3.118`) are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
 
 ---
 
@@ -226,7 +226,9 @@ All trained predictors and acceptance heads are hosted publicly on Hugging Face.
 
 | Model | Hugging Face Predictor Repo | Default Checkpoint |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` |
+| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` (DFlash2), `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (NVFP4 MTP), `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt` (FP8 MTP) |
+| **Swift-Qwen4-35B-A3B-FP8** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt` (native Swift lean `w=512`) |
+| **ThinkingCap-Qwen4-35B-A3B-NVFP4** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (zero-shot; supports `--draft Qwen/Qwen4-35B-A3B-FP8` for `1207` MTP) |
 | **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt` + `accept_head_v17_inkling.pt` |
 | **Qwen3.6-35B-A3B-FP8** | [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) | `predictor_dflash2_k7_token_v13_sep.pt` |
 

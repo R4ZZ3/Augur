@@ -125,3 +125,16 @@ Actual startup log observed on Native Windows 64 GB RAM serving `Qwen/Qwen4-35B-
 ```text
 PLE backend auto-selected: disk (avail=48.1 GiB vs ram_need=61.0 GiB; pin_need=52.0 GiB vs pin_cap=35.0 GiB; experts=33.0 GiB, PLE=19.1 GiB, hot_cache_mb=0)
 ```
+
+## 7. Qwen4 `reasoning_effort` Stability & Radix KV Reuse
+
+For multi-turn coding agents (such as `gnomonharness`) relying on warm radix KV prefix reuse across 16k+ token sessions, **pin `reasoning_effort` per session** rather than toggling effort mid-session.
+
+- **Rendered Prompt Equivalence Classes (tested Qwen4 chat template & prompts):** Probing rendered token IDs across `absent`, `none`, `off`, `low`, `medium`, `high`, and `xhigh` on `Qwen/Qwen4-35B-A3B-FP8` collapses into **4 distinct rendered classes**:
+  1. `off` (`none` / `off`)
+  2. `low`
+  3. `high` (`absent` / `medium` / `high`)
+  4. `xhigh`
+- **Token-9 Prefix Invalidation:** On the tested Qwen4 chat template and prompts, switching `reasoning_effort` between distinct classes changes the rendered system prompt at **token index 9**, invalidating the downstream radix KV prefix cache.
+- **Measured Warm-Prefix Cost (Fixed-Trajectory Diagnostic, `Qwen4-FP8`, `2,150` slots):** On ~15.9k warm contexts (`n=2` per condition per Block 2 arm), steady `high -> high` averaged `15,829.5` shared prefix tokens with `15,776` cached (`99.38%`), whereas switching `high -> low/off` dropped to `9` shared tokens and `0` cached (`0.0%`), increasing median prefill duration by **`4,845.2` to `5,027.5 ms`** (`+4.85 to +5.03 s` rounded).
+- **Client Recommendation:** Keep `reasoning_effort` constant for the lifetime of a warm multi-turn session. Only change effort at natural cold-prefix boundaries (new session or immediately after context compaction).

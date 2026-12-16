@@ -9,6 +9,8 @@ Examples:
     python scripts/bench_ab.py --preset qwen4-mtp --model RadixArk/Qwen4-35B-A3B-NVFP4
     python scripts/bench_ab.py --preset qwen4 --model /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-DFlash
     python scripts/bench_ab.py --preset qwen4-fp8 --model Qwen/Qwen4-35B-A3B-FP8
+    python scripts/bench_ab.py --preset qwen4-swift-fp8 --model ukisai/Swift-Qwen4-35B-A3B-FP8
+    python scripts/bench_ab.py --preset thinkingcap-nvfp4 --model bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4
     python scripts/bench_ab.py --preset inkling2 --model thinkingmachines/Inkling-2-Mini
     python scripts/bench_ab.py --preset qwen36 --model Qwen/Qwen3.6-35B-A3B-FP8 --draft /path/to/Qwen3.6-DFlash
 """
@@ -215,14 +217,16 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_DFLASH_PRUNE_VOCAB": "1",
             "FREETOKEN_DFLASH_MLP_FP8": "1",
         }
-    elif args.preset == "qwen4-mtp":
-        # Qwen4-35B-A3B-NVFP4 single-repo winner: bundled 1207 MTP (k=4) quantized on the fly to FP8 (870 MiB) + native 1207 MTP predictor + Track 1
+    elif args.preset in ("qwen4-mtp", "thinkingcap-nvfp4"):
+        # Single-repo NVFP4 Qwen4 variants: bundled MTP (k=4) + Track 1
+        # Stock NVFP4 quantizes BF16 MTP experts on the fly to FP8; ThinkingCap already ships native NVFP4 MTP experts.
         ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=False)
         if args.pin_budget_gb is None:
             common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
         ple_cache = _auto_ple_cache_mb(getattr(args, "ple_cache_mb", None), ple=ple, is_fp8=False)
         common_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache)
-        common_env["FREETOKEN_MTP_FP8"] = "1"
+        if args.preset == "qwen4-mtp":
+            common_env["FREETOKEN_MTP_FP8"] = "1"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -265,8 +269,8 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
             "FREETOKEN_SPEC_EMA_BLEND": "0.0",
         }
-    elif args.preset == "qwen4-fp8":
-        # Qwen4-35B-A3B-FP8: updated 1207 MTP (870 MiB FP8, k=3) + v3 zero-boilerplate 776k-step native 1207 MTP predictor + Track 1 FP8 overlap
+    elif args.preset in ("qwen4-fp8", "qwen4-swift-fp8"):
+        # Qwen4-35B-A3B-FP8 & Swift-Qwen4-35B-A3B-FP8: bundled 1207 MTP (870 MiB FP8, k=3) + native predictor + Track 1 FP8 overlap
         ple, default_pin = _auto_ple_backend(args.ple_backend, is_fp8=True)
         if args.pin_budget_gb is None:
             common_env["FREETOKEN_PIN_BUDGET_GB"] = default_pin
@@ -289,7 +293,11 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_fp8_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+        default_fp8_pred = (
+            "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt"
+            if args.preset == "qwen4-swift-fp8"
+            else "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+        )
         augur_env = {
             "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",
@@ -720,7 +728,7 @@ def _redact_model_label(model_arg: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="One-command Augur lossless A/B benchmark (Plain LRU vs. Augur).")
-    ap.add_argument("--preset", choices=("qwen4", "qwen4-mtp", "qwen4-fp8", "inkling2", "qwen36"), required=True)
+    ap.add_argument("--preset", choices=("qwen4", "qwen4-mtp", "qwen4-fp8", "qwen4-swift-fp8", "thinkingcap-nvfp4", "inkling2", "qwen36"), required=True)
     ap.add_argument("--model", required=True, help="Local checkpoint path or Hugging Face repo ID")
     ap.add_argument("--draft", default=None, help="DFlash2 draft path/repo (required for qwen4 and qwen36)")
     ap.add_argument("--predictor", default="auto", help="Predictor checkpoint path or 'auto' (default: auto)")

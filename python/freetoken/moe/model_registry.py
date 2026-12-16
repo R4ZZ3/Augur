@@ -314,7 +314,187 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         default_predictor_file="predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt",
         default_accept_head_file="",
     ),
+    "qwen4-swift-fp8": ModelSpec(
+        key="qwen4-swift-fp8",
+        hf_id="ukisai/Swift-Qwen4-35B-A3B-FP8",
+        arch="qwen4_exp (35B / 3B active, 40 MoE layers x 256 experts = 10,240 experts, top_k=8, FP8, reasoning-compressed fine-tune)",
+        weight_gb=56.0,
+        drafter="mtp (bundled FP8 1207 MTP head, k=3)",
+        tool_call_parser="qwen3_coder",
+        default_env={
+            "FREETOKEN_PIN_BUDGET_GB": "35",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.0",
+        },
+        default_cli_flags=(
+            "--text-model-only",
+            "--cache-type", "radix",
+            "--kv-cache-dtype", "nvfp4",
+            "--qsa-indexer-dtype", "fp8",
+            "--ple-backend", "auto",
+            "--embed-weights", "host",
+            "--expert-load", "bounded",
+            "--pretouch-host-banks",
+            "--moe-strategy", "hybrid",
+            "--moe-hybrid-max-fetch", "2",
+            "--moe-cache-scope", "unified",
+            "--moe-cache-auto",
+            "--speculative-algorithm", "mtp",
+            "--speculative-num-steps", "3",
+            "--max-running-requests", "1",
+            "--cuda-graph-max-bs", "1",
+            "--tool-call-parser", "qwen3_coder",
+            "--reasoning-parser", "qwen3",
+        ),
+        policy_summary={
+            "eviction": "on (native Swift lean w=512 strictfut+mult predictor trained on 5,440 Swift FP8 traces across 6 buckets)",
+            "admission_gate": "on (admit_margin=0.0; cold misses stay on CPU hybrid lane)",
+            "prefetch": "off",
+        },
+        vram_tiers={
+            16: VramTierSpec(
+                16, 24576, 384, 0.86,
+                extra_cli_flags=("--max-seq-len-override", "24576"),
+                note="Exploratory 12-prompt RTX 4080 16 GB trial (2,150 slots, disk PLE): 56.82 tot / 59.92 med tok/s (+24.7% vs LRU), shorter thinking and faster wall-clock completion than stock FP8.",
+            ),
+            24: VramTierSpec(
+                24, 65536, 1024, 0.88,
+                extra_cli_flags=("--max-seq-len-override", "65536"),
+                note="24 GB sm_89+ cards (RTX 4090) with 64k NVFP4 QSA KV.",
+            ),
+            32: VramTierSpec(
+                32, 65536, 1024, 0.88,
+                extra_cli_flags=("--max-seq-len-override", "65536"),
+                note="56.0 GiB FP8 still offloads cleanly on 32 GB GPUs (RTX 5090).",
+            ),
+        },
+        traces=(
+            TraceSpec(
+                name="routing",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="~2.5-3.5 MB / request",
+                trains="Native Swift FP8 w=512 global eviction & admission predictor",
+                notes="Pretrained swift_v8c_ft_v3_w512 checkpoint available on Hugging Face.",
+            ),
+        ),
+        notes="Reasoning-compressed Qwen4-35B-A3B-FP8 variant with native lean w=512 predictor (sha256=ec116578e738fd4a).",
+        predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
+        default_predictor_file="predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt",
+        default_accept_head_file="",
+    ),
+    "thinkingcap-nvfp4": ModelSpec(
+        key="thinkingcap-nvfp4",
+        hf_id="bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4",
+        arch="qwen4_exp (35B / 3B active, 40 MoE layers x 256 experts = 10,240 experts, top_k=8, compressed-tensors NVFP4 + native NVFP4 MTP)",
+        weight_gb=42.6,
+        drafter="mtp (bundled compressed-tensors NVFP4 MTP head, k=4)",
+        tool_call_parser="qwen3_coder",
+        default_env={
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_NVFP4_SKIP_INACTIVE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+            "FREETOKEN_SPEC_MAX_FETCH": "4",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
+            "FREETOKEN_SPEC_EMA_BLEND": "0.0",
+        },
+        default_cli_flags=(
+            "--text-model-only",
+            "--cache-type", "radix",
+            "--kv-cache-dtype", "nvfp4",
+            "--qsa-indexer-dtype", "fp8",
+            "--ple-backend", "auto",
+            "--embed-weights", "host",
+            "--expert-load", "bounded",
+            "--pretouch-host-banks",
+            "--moe-strategy", "hybrid",
+            "--moe-hybrid-max-fetch", "2",
+            "--moe-cache-scope", "unified",
+            "--moe-cache-auto",
+            "--speculative-algorithm", "mtp",
+            "--speculative-num-steps", "4",
+            "--max-running-requests", "1",
+            "--cuda-graph-max-bs", "1",
+            "--tool-call-parser", "qwen3_coder",
+            "--reasoning-parser", "qwen3",
+        ),
+        policy_summary={
+            "eviction": "on (zero-shot stock 1207 MTP v1_scratch_w512 predictor; native ThinkingCap predictor can be trained from routing traces)",
+            "admission_gate": "on (admit_margin=0.0; cold misses stay on CPU hybrid lane)",
+            "prefetch": "off",
+        },
+        vram_tiers={
+            12: VramTierSpec(
+                12, 24576, 384, 0.84,
+                extra_cli_flags=("--max-seq-len-override", "24576"),
+                note="Compressed-tensors NVFP4 MTP head uses less VRAM than BF16/FP8 MTP, leaving more room for GPU MoE slots.",
+            ),
+            16: VramTierSpec(
+                16, 24576, 384, 0.86,
+                extra_cli_flags=("--max-seq-len-override", "24576"),
+                note="Exploratory 12-prompt RTX 4080 16 GB trial (3,800 slots, disk PLE): 69.90 tot / 74.91 med tok/s (+12.8% vs LRU) with strong thinking compression and ~1.08 GiB (1,104 MiB matched v1; 1,119 MiB LRU) lower VRAM than stock NVFP4.",
+            ),
+            24: VramTierSpec(
+                24, 65536, 1024, 0.88,
+                extra_cli_flags=("--max-seq-len-override", "65536"),
+                note="24 GB sm_89+ cards (RTX 4090) with 64k NVFP4 QSA KV.",
+            ),
+        },
+        traces=(
+            TraceSpec(
+                name="routing",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="~2.5-3.5 MB / request",
+                trains="Native ThinkingCap NVFP4 global eviction & admission predictor",
+                notes="Currently uses stock v1_scratch_w512 zero-shot by default.",
+            ),
+        ),
+        notes="Reasoning-compressed compressed-tensors NVFP4 Qwen4 variant with native NVFP4 bundled MTP head.",
+        predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
+        default_predictor_file="predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
+        default_accept_head_file="",
+    ),
 }
+
+
+def _model_name_component(norm: str) -> str:
+    parts = [p for p in norm.replace("\\", "/").split("/") if p]
+    for p in parts:
+        if p.startswith("models--"):
+            return p
+    return parts[-1] if parts else norm
 
 
 def resolve_model_spec(model_key_or_id: str) -> ModelSpec:
@@ -322,7 +502,16 @@ def resolve_model_spec(model_key_or_id: str) -> ModelSpec:
     if norm in MODEL_SPECS:
         return MODEL_SPECS[norm]
     for spec in MODEL_SPECS.values():
-        if norm == spec.hf_id.lower() or norm in spec.hf_id.lower():
+        if norm == spec.hf_id.lower():
+            return spec
+    name_part = _model_name_component(norm)
+    if "swift" in name_part and "qwen4" in name_part and "nvfp4" not in name_part:
+        return MODEL_SPECS["qwen4-swift-fp8"]
+    if "thinkingcap" in name_part and "qwen4" in name_part:
+        return MODEL_SPECS["thinkingcap-nvfp4"]
+    for key in ("inkling2", "qwen36", "qwen4"):
+        spec = MODEL_SPECS[key]
+        if norm in spec.hf_id.lower():
             return spec
     if "qwen4" in norm:
         return MODEL_SPECS["qwen4"]
