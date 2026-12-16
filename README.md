@@ -35,7 +35,7 @@ python scripts/bench_ab.py \
   --model RadixArk/Qwen4-35B-A3B-NVFP4
 ```
 
-*(Also supports `--preset qwen4` for DFlash2, `--preset qwen4-fp8` for official 8-bit FP8, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
+*(Also supports `--preset qwen4` for DFlash2, `--preset qwen4-fp8` for official 8-bit FP8, `--preset qwen4-swift-fp8` for `ukisai/Swift-Qwen4-35B-A3B-FP8`, `--preset thinkingcap-nvfp4` for `bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4`, `--preset inkling2`, and `--preset qwen36`. See [`AGENTS.md`](AGENTS.md) for 8 GB, 12 GB, 16 GB, 24 GB, and 32 GB+ GPU tiers.)*
 
 ---
 
@@ -169,7 +169,7 @@ To test whether Augur generalizes beyond coding traces, we built a **200-request
 
 </details>
 
-Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`** and **`1207` FP8 MTP (`k=3..6`)** benchmarks are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
+Full Qwen4-NVFP4 ablations are in [docs/qwen4-spec-benchmarks.md](docs/qwen4-spec-benchmarks.md). Full official 8-bit **`Qwen/Qwen4-35B-A3B-FP8`**, **`1207` FP8 MTP (`k=3..6`)**, and exploratory **`Swift-Qwen4-35B-A3B-FP8`** & **`ThinkingCap-Qwen4-35B-A3B-NVFP4`** trials (including swapping the `1207` FP8 MTP head onto ThinkingCap for `99.23 med / 87.74 tot tok/s`, `AL=3.118`) are in [docs/qwen4-fp8-benchmarks.md](docs/qwen4-fp8-benchmarks.md).
 
 ---
 
@@ -226,7 +226,9 @@ All trained predictors and acceptance heads are hosted publicly on Hugging Face.
 
 | Model | Hugging Face Predictor Repo | Default Checkpoint |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` |
+| **Qwen4-35B-A3B (NVFP4 & FP8)** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt` (DFlash2), `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (NVFP4 MTP), `predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt` (FP8 MTP) |
+| **Swift-Qwen4-35B-A3B-FP8** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt` (native Swift lean `w=512`) |
+| **ThinkingCap-Qwen4-35B-A3B-NVFP4** | [RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor](https://huggingface.co/RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor) | `predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt` (zero-shot; supports `--draft Qwen/Qwen4-35B-A3B-FP8` for `1207` MTP) |
 | **Inkling 2 Mini** | [RASMUS/inkling-2-mini-spec-predictor](https://huggingface.co/RASMUS/inkling-2-mini-spec-predictor) | `predictor_dspark_k7_token_v17_inkling_base.pt` + `accept_head_v17_inkling.pt` |
 | **Qwen3.6-35B-A3B-FP8** | [RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor](https://huggingface.co/RASMUS/qwen3.6-35b-a3b-fp8-spec-predictor) | `predictor_dflash2_k7_token_v13_sep.pt` |
 

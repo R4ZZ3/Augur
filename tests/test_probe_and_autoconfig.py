@@ -219,6 +219,8 @@ def test_probe_qwen36_requires_draft_before_emitting_command():
         (_hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "qwen4-mtp", None),
         (_hw(platform_name="WSL2", is_wddm=True, gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "qwen4-mtp", None),
         (_hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "qwen4-fp8", None),
+        (_hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "qwen4-swift-fp8", None),
+        (_hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "thinkingcap-nvfp4", None),
         (_hw(platform_name="Linux", is_wddm=False, gpu_name="RTX 5090", vram_gib=32.0, compute_major=12, compute_minor=0, ram_total_gib=96.0, ram_avail_gib=82.0), "qwen4-fp8", None),
         (_hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0), "qwen36", "RadixArk/Qwen3.6-Draft"),
     ],
@@ -313,3 +315,39 @@ def test_cli_probe_json_runs(capsys, monkeypatch):
     assert payload["status"] == "ok"
     assert payload["recommended_preset"] == "qwen4-mtp"
     assert payload["bench_command"] is not None
+
+
+def test_model_registry_and_bench_ab_swift_and_thinkingcap():
+    from freetoken.moe.model_registry import resolve_model_spec
+
+    swift = resolve_model_spec("ukisai/Swift-Qwen4-35B-A3B-FP8")
+    assert swift.key == "qwen4-swift-fp8"
+    assert swift.default_predictor_file == "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt"
+    assert resolve_model_spec(r"E:\swift_qwen4_fp8_model_dir").key == "qwen4-swift-fp8"
+
+    tcap = resolve_model_spec("bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4")
+    assert tcap.key == "thinkingcap-nvfp4"
+    assert tcap.default_predictor_file == "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
+    assert resolve_model_spec(r"E:\thinkingcap_qwen4_nvfp4_model_dir").key == "thinkingcap-nvfp4"
+
+    # Existing stock Qwen4 lookup and negative parent-dir / substring cases remain unchanged.
+    assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4").key == "qwen4"
+    assert resolve_model_spec("Qwen4-35B-A3B-FP8").key == "qwen4"
+    assert resolve_model_spec("Qwen/Qwen4-35B-A3B-FP8").key == "qwen4"
+    assert resolve_model_spec(r"E:\swift\Qwen4-35B-A3B-NVFP4").key == "qwen4"
+    assert resolve_model_spec("/cache/models--ukisai--Swift-Qwen4-35B-A3B-FP8/snapshots/abc123").key == "qwen4-swift-fp8"
+    assert resolve_model_spec("/cache/models--bottlecapai--ThinkingCap-Qwen4-35B-A3B-NVFP4/snapshots/abc123").key == "thinkingcap-nvfp4"
+
+    bench_ab = _load_bench_ab()
+    args_swift = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "qwen4-swift-fp8", "--model", "ukisai/Swift-Qwen4-35B-A3B-FP8",
+    ])
+    _, _, env_swift = bench_ab.build_preset(args_swift, 16376)
+    assert env_swift["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt")
+
+    args_tcap = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "thinkingcap-nvfp4", "--model", "bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4",
+    ])
+    _, common_tcap, env_tcap = bench_ab.build_preset(args_tcap, 16376)
+    assert "FREETOKEN_MTP_FP8" not in common_tcap
+    assert env_tcap["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt")
