@@ -189,6 +189,11 @@ def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] 
     if timings.get("draft_n", 0) > 0:
         block["draft_n"] = timings["draft_n"]
         block["draft_n_accepted"] = timings["draft_n_accepted"]
+    if "suffix_queries" in timings:
+        block["suffix_queries"] = timings["suffix_queries"]
+        block["suffix_hits"] = timings["suffix_hits"]
+        block["suffix_build_ms"] = timings["suffix_build_ms"]
+        block["suffix_query_ms"] = timings["suffix_query_ms"]
     return block
 
 
