@@ -326,9 +326,113 @@ def iter_mtp_weights(model_path: str, device: torch.device, quant_config: QuantC
         raise ValueError(f"{model_path}: incomplete MTP projections: {reader.missing()}")
 
 
-def iter_mtp_expert_pieces(model_path: str):
-    """The MTP head's routed experts: the stacked bf16 pair, or per-expert projections with their block-fp8 scales."""
+def _mtp_expert_scheme(quant: QuantConfig | None) -> QuantScheme | None:
+    if quant is None:
+        return None
+    return (
+        quant.scheme_for_name("mtp.layers.0.mlp.experts.0.gate_proj")
+        or quant.scheme_for_name("mtp.layers.0.mlp.experts")
+    )
+
+
+def iter_mtp_expert_pieces(model_path: str, quant_config: QuantConfig | None = None):
+    """The MTP head's routed experts: stacked bf16, block-fp8, or per-expert NVFP4 (ModelOpt or compressed-tensors)."""
     from freetoken.moe.expert_pieces import iter_extra_layer_expert_pieces
+
+    quant = quant_config
+    if quant is None:
+        try:
+            quant = get_quant_config()
+        except RuntimeError:
+            quant = None
+    scheme = _mtp_expert_scheme(quant)
+    if scheme is not None and scheme.kind == QuantKind.NVFP4:
+        assert quant is not None
+        stored = quant.stored_tensors(QuantKind.NVFP4)
+        base_kinds = {
+            stored["weight"].name: "",
+            stored["weight_scale"].name: "_scale",
+            stored["weight_global"].name: "_global",
+        }
+        act = stored.get("input_scale")
+        all_kinds = dict(base_kinds)
+        if act is not None:
+            all_kinds[act.name] = "_input"
+        nvfp4_re = re.compile(
+            re.escape(_MTP_EXPERTS_PREFIX)
+            + rf"(?P<expert>\d+)\.(?P<proj>gate|up|down)_proj\.(?P<kind>{'|'.join(map(re.escape, all_kinds))})$"
+        )
+
+        # Mirror nvfp4_banks.py: only keep optional static activation scales when every expert carries all 3 projections.
+        keep_input = False
+        if act is not None:
+            experts_seen: set[int] = set()
+            act_seen: set[tuple[int, str]] = set()
+            for file in iter_weight_files(model_path):
+                with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                    for name in f.keys():
+                        m = nvfp4_re.match(name)
+                        if m is None:
+                            continue
+                        exp = int(m["expert"])
+                        experts_seen.add(exp)
+                        if m["kind"] == act.name:
+                            act_seen.add((exp, m["proj"]))
+            keep_input = bool(experts_seen) and len(act_seen) == len(experts_seen) * 3
+
+        def locate_nvfp4(name: str):
+            m = nvfp4_re.match(name)
+            if m is None:
+                return None
+            return int(m["expert"]), m["proj"] + all_kinds[m["kind"]]
+
+        global_recip = stored["weight_global"].reciprocal
+        input_recip = act.reciprocal if act is not None else False
+        if keep_input or act is None:
+            raw_pieces = iter_extra_layer_expert_pieces(model_path, _MTP_EXPERTS_PREFIX, locate_nvfp4)
+        else:
+            # Drop partial optional input_scale tensors while still refusing unknown keys and incomplete mandatory roles.
+            from freetoken.moe.expert_pieces import per_expert_pieces
+
+            found: dict[str, tuple[str, int, str]] = {}
+            unknown: list[str] = []
+            for file in iter_weight_files(model_path):
+                with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                    for name in f.keys():
+                        if not name.startswith(_MTP_EXPERTS_PREFIX):
+                            continue
+                        m = nvfp4_re.match(name)
+                        if m is None:
+                            unknown.append(name)
+                        elif m["kind"] != act.name:
+                            found[name] = (file, int(m["expert"]), m["proj"] + base_kinds[m["kind"]])
+            if unknown:
+                raise ValueError(
+                    f"{model_path}: the experts under {_MTP_EXPERTS_PREFIX}* use a format this reader does not support, "
+                    f"e.g. {sorted(unknown)[:3]}"
+                )
+            if not found:
+                raise ValueError(f"{model_path} has no routed experts under {_MTP_EXPERTS_PREFIX}*")
+
+            def _nvfp4_tensors():
+                for file in dict.fromkeys(file for file, _, _ in found.values()):
+                    with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                        yield from ((name, f.get_tensor(name)) for name, where in found.items() if where[0] == file)
+
+            raw_pieces = per_expert_pieces(_nvfp4_tensors(), lambda name: (0, *found[name][1:]), tensors_per_expert=9)
+
+        def _convert():
+            for layer_id, e0, e1, piece in raw_pieces:
+                out = {}
+                for role, tensor in piece.items():
+                    if role.endswith("_global"):
+                        tensor = (1.0 / tensor.float()) if global_recip else tensor.float()
+                    elif role.endswith("_input"):
+                        tensor = (1.0 / tensor.float()) if input_recip else tensor.float()
+                    out[role] = tensor
+                yield layer_id, e0, e1, out
+
+        return _convert()
 
     def locate(name: str):
         m = _MTP_EXPERT_RE.match(name)
