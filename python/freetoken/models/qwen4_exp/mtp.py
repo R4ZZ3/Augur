@@ -29,7 +29,7 @@ from freetoken.utils import torch_dtype
 
 from .hc import GatedResidual
 from .model import Qwen4ExpDecoderLayer
-from .weight import iter_mtp_expert_pieces, iter_mtp_weights
+from .weight import _mtp_expert_scheme, iter_mtp_expert_pieces, iter_mtp_weights
 
 if TYPE_CHECKING:
     from freetoken.layers.embedding import VocabParallelEmbedding
@@ -266,7 +266,7 @@ class Qwen4ExpMTPDraft(BaseOP):
             not pack
             and not nextn
             and os.getenv("FREETOKEN_MTP_FP8", "0") == "1"
-            and (base_quant is None or base_quant.scheme_for_name("mtp.layers.0.mlp.experts") is None)
+            and _mtp_expert_scheme(base_quant) is None
         )
         if mtp_fp8_otf:
             quant = _wrap_quant_fp8_mtp_experts(base_quant)
@@ -294,7 +294,7 @@ class Qwen4ExpMTPDraft(BaseOP):
         elif nextn:
             banks = nextn_expert_banks(model_path, device)
         else:
-            pieces = iter_mtp_expert_pieces(model_path)
+            pieces = iter_mtp_expert_pieces(model_path, quant_config=base_quant)
             if mtp_fp8_otf:
                 from freetoken.utils import init_logger
 
