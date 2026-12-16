@@ -691,3 +691,68 @@ def test_kv_status_and_opencode_session_fallback(monkeypatch):
     assert _extract_session_id(req_fallback) == "opencode-42"
     assert _extract_session_id(req_blank_primary) == "opencode-43"
 
+
+def test_queue_depth_and_queue_ms_headers_and_telemetry():
+    from freetoken.server.openai_api import _augur_response_headers, _augur_start_headers, _build_augur_telemetry
+
+    state = _TelemetryFakeState([])
+    state.config.max_running_req = 1
+    state.ack_map = {1: [], 2: [], 3: []}  # 1 running + 2 waiting -> queue_depth = 2
+    req = SimpleNamespace(headers={"x-session-id": "lane-a"})
+
+    start_hdrs = _augur_start_headers(state, req)
+    assert start_hdrs["x-augur-queue-depth"] == "2"
+
+    timings = _sample_timings()
+    timings["queue_ms"] = 47.5
+    telemetry = _build_augur_telemetry(state, timings, prompt_tokens=1000, cached_tokens=800, session_id="lane-a")
+    assert telemetry["queue_depth"] == 2
+    assert telemetry["queue_ms"] == pytest.approx(47.5)
+
+    resp_hdrs = _augur_response_headers(start_hdrs, telemetry)
+    assert resp_hdrs["x-augur-queue-depth"] == "2"
+    assert resp_hdrs["x-augur-queue-ms"] == "47.50"
+
+
+def test_spec_route_hooks_per_session_ema_cache():
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    hooks = SpecRouteHooks(num_layers=2, num_experts=4, stripes=1, top_k=2, rows=2, record_dir=None, predictor_path=None)
+    hooks._session_ema_max = 2
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(2, 2, dtype=torch.int64))
+    hooks.miss_base = torch.zeros(1, dtype=torch.int64)
+    hooks.ema = torch.zeros(2, 4)
+    hooks.last = torch.zeros(2, 4)
+    hooks.anchor = torch.zeros(2, 4)
+    hooks.target_hidden = torch.zeros(1, 4)
+    hooks.stats = torch.zeros(8, dtype=torch.int64)
+
+    # Session A warms EMA
+    hooks.begin_request(1, session_id="sess-A")
+    hooks.ema.fill_(0.75)
+    hooks.last.fill_(1.0)
+    hooks.anchor.fill_(-2.0)
+    hooks.rounds = 3
+
+    # Switch to Session B -> A is saved, B starts cold
+    hooks.begin_request(2, session_id="sess-B")
+    assert float(hooks.ema.sum()) == 0.0
+    hooks.ema.fill_(0.25)
+    hooks.rounds = 2
+
+    # Switch back to Session A -> restored warm without cold-start reset
+    hooks.begin_request(3, session_id="sess-A")
+    assert torch.allclose(hooks.ema, torch.full((2, 4), 0.75))
+    assert torch.allclose(hooks.last, torch.full((2, 4), 1.0))
+    assert torch.allclose(hooks.anchor, torch.full((2, 4), -2.0))
+    hooks.rounds = 1
+
+    # Session C saves after 1 round, evicting oldest (sess-B) since max=2 and sess-A was touched
+    hooks.begin_request(4, session_id="sess-C")
+    hooks.rounds = 1
+    hooks.begin_request(5, session_id="sess-D")
+    assert "sess-A" in hooks._session_ema
+    assert "sess-C" in hooks._session_ema
+    assert "sess-B" not in hooks._session_ema
+
+

@@ -121,6 +121,11 @@ class SpecRouteHooks(StripedDemandHooks):
         self.hybrid_cpu_cap = 1
         self.hybrid_cpu_thresh = 0.30
         self.auto_split = False
+        # Bounded per-session EMA/last/anchor cache so alternating multi-agent
+        # sessions (e.g. 2-4 Gnomon workspaces) keep warm routing state.
+        self._session_ema: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._session_ema_max = max(1, int(os.environ.get("FREETOKEN_SPEC_SESSION_CACHE", "16") or "16"))
+        self._active_session_id: str | None = None
 
     # -- setup -----------------------------------------------------------------------
 
@@ -504,15 +509,42 @@ class SpecRouteHooks(StripedDemandHooks):
         if self.early is not None:
             torch.cuda.current_stream().wait_stream(self.pdemand.stream)
 
-    def begin_request(self, uid: int) -> None:
+    def _save_session_ema(self) -> None:
+        sid = self._active_session_id
+        if not sid or self.rounds <= 0:
+            return
+        if sid in self._session_ema:
+            del self._session_ema[sid]
+        self._session_ema[sid] = (
+            self.ema.detach().clone(),
+            self.last.detach().clone(),
+            self.anchor.detach().clone(),
+        )
+        while len(self._session_ema) > self._session_ema_max:
+            oldest = next(iter(self._session_ema))
+            del self._session_ema[oldest]
+
+    def begin_request(self, uid: int, session_id: str | None = None) -> None:
         self._join_early()
         if uid != self.uid:
             if self.rounds:
+                self._save_session_ema()
                 self._finish_request()
             self.rounds = self.tokens = 0
-            self.ema.zero_()
-            self.last.zero_()
-            self.anchor.zero_()
+            cached = self._session_ema.get(session_id) if session_id else None
+            if cached is not None:
+                c_ema, c_last, c_anchor = cached
+                self.ema.copy_(c_ema)
+                self.last.copy_(c_last)
+                self.anchor.copy_(c_anchor)
+                # Touch LRU order
+                del self._session_ema[session_id]
+                self._session_ema[session_id] = cached
+            else:
+                self.ema.zero_()
+                self.last.zero_()
+                self.anchor.zero_()
+            self._active_session_id = session_id
             self.target_hidden.zero_()
             self.stats.zero_()
             self.early_issued = False

@@ -137,12 +137,27 @@ def _state_kv_used_pct(state: Any) -> float:
     return round(100.0 * used / total, 2)
 
 
+def _state_queue_depth(state: Any) -> int:
+    stats = getattr(state, "stats", None)
+    if stats is not None:
+        waiting = getattr(stats, "waiting_requests", None)
+        if isinstance(waiting, int) and waiting >= 0:
+            return waiting
+    ack_map = getattr(state, "ack_map", None)
+    if isinstance(ack_map, dict):
+        config = getattr(state, "config", None)
+        max_running = int(getattr(config, "max_running_req", 1) or 1)
+        return max(0, len(ack_map) - max(1, max_running))
+    return 0
+
+
 def _augur_start_headers(state: Any, request: Request | None) -> dict[str, str]:
     kv_pct = _state_kv_used_pct(state)
     headers: dict[str, str] = {
         "x-augur-kv-used-pct": f"{kv_pct:.2f}",
         "x-augur-kv-status": _kv_status(kv_pct),
         "x-augur-moe-slots": str(_state_moe_slots(state)),
+        "x-augur-queue-depth": str(_state_queue_depth(state)),
     }
     session_id = _extract_session_id(request)
     if session_id is not None:
@@ -167,6 +182,8 @@ def _build_augur_telemetry(
     spec_accept_rate: float | None = None
     kv_used_pct = _state_kv_used_pct(state)
     moe_dc: float | None = None
+    queue_ms: float | None = None
+    queue_depth = _state_queue_depth(state)
 
     if cache_report:
         cache_hit_ratio = 0.0
@@ -196,6 +213,8 @@ def _build_augur_telemetry(
                 spec_accept_rate = round(max(0.0, min(1.0, draft_acc / draft_n)), 4)
             if timings.get("moe_demand_copies_per_step") is not None:
                 moe_dc = round(float(timings["moe_demand_copies_per_step"]), 3)
+            if timings.get("queue_ms") is not None:
+                queue_ms = round(float(timings["queue_ms"]), 2)
 
     telemetry: dict[str, Any] = {
         "cache_hit_ratio": cache_hit_ratio,
@@ -206,6 +225,8 @@ def _build_augur_telemetry(
         "kv_status": _kv_status(kv_used_pct),
         "moe_demand_copies_per_step": moe_dc,
         "moe_slots": _state_moe_slots(state),
+        "queue_depth": queue_depth,
+        "queue_ms": queue_ms,
     }
     if session_id is not None:
         telemetry["session_id"] = session_id
@@ -229,6 +250,10 @@ def _augur_response_headers(
         headers["x-augur-spec-accept-rate"] = f"{telemetry['spec_accept_rate']:.4f}"
     if telemetry.get("moe_demand_copies_per_step") is not None:
         headers["x-augur-moe-demand-copies-per-step"] = f"{telemetry['moe_demand_copies_per_step']:.3f}"
+    if telemetry.get("queue_depth") is not None:
+        headers["x-augur-queue-depth"] = str(int(telemetry["queue_depth"]))
+    if telemetry.get("queue_ms") is not None:
+        headers["x-augur-queue-ms"] = f"{float(telemetry['queue_ms']):.2f}"
     return headers
 
 
