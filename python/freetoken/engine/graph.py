@@ -140,10 +140,10 @@ def _load_nvml():
 def _nvml_free_memory(device: torch.device) -> int | None:
     """Query NVML physical device free VRAM in bytes, or None on any failure.
 
-    On Windows/WSL2 WDDM, cudaMemGetInfo can over-report free dedicated VRAM
-    compared to NVML because WDDM dynamically budgets shared memory. Taking
-    min(cuda_free, nvml_free) prevents auto-sizing from spilling into slow
-    shared host RAM.
+    On Windows/WSL2 WDDM, cudaMemGetInfo can diverge from NVML free dedicated
+    VRAM (e.g., +271 MiB discrepancy measured on RTX 4080 WDDM). Taking
+    min(cuda_free, nvml_free) keeps auto-sizing conservative without assuming
+    CUDA ordinals equal NVML indices on multi-GPU or CUDA_VISIBLE_DEVICES hosts.
     """
     lib = _load_nvml()
     if lib is None:
@@ -160,14 +160,23 @@ def _nvml_free_memory(device: torch.device) -> int | None:
         except Exception:  # noqa: BLE001
             rc = -1
         if rc != 0:
-            idx = device.index if device.index is not None else torch.cuda.current_device()
-            rc = lib.nvmlDeviceGetHandleByIndex_v2(int(idx), ctypes.byref(handle))
+            # Never assume CUDA ordinal == NVML index when multiple GPUs or
+            # CUDA_VISIBLE_DEVICES remapping may be active; only fall back to
+            # index 0 when NVML and CUDA both report exactly one physical GPU.
+            if os.environ.get("CUDA_VISIBLE_DEVICES"):
+                return None
+            nvml_count = ctypes.c_int(0)
+            if lib.nvmlDeviceGetCount_v2(ctypes.byref(nvml_count)) != 0 or nvml_count.value != 1:
+                return None
+            if torch.cuda.device_count() != 1:
+                return None
+            rc = lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
         if rc != 0:
             return None
         mem = _NvmlMemory()
         if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
             return None
-        return int(mem.free) if mem.free > 0 else None
+        return int(mem.free)
     except Exception:  # noqa: BLE001
         return None
 
@@ -176,7 +185,7 @@ def get_free_memory(device: torch.device) -> int:
     cuda_free = torch.cuda.mem_get_info(device)[0]
     if _is_wddm_platform():
         nvml_free = _nvml_free_memory(device)
-        if nvml_free is not None and nvml_free > 0:
+        if nvml_free is not None:
             return min(cuda_free, nvml_free)
     return cuda_free
 
