@@ -215,6 +215,8 @@ def test_sse_keepalive_pings_do_not_corrupt_json_or_finish_reason(monkeypatch):
         "moe_demand_copies_per_step": 18.25,
         "moe_slots": 2150,
         "session_id": "gnomon-sess_01",
+        "queue_depth": 0,
+        "queue_ms": 1.2,
     }
 
 
