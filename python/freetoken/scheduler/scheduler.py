@@ -399,15 +399,16 @@ class Scheduler(SchedulerIOMixin):
                     # a timings_per_token request gets the snapshot on every reply, growing
                     if msg.finished or req.sampling_params.timings_per_token:
                         msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
-                        msg.timings["kv_used_pct"] = prefree_kv_pct
-                        if msg.finished:
-                            _stamp_moe_telemetry(
-                                getattr(self, "engine", None),
-                                msg.timings,
-                                uid=req.uid,
-                                active_batch_size=len(batch.reqs),
-                                max_running_req=int(getattr(getattr(self, "config", None), "max_running_req", 1) or 1),
-                            )
+                        if msg.timings is not None:
+                            msg.timings["kv_used_pct"] = prefree_kv_pct
+                            if msg.finished:
+                                _stamp_moe_telemetry(
+                                    getattr(self, "engine", None),
+                                    msg.timings,
+                                    uid=req.uid,
+                                    active_batch_size=len(batch.reqs),
+                                    max_running_req=int(getattr(getattr(self, "config", None), "max_running_req", 1) or 1),
+                                )
                     finished = msg.finished
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -482,7 +483,7 @@ class Scheduler(SchedulerIOMixin):
             # a timings_per_token request gets the snapshot on every reply, growing
             if msg.finished or req.sampling_params.timings_per_token:
                 msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
-                if msg.finished:
+                if msg.finished and msg.timings is not None:
                     _stamp_moe_telemetry(
                         getattr(self, "engine", None),
                         msg.timings,
