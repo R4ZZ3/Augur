@@ -152,3 +152,35 @@ def test_iter_mtp_expert_pieces_bf16_stacked_unchanged(tmp_path):
     layer_id, e0, e1, p = pieces[0]
     assert (layer_id, e0, e1) == (0, 0, 2)
     assert set(p) == {"gate_up", "down"}
+
+
+def test_mtp_draft_hub_id_uses_draft_quant_config_not_target(monkeypatch):
+    """Cross-quant MTP swap via HF Hub ID (e.g. FP8 1207 MTP draft on NVFP4 target) must read draft's QuantConfig."""
+    from types import SimpleNamespace
+    import freetoken.models.qwen4_exp.mtp as mtp_mod
+    import freetoken.utils as ft_utils
+
+    fp8_hf_cfg = {
+        "quantization_config": {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+        }
+    }
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(ft_utils, "cached_load_hf_config", lambda path: fp8_hf_cfg if path == "Qwen/Qwen4-35B-A3B-FP8" else {})
+
+    def _fake_init(self, config, target_model, quant=None):
+        captured["draft_quant"] = quant
+        raise RuntimeError("stop-after-quant-resolution")
+
+    monkeypatch.setattr(mtp_mod.Qwen4ExpMTPDraft, "__init__", _fake_init)
+    target_cfg = SimpleNamespace(quant=_compressed_tensors_nvfp4_quant())
+    with pytest.raises(RuntimeError, match="stop-after-quant-resolution"):
+        mtp_mod.Qwen4ExpMTPDraft.load(target_cfg, None, "Qwen/Qwen4-35B-A3B-FP8", torch.device("cpu"), torch.bfloat16)
+
+    dq = captured["draft_quant"]
+    assert dq is not None
+    scheme = _mtp_expert_scheme(dq)
+    assert scheme is not None and str(scheme.kind) == "fp8_block"

@@ -334,3 +334,47 @@ All 6 boots failed attempt `1/2` (`probe_ttft=4.20-4.51s > 3.55s`) and passed at
 | `fp8_v6_joint_ft_w768` (`w=768`, experimental) | **58.62 / 57.50** | **35.85** | 56.61 / 58.42 | 56.06 | 2.698 | `+0.67%` `[-0.34, +1.72]` (`153/278`; B1 `-1.22%`, B2 `+2.61%`; exploratory Coding `+3.54%`; vs. `v4`: `+0.39%` `[-0.39, +1.19]`) |
 
 - **Verdict:** `fp8_v6_joint_ft_w768` achieved the highest pooled decode/E2E (exploratory Coding `+3.54%` vs. `v3_w512`), while `v6` vs. `v4` (`+0.39%`, 95% CI `[-0.39%, +1.19%]`) is inconclusive. Because the primary pooled 95% CI crosses zero (`[-0.34%, +1.72%]`), block deltas reversed (`-1.22%` / `+2.61%`), and exact hybrid cross-policy parity remains open, **`v3_mtp_scratch_h8_w512` remains the FP8 default.** Next planned ablation: matched-data `w=512` training on the balanced `v6` mix plus predictor/DMA step profiling.
+
+---
+
+## 10. Reasoning-Compressed Qwen4 Variants: Swift-FP8 & ThinkingCap-NVFP4 (Exploratory 12-Prompt Trials, Dec 16, 2026)
+
+All numbers in this section are **exploratory single-pass 12-prompt trials** (math, logic, coding, systems, agentic; greedy `temperature=0.0`, Native Windows RTX 4080 16 GB) rather than 278-req counterbalanced ABBA confirmations; regex check counts (`chk`) measure pattern coverage on final content.
+
+### A. `ukisai/Swift-Qwen4-35B-A3B-FP8` (`--preset qwen4-swift-fp8`)
+
+We collected 44 Swift FP8 trace shards (`5,440` valid traces, `472,439` verify steps across 6 buckets: `real_oc`, `real_pi`, `gnomon`, `long_code`, `math`, `prose_mt`) and trained a lean `w=512` `strictfut + mult` predictor (`predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt`, `367.13 MB`, SHA-256 `ec116578e738fd4a`, hosted on `RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor`).
+
+- **Held-out offline replay (`464` reqs, `40,117` steps):**
+  - `2,150` fixed `dc/step`: Plain LRU `71.265`, stock `v3_w512` (zero-shot) `60.339`, earlier `swift_w768` `56.544`, **`swift_v8c_ft_v3_w512` `56.270`** (`2,150` auto `54.866`, `4,800` fixed `23.135`).
+- **Live RTX 4080 16 GB exploratory trial (`k=3`, `2,150` slots, `--ple-backend auto -> disk`, `max_tokens=2048`):**
+
+| Arm (`Swift-Qwen4-FP8`, 12 Prompts) | VRAM (MiB) | Probe TTFT | Tot Decode | Med Decode | Wall (s) | `AL` | `dc/step` | Regex Check |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `swift_lru` *(Plain LRU)* | 14,130 | 3.66s | 45.58 | 48.25 | 392.3s | 3.026 | - | 8/12 |
+| `swift_native_w768` *(earlier `w=768`)* | 14,175 | 4.30s | 55.49 (`+21.7%`) | 57.93 (`+20.1%`) | 340.6s | 2.916 | 60.39 | 9/12 |
+| **`swift_v8c_ft_v3_w512` *(preset default)*** | 14,185 | 3.74s | **56.82** (`+24.7%`) | **59.92** (`+24.2%`) | **331.0s** (`-15.6%`) | 2.987 | 63.49 | **9/12** |
+
+### B. `bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4` (`--preset thinkingcap-nvfp4`)
+
+Commit `cd5a43b` added `compressed-tensors` and `modelopt` NVFP4 MTP expert loading so `ThinkingCap-Qwen4-35B-A3B-NVFP4` boots single-repo out of the box. Comparing `mtp.fc_embedding.weight` shows its bundled MTP head differs from stock `1207` MTP (`cos=0.8658`, whereas stock NVFP4 and FP8 `1207` MTP match at `cos=1.0000`). Passing `--speculative-draft-model-path Qwen/Qwen4-35B-A3B-FP8` (or a local `Qwen4-35B-A3B-FP8` directory) swaps in the `870 MiB` FP8 `1207` MTP head onto ThinkingCap for a `+367 MiB` VRAM delta at matched `3,800` slots.
+
+- **Live RTX 4080 16 GB exploratory trial (`k=4`, `--ple-backend disk` + `FREETOKEN_PLE_CACHE_MB=2048`, `max_tokens=3072`):**
+
+| Arm (12 Prompts, `max_tokens=3072`) | Slots | VRAM (MiB) | Probe TTFT | Tokens (Think / Ans chars) | Tot Decode | Med Decode | Wall (s) | `AL` | `dc/step` | `stop` | Regex Check |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Stock Qwen4-NVFP4 + LRU (`1207` MTP) | 3,800 | 14,932 | 2.25s | 22,600 (`63.7k / 13.4k`) | 75.98 | 81.67 | 325.2s | 3.172 | - | 7/12 | 7/12 |
+| Stock Qwen4-NVFP4 + `v1` (`1207` MTP) | 3,800 | 14,963 | 2.10s | 22,944 (`63.0k / 17.6k`) | **90.61** | **99.31** | 279.1s | 3.104 | **37.50** | 6/12 | 8/12 |
+| ThinkingCap NVFP4 + LRU *(bundled MTP)* | 3,800 | **13,813** | 1.76s | 21,199 (`45.1k / 28.8k`) | 61.99 | 65.31 | 363.9s | 2.502 | - | 8/12 | **12/12** |
+| ThinkingCap NVFP4 + `v1` *(bundled MTP)* | 3,800 | 13,859 | 2.56s | 21,967 (`56.9k / 19.8k`) | 69.90 (`+12.8%`) | 74.91 (`+14.7%`) | 344.5s | 2.480 | 43.23 | 7/12 | 10/12 |
+| ThinkingCap NVFP4 + `v1` *(`--moe-cache-auto`)* | **4,016** | 14,246 | 1.99s | 21,519 (`53.8k / 22.5k`) | 73.55 | 79.94 | 317.3s | 2.510 | 41.05 | 8/12 | 10/12 |
+| **ThinkingCap NVFP4 + `v1` + `1207` FP8 MTP swap** | 3,800 | 14,226 | 2.17s | 21,700 (`52.3k / 22.3k`) | **87.74** (`+25.5%` vs bundled `v1`) | **99.23** (`+32.5%` vs bundled `v1`) | **274.1s** | **3.118** | 40.50 | **8/12** | **11/12** |
+
+One-command benchmarks via `scripts/bench_ab.py`:
+
+```bash
+python scripts/bench_ab.py --preset qwen4-swift-fp8 --model ukisai/Swift-Qwen4-35B-A3B-FP8
+python scripts/bench_ab.py --preset thinkingcap-nvfp4 --model bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4
+# Optional: swap in the official 1207 FP8 MTP head onto ThinkingCap NVFP4:
+python scripts/bench_ab.py --preset thinkingcap-nvfp4 --model bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4 --draft Qwen/Qwen4-35B-A3B-FP8
+```

@@ -111,6 +111,16 @@ python scripts/bench_ab.py \
   --preset qwen4-fp8 \
   --model Qwen/Qwen4-35B-A3B-FP8
 
+# Swift-Qwen4-35B-A3B-FP8 (reasoning-compressed FP8 + native lean w=512 predictor)
+python scripts/bench_ab.py \
+  --preset qwen4-swift-fp8 \
+  --model ukisai/Swift-Qwen4-35B-A3B-FP8
+
+# ThinkingCap-Qwen4-35B-A3B-NVFP4 (compressed-tensors NVFP4 + native NVFP4 MTP; add --draft Qwen/Qwen4-35B-A3B-FP8 to swap in the 1207 FP8 MTP head)
+python scripts/bench_ab.py \
+  --preset thinkingcap-nvfp4 \
+  --model bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4
+
 # Inkling 2 Mini (DSpark)
 python scripts/bench_ab.py \
   --preset inkling2 \

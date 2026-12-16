@@ -251,7 +251,7 @@ class Qwen4ExpMTPDraft(BaseOP):
             quant = _pack_quant(model_path)
         elif nextn:
             quant = nextn_quant(model_path)
-        elif os.path.isdir(model_path):
+        else:
             from freetoken.layers.quantization import QuantConfig
             from freetoken.utils import cached_load_hf_config
 
@@ -259,8 +259,6 @@ class Qwen4ExpMTPDraft(BaseOP):
                 cached_load_hf_config(model_path),
                 name_map=getattr(config.quant, "name_map", None),
             )
-        else:
-            quant = None
         base_quant = quant if quant is not None else config.quant
         mtp_fp8_otf = (
             not pack
