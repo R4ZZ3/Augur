@@ -78,16 +78,26 @@ class TestTokenSuffixAutomaton:
             min_match = rng.randint(3, 6)
             sam = TokenSuffixAutomaton()
             sam.extend_many(seq)
-            res = sam.query(k=k, min_match=min_match)
-            if res is None:
-                continue
-            match_len, cont = res
-            assert match_len >= min_match
-            assert len(cont) == k
+            res = sam.query(k=k, min_match=min_match, max_hops=1024)
             pos = len(seq) - 1
+            # Brute-force longest eligible historical match (cand < pos, cand + k <= pos)
+            best_len = 0
+            for mlen in range(pos, min_match - 1, -1):
+                suffix = seq[pos - mlen + 1 : pos + 1]
+                for cand in range(mlen - 1, pos - k + 1):
+                    if seq[cand - mlen + 1 : cand + 1] == suffix:
+                        best_len = mlen
+                        break
+                if best_len:
+                    break
+            if best_len == 0:
+                assert res is None, f"Unexpected match {res} when brute-force found none for seq={seq}"
+                continue
+            assert res is not None, f"Missed valid match of len {best_len} for seq={seq}"
+            match_len, cont = res
+            assert match_len == best_len, f"Expected longest len {best_len}, got {match_len}"
+            assert len(cont) == k
             suffix = seq[pos - match_len + 1 : pos + 1]
-            # Verify there exists a strictly earlier historical occurrence ending at cand < pos
-            # with cand + k <= pos whose suffix and k-token continuation match exactly.
             found = False
             for cand in range(match_len - 1, pos - k + 1):
                 if seq[cand - match_len + 1 : cand + 1] == suffix and seq[cand + 1 : cand + 1 + k] == cont:
@@ -95,16 +105,43 @@ class TestTokenSuffixAutomaton:
                     break
             assert found, f"Invalid SAM match {res} for seq={seq}"
 
-    def test_compaction_keeps_tokens_bounded_and_valid(self):
+    def test_compaction_keeps_tokens_bounded_and_avoids_repeated_rebuilds(self, monkeypatch):
         sam = TokenSuffixAutomaton(max_tokens=256)
-        for i in range(600):
-            sam.extend(i % 17)
+        rebuilds = 0
+        orig_reset = TokenSuffixAutomaton._reset_states
+
+        def _counting_reset(inst):
+            nonlocal rebuilds
+            if inst is sam:
+                rebuilds += 1
+            orig_reset(inst)
+
+        monkeypatch.setattr(TokenSuffixAutomaton, "_reset_states", _counting_reset)
+        # Fill to exact cap, then do 30 small 3-token appends via extend_many (live cache path)
+        sam.extend_many([i % 17 for i in range(256)])
+        assert rebuilds == 0
+        for step in range(30):
+            base = 256 + step * 3
+            sam.extend_many([(base + j) % 17 for j in range(3)])
+        # 90 tokens added past 256 with half-window headroom (128): MUST rebuild AT MOST ONCE!
+        assert rebuilds == 1, f"Expected 1 compaction rebuild, got {rebuilds}"
         assert len(sam.tokens) <= 256
         res = sam.query(k=4, min_match=5)
         assert res is not None
-        assert len(res[1]) == 4
-        # Pattern is periodic mod 17; next 4 tokens after 599 % 17 must be (600..603) % 17
-        assert res[1] == [(600 + j) % 17 for j in range(4)]
+        nxt = 256 + 30 * 3
+        assert res[1] == [(nxt + j) % 17 for j in range(4)]
+
+        # Also test through RequestSuffixCache with absolute input_ids progress preserved!
+        cache = RequestSuffixCache(min_match=5, max_tokens=256)
+        seq = [i % 17 for i in range(256)]
+        req = _make_fake_req(seq, uid=99, table_idx=0)
+        assert cache.propose_for_req(req, k=3) == [(256 + j) % 17 for j in range(3)]
+        for step in range(10):
+            base = 256 + step * 3
+            seq.extend([(base + j) % 17 for j in range(3)])
+            req = _make_fake_req(seq, uid=99, table_idx=0)
+            got = cache.propose_for_req(req, k=3)
+            assert got == [(base + 3 + j) % 17 for j in range(3)]
 
     def test_per_step_query_latency_under_100us_on_16k_prompt(self):
         rng = random.Random(42)
@@ -163,7 +200,14 @@ class TestRequestSuffixCacheAndMtpIntegration:
         assert stats is not None and stats.queries == 1 and stats.hits == 0
         assert cache.get_req_stats(req2) is None
 
-    def test_mtp_proposer_populates_state_hidden_and_skips_chain_on_hit(self):
+    def test_mtp_proposer_populates_state_hidden_and_skips_chain_on_hit(self, monkeypatch):
+        from freetoken.spec.mtp import proposer as proposer_mod
+
+        monkeypatch.setattr(
+            proposer_mod,
+            "make_device_tensor",
+            lambda data, dtype, device: torch.tensor(data, dtype=dtype, device=device),
+        )
         p = object.__new__(MTPProposer)
         p.k = 3
         p.device = torch.device("cpu")

@@ -141,7 +141,11 @@ class TokenSuffixAutomaton:
             return
         if len(self.tokens) + len(new_tokens) > self.max_tokens:
             combined = self.tokens + list(new_tokens)
-            tail = combined[-self.max_tokens :]
+            # Leave ~half a window of headroom so subsequent small appends do not
+            # trigger a full rebuild on every decode step.
+            half = max(128, self.max_tokens // 2)
+            keep = min(self.max_tokens, max(half, len(new_tokens)))
+            tail = combined[-keep:]
             self.tokens = []
             self._reset_states()
             for pos, tok in enumerate(tail):
