@@ -8,7 +8,7 @@
 
 > *"A production line, you see. Its workers, you monitor. Future needs, you learn."*
 
-Large MoE models do not fit in consumer VRAM. **Augur** splits them across **VRAM + Host RAM + NVMe SSD**, runs the **exact expert weights** of the checkpoint you load (zero extra quantization, zero expert dropping), and uses lightweight trace-trained predictors to keep hot experts on GPU so speculative decoding stays fast instead of thrashing PCIe.
+Large MoE models do not fit in consumer VRAM. **Augur** spans **VRAM + Host RAM + Gen4 NVMe SSD** (hot experts and KV in VRAM, cold experts in pinned RAM, automatic disk PLE streaming, and opt-in same-process NVMe prefix spill/restore), runs the **exact expert weights** of the checkpoint you load (zero extra quantization, zero expert dropping), and uses lightweight trace-trained predictors to keep hot experts on GPU so speculative decoding stays fast instead of thrashing PCIe.
 
 Runs natively on **Windows 11 (zero WSL2, CUDA 13)**, **WSL2**, and **Linux x86_64**.
 
@@ -114,11 +114,15 @@ Greedy (`temperature=0.0`) decode throughput on the same RTX 4080 16 GB + 64 GB 
 ### Key Verified Numbers (RTX 4080 16 GB)
 - **Qwen4-35B-A3B NVFP4 (`1207` MTP `k=4`, `3,800` slots, Native Windows):**
   - 40-prompt suite: **`113.7 med / 114.5 tot tok/s`** (`+22.9%`, `40/40` wins vs. LRU) with pinned PLE (`44 GB` RAM), or **`112.5 / 112.0 tok/s`** in `~25 GB` RAM with `--ple-backend disk` + `FREETOKEN_PLE_CACHE_MB=2048` (`+10.8%` `[+2.8, +20.5]` over uncached disk PLE; fits 32 GB RAM PCs).
-  - Quiet-host 278-prompt confirmation (`b5e5f103` `1207` MTP): **`92.6 med / 90.6 tot tok/s`** (`57.3 E2E`) for default `v1_scratch`.
+  - Quiet-host 278-prompt confirmation (`b5e5f103` `1207` MTP): **`92.6 med / 90.6 tot tok/s`** (`57.3 E2E`) for default `v1_scratch`. In a separate paired 278-prompt quiet-host run (`v1_scratch` baseline `89.87`), the opt-in hybrid-aligned candidate `nvfp4_v9_C_ft_pair_g085_w512` measured **`89.87 -> 93.18 tok/s`** (`+3.68%`, session-clustered CI `[+2.66%, +4.71%]` conditional on these boots, `92.57 -> 95.33` med, `191/278` wins, `11/11` buckets positive), while an earlier higher-VRAM daytime run measured `81.09 -> 73.58 tok/s` (`-9.26%`, `[-11.22%, -7.25%]`; WDDM paging remains a hypothesis). Both hybrid runs matched `33/278` response hashes (`222/278` equal completion counts); a separate GPU-only `--moe-strategy offload` (`FREETOKEN_OVERLAP_RESIDENT=0`) check matched `10/10` exact SHA-256 hashes (offload only). Held opt-in pending independent quiet-host replication and hybrid parity sign-off.
   - Earlier pre-1207 snapshot (`7d83fac3`, `AL=2.40`) 278-prompt ABBA: `76.7 / 76.2 tok/s` (`+20.4%` `[+19.4, +21.5]`, `277/278` wins vs. LRU).
 - **Qwen4-35B-A3B FP8 (`1207` MTP `k=3`, `2,150` slots, `--ple-backend auto -> disk`, `31.9 GiB` RAM, Native Windows):**
   - 278-prompt ABBA: **`63.3 med / 61.6 tot tok/s`** (`61.1` B1 vs. `45.7` LRU B1, `+33.7%` `[+31.8, +35.7]`); quiet-host confirmation `57.8 / 57.1 tok/s` (`35.8 E2E`).
   - Opt-in adaptive PCIe/CPU split (`FREETOKEN_SPEC_AUTO_SPLIT=1 FREETOKEN_SPEC_MAX_FETCH=16`): `+3.68%` `[+2.80, +4.52]` vs. experimental `v5_gnomon` on FP8 (`211/278`, `11/11` buckets) and `+1.23%` `[+0.59, +1.86]` vs. experimental `v4` on NVFP4; kept opt-in (`0` default).
+- **Opt-in Zero-VRAM Suffix Automaton (`FREETOKEN_SPEC_SUFFIX_DRAFT=1`, `0 MiB` persistent VRAM):**
+  - Request-local host-RAM suffix automaton on top of greedy BS1 MTP (see [`AGENTS.md`](AGENTS.md) for full details). GPU-only `--moe-strategy offload` (`FREETOKEN_OVERLAP_RESIDENT=0`) matched `10/10` exact SHA-256 hashes at `min_match=5` on both FP8 and NVFP4. On an exploratory reversed 2-block ABBA at `min_match=10` (reused 32-prompt suite = `20` edit-reuse + `12` non-copy, prompt-clustered conditional 95% CIs): tested edit-reuse speedups were **`+8.75%`** (`[+6.56%, +10.86%]`, `38/40` wins) on NVFP4 (`-2.40%` on non-copy; `36/64` hybrid hashes) and **`+2.69%`** (`[+1.38%, +4.14%]`, `30/40` wins) on FP8 (`+0.55%` on non-copy; `34/64` hybrid hashes).
+- **Opt-in Same-Process Tier-2 NVMe Radix KV+GDN Cache (`FREETOKEN_KV_NVME_DIR=<fast_nvme_dir>`, `TP=1`):**
+  - Spills evicted `hybrid_radix` prefixes (`QSAKVCache + LinearStatePool + MTP KV`) to local Gen4 NVMe (`192.2 MiB` for a `20,480`-token Qwen4-NVFP4 snapshot) and restores them on demand in **`102.5 to 112.1 ms`** (v1 restore component sum: unbuffered read + `CRC32` check before GPU write + pinned H2D), vs. an estimated `~4.2s` cold-minus-warm wall difference (which includes spill and differing outputs). Across 3 ping-pong rounds (`max_tokens=64`, greedy), `3/3` restored responses matched their warm in-VRAM SHA-256 references (`0/3` matched chunked cold prefill; `0` errors; `0` `.nvkv` files after `CacheManager.flush()`).
 - **Exploratory 12-prompt trials on reasoning-compressed variants (RTX 4080 16 GB):**
   - **`ukisai/Swift-Qwen4-35B-A3B-FP8`** (`2,150` slots, native lean `w=512` predictor): **`56.82 tot / 59.92 med tok/s`** (`+24.7%` vs. LRU, `-61.2s` wall).
   - **`bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4`** (`3,800` slots, bundled NVFP4 MTP): `69.90 tot / 74.91 med tok/s` (`+12.8%` vs. LRU, `~1.08 GiB` lower VRAM; `4,016` auto slots -> `73.55 / 79.94 tok/s`); swapping in the official `1207` FP8 MTP head from a local directory lifted decode to **`87.74 tot / 99.23 med tok/s`** (`AL=3.118`, `274.1s` wall vs. Stock `279.1s`).
@@ -135,14 +139,14 @@ Greedy (`temperature=0.0`) decode throughput on the same RTX 4080 16 GB + 64 GB 
 ## How Augur Works
 
 ```text
-[1. Auto 3-Tier Memory]        [2. Trace-Trained Predictor]     [3. 3-Way Hybrid Execution]
+[1. 3-Tier Memory Stack]       [2. Trace-Trained Predictor]     [3. 3-Way Hybrid Execution]
 VRAM (hot experts + KV)        Lightweight neural predictor     GPU computes resident hits
 + Host RAM (cold experts)  ->  scores which experts are     ->  in parallel with PCIe fetches
-+ NVMe SSD (auto disk PLE)     needed over upcoming steps       and AVX-512 CPU cold misses
++ Gen4 NVMe (PLE + Tier-2 KV)  needed over upcoming steps       and AVX-512 CPU cold misses
 ```
 
-1. **Auto VRAM + RAM + SSD placement:** `--moe-cache-auto` sizes the GPU expert cache safely (respecting Windows WDDM headroom), while `--ple-backend auto` checks live available host RAM and platform pin budgets to pick `pinned` RAM (e.g., 96 to 128 GB+ for FP8, 64 GB for NVFP4) or direct NVMe `disk` streaming (e.g., FP8 on 64 GB RAM or NVFP4 on 32 GB RAM).
-2. **Learned eviction & admission:** Instead of naive LRU (which thrashes during speculative verification), a CUDA-graphed predictor evicts experts least likely to recur and sends one-off cold misses to a non-evicting scratch buffer or the CPU lane.
+1. **Auto VRAM + RAM + NVMe placement:** `--moe-cache-auto` sizes the GPU expert cache safely (respecting Windows WDDM headroom), `--ple-backend auto` picks `pinned` RAM or direct NVMe `disk` streaming based on live RAM, and opt-in `FREETOKEN_KV_NVME_DIR` (`TP=1`, same-process) spills evicted `hybrid_radix` prefixes (`KV + GDN + MTP KV`) to local Gen4 NVMe (`102.5 to 112.1 ms` v1 restore sum measured on a `20,480`-token snapshot).
+2. **Learned eviction, admission & opt-in suffix drafting:** Instead of naive LRU (which thrashes during speculative verification), a CUDA-graphed predictor evicts experts least likely to recur and sends one-off cold misses to a non-evicting scratch buffer or the CPU lane. For heavy code editing and file rewrites, opt-in `FREETOKEN_SPEC_SUFFIX_DRAFT=1` adds a zero-VRAM host-RAM suffix automaton on top of MTP.
 3. **3-way overlap:** Resident GPU hits run immediately while missed experts transfer over PCIe and cold misses execute concurrently on AVX-512 CPU threads.
 
 <details>
@@ -175,6 +179,7 @@ python tools/predictor_cli.py serve-config --model qwen4-mtp --vram 16 --collect
 Augur exposes a standard OpenAI-compatible `/v1/chat/completions` server tested with **OpenCode**, **Pi**, **Gnomon**, and other OpenAI-compatible coding agents:
 
 - **Tool calling & reasoning parsers** built in (`qwen3_coder`, `qwen3`, `inkling2`, plus `reasoning_effort="none"|"off"` support).
+- **Same-process NVMe prefix spill/restore & suffix draft (opt-in):** Set `FREETOKEN_KV_NVME_DIR=<fast_nvme_dir>` (`TP=1`) to spill evicted `hybrid_radix` prefixes to local Gen4 NVMe (`102.5 to 112.1 ms` v1 restore sum measured on a `20,480`-token snapshot), and set `FREETOKEN_SPEC_SUFFIX_DRAFT=1` for tested code-edit reuse workloads (`0 MiB` persistent VRAM).
 - **SSE keep-alives during long prefills:** Emits `: keep-alive` pings (`FREETOKEN_SSE_KEEPALIVE_S=5.0`), recording `0/241` mid-turn HTTP disconnects in multi-turn harness trials.
 - **Session routing memory & optional telemetry:** Reads `x-session-id` (or `x-opencode-session`) for per-session routing EMA caching and emits optional `x-augur-*` headers + end-of-turn `augur_telemetry` (`kv_used_pct`, `kv_status`, `queue_depth`, `queue_ms`, `cache_hit_ratio`, `prefill_ms`, `decode_tps`, `spec_accept_rate`, `moe_demand_copies_per_step`).
 
@@ -237,6 +242,7 @@ See [`AGENTS.md`](AGENTS.md) for Qwen4-NVFP4 and Inkling 2 Mini manual server co
 | **Dec 2026 (W1)** | **Inkling 2 Mini & Qwen4 DFlash2** | CUDA-graphed DSpark + SpecDec++ (**1.47x to 2.02x** vs. Strata); day-0 Qwen4 DFlash2 + 3-way NVFP4 overlap + pruned FP8 draft head (**96.5 tok/s**, `+28.0%` vs. LRU) |
 | **Dec 2026 (W2)** | **Native Windows + Disk PLE + `1207` MTP** | Zero-WSL2 Windows CUDA 13 port, native Win32 NVMe disk PLE (`21.7 GiB` RAM for 32 GB PCs) + Hot-PLE RAM cache (`+10.8%`), AVX-512F FP8 CPU kernel, `114.5 tok/s` NVFP4 / `66.1 tok/s` FP8 |
 | **Dec 2026 (W3)** | **Agent Telemetry, Auto-Probe & Model Variants** | Engine `--ple-backend auto`, SSE keep-alives, per-session routing EMA + queue/KV telemetry, torch-free `ft probe` CLI, hardened opt-in `auto_split`, NVFP4 MTP loader (`ThinkingCap-NVFP4`), and native lean `w=512` `Swift-Qwen4-FP8` support |
+| **Dec 2026 (W4)** | **Tier-2 NVMe KV Cache & Zero-VRAM Suffix Draft** | Opt-in same-process (`TP=1`) Gen4 NVMe Radix KV+GDN prefix spill/restore (`102.5 to 112.1 ms` v1 restore sum on a `20,480`-token snapshot, `3/3` warm-VRAM exact SHA-256 parity, `0` `.nvkv` files after `CacheManager.flush()`), opt-in Zero-VRAM Suffix Automaton MTP drafter (`+8.75%` NVFP4 / `+2.69%` FP8 on tested edit reuse at `min_match=10`; `10/10` offload parity at `min_match=5`), Windows WDDM/MTP hardening, and opt-in `nvfp4_v9_C` candidate (`89.87 -> 93.18 tok/s`, `+3.68%` quiet vs. `81.09 -> 73.58`, `-9.26%` higher-VRAM; held opt-in) |
 
 </details>
 
