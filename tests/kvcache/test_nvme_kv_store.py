@@ -783,3 +783,115 @@ class TestNvmeKvStoreUnit:
         store.close()
         assert store._atexit_cb is None
         assert store.kv_cache is None and store.linear_state_pool is None and store.mtp_kv_cache is None
+
+    def test_scheduler_rebuild_preserves_store_on_pre_teardown_rejection_and_rebinds_on_success(
+        self, monkeypatch, tmp_path: Path
+    ):
+        """Pre-teardown rebuild rejection must keep NVMe entries and all 3 pool references intact
+        (subsequent lookup/spill still work); a successful teardown resize releases old pool refs
+        at the teardown boundary and rebinds new pools afterwards."""
+        from freetoken.kvcache.base import CacheRebuildRejected
+        from freetoken.scheduler.scheduler import Scheduler
+
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+
+        page_size = 64
+        kv1 = _FakeQsaPool(num_pages=4, page_size=page_size)
+        mtp1 = _FakeQsaPool(num_pages=4, page_size=page_size, num_layers=1)
+        lsp1 = _FakeLinearStatePool(num_slots=4)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-sched-rebuild",
+            page_size=page_size,
+            radix_lookahead=False,
+            kv_cache=kv1,
+            linear_state_pool=lsp1,
+            mtp_kv_cache=mtp1,
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv1,
+            linear_state_pool=lsp1,
+            mtp_kv_cache=mtp1,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        try:
+            keys_a = torch.arange(100, 100 + 128, dtype=torch.int64)
+            assert store.save_snapshot(keys_a, _pages_to_kv_indices([0, 1], page_size), mamba_slot=0) is True
+            assert store.num_entries == 1
+
+            pt1 = torch.zeros((4, 4 * page_size), dtype=torch.int32)
+            cm = CacheManager(
+                num_pages=4,
+                page_size=page_size,
+                page_table=pt1,
+                type="hybrid_radix",
+                linear_state_pool=lsp1,
+                radix_lookahead=False,
+                nvme_store=store,
+            )
+
+            sched = Scheduler.__new__(Scheduler)
+            sched.prefill_manager = types.SimpleNamespace(runnable=False)
+            sched.decode_manager = types.SimpleNamespace(runnable=False)
+            sched.device = torch.device("cpu")
+            sched.config = types.SimpleNamespace(tp_info=types.SimpleNamespace(size=1), max_extend_tokens=8192)
+            sched.cache_manager = cm
+            sched.table_manager = types.SimpleNamespace(rebuild=lambda pt: None, token_pool=pt1)
+            sched.spec = types.SimpleNamespace(proposer=types.SimpleNamespace(kv=mtp1))
+
+            # 1. Pre-teardown rejection: on_before_teardown MUST NOT run; store stays intact & usable!
+            def _reject_before_teardown(**kw):
+                sched.engine.rebuild_teardown_started = False
+                raise CacheRebuildRejected("budget exceeded before teardown")
+
+            sched.engine = types.SimpleNamespace(
+                rebuild_runtime_cache=_reject_before_teardown,
+                rebuild_teardown_started=False,
+                num_pages=4,
+                page_table=pt1,
+                kv_cache=kv1,
+                linear_state_pool=lsp1,
+            )
+            with pytest.raises(CacheRebuildRejected):
+                Scheduler.rebuild_cache(sched, num_pages=6)
+
+            assert store.num_entries == 1
+            assert store.kv_cache is kv1 and store.linear_state_pool is lsp1 and store.mtp_kv_cache is mtp1
+            assert store.lookup(keys_a) is not None
+            keys_b = torch.arange(500, 500 + 128, dtype=torch.int64)
+            assert store.save_snapshot(keys_b, _pages_to_kv_indices([2, 3], page_size), mamba_slot=1) is True
+            assert store.num_entries == 2
+
+            # 2. Successful teardown resize: on_before_teardown drops refs BEFORE realloc, then rebind!
+            kv2 = _FakeQsaPool(num_pages=6, page_size=page_size)
+            mtp2 = _FakeQsaPool(num_pages=6, page_size=page_size, num_layers=1)
+            lsp2 = _FakeLinearStatePool(num_slots=6)
+            pt2 = torch.zeros((4, 6 * page_size), dtype=torch.int32)
+            saw_released_at_teardown = []
+
+            def _accept_and_reallocate(*, on_before_teardown=None, **_kw):
+                sched.engine.rebuild_teardown_started = True
+                assert on_before_teardown is not None
+                on_before_teardown()
+                saw_released_at_teardown.append(
+                    (store.kv_cache is None, store.linear_state_pool is None, store.mtp_kv_cache is None, store.num_entries)
+                )
+                sched.engine.num_pages = 6
+                sched.engine.page_table = pt2
+                sched.engine.kv_cache = kv2
+                sched.engine.linear_state_pool = lsp2
+                sched.cache_manager.linear_state_pool = lsp2
+                sched.spec.proposer.kv = mtp2
+
+            sched.engine.rebuild_runtime_cache = _accept_and_reallocate
+            Scheduler.rebuild_cache(sched, num_pages=6)
+
+            assert saw_released_at_teardown == [(True, True, True, 0)]
+            assert store.kv_cache is kv2 and store.linear_state_pool is lsp2 and store.mtp_kv_cache is mtp2
+            assert store.num_entries == 0
+        finally:
+            store.close()

@@ -227,25 +227,26 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.synchronize(self.device)
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
-        if (
-            (num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None)
-            and self.cache_manager.nvme_store is not None
-        ):
-            # Drop old KV/GDN/MTP pool references before reallocation so peak VRAM doesn't hold both.
-            self.cache_manager.nvme_store.release_pools()
+        nvme_store = getattr(self.cache_manager, "nvme_store", None)
+        resize_pools = num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None
+        rebuild_kw: dict[str, object] = {}
+        if resize_pools and nvme_store is not None:
+            # Release old KV/GDN/MTP pool references only AFTER validation passes, right at
+            # the engine teardown boundary before old tensors are freed and new ones allocated.
+            rebuild_kw["on_before_teardown"] = nvme_store.release_pools
         self.engine.rebuild_runtime_cache(
             moe_cache_size=moe_cache_size, num_pages=num_pages, num_mamba_slots=num_mamba_slots,
-            num_swa_pages=num_swa_pages,
+            num_swa_pages=num_swa_pages, **rebuild_kw,
         )
-        if num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None:
+        if resize_pools:
             # Any of these resizes invalidates the prefix cache: a KV resize leaves stale page
             # indices, a mamba resize leaves stale GDN-snapshot slot ids, and a window-pool resize
             # (num_swa_pages) reallocates the SWA/window token pool, leaving stale slot ids in the
             # radix tree. Rebuild the prefix cache + reclaim the resized free-lists.
             self.cache_manager.rebuild(self.engine.num_pages, self.engine.page_table)
-            if self.cache_manager.nvme_store is not None:
+            if nvme_store is not None:
                 mtp_kv = getattr(getattr(self.spec, "proposer", None), "kv", None) if self.spec is not None else None
-                self.cache_manager.nvme_store.rebind_pools(
+                nvme_store.rebind_pools(
                     kv_cache=self.engine.kv_cache,
                     linear_state_pool=self.engine.linear_state_pool,
                     mtp_kv_cache=mtp_kv,
@@ -374,8 +375,9 @@ class Scheduler(SchedulerIOMixin):
 
     def shutdown(self) -> None:
         torch.cuda.synchronize(self.device)
-        if self.cache_manager.nvme_store is not None:
-            self.cache_manager.nvme_store.close()
+        nvme_store = getattr(self.cache_manager, "nvme_store", None)
+        if nvme_store is not None:
+            nvme_store.close()
         self.sync_all_ranks()
         self.engine.shutdown()
 
