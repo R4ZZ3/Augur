@@ -65,7 +65,8 @@ def _spans_sub(spans: Spans, cut: Spans) -> Spans:
 
 class CacheManager:
     def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str,
-                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False):
+                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False,
+                 nvme_store=None):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
@@ -101,6 +102,7 @@ class CacheManager:
         # radix_lookahead keys position i by (t_i, t_{i+1}), so a hit also matches the token after it and a draft whose KV slot i depends on t_{i+1} (MTP) never reuses a slot written for a different next token
         assert not (radix_lookahead and self.is_swa), "the SWA radix cache keeps token keys"
         self.radix_lookahead = radix_lookahead
+        self.nvme_store = nvme_store if self.is_hybrid else None
 
     # ----- capability hooks (defaults; plugged-in pools may narrow them) -----
     supports_runtime_rebuild = True
@@ -147,8 +149,72 @@ class CacheManager:
         if self.is_hybrid:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
             m = self.prefix_cache.match_prefix(ids)
+            if self.nvme_store is not None:
+                m = self._maybe_restore_from_nvme(ids, m)
             return MatchResult(
                 HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value)
+        return self.prefix_cache.match_prefix(ids)
+
+    def _maybe_restore_from_nvme(self, ids: torch.Tensor, vram_match):
+        """If NVMe holds a strictly longer exact prefix match and unlocked VRAM can seat it
+        plus the incoming request, promote it back into HybridRadixCache."""
+        store = self.nvme_store
+        if store is None:
+            return vram_match
+        entry = store.lookup(ids, min_len=vram_match.cached_len)
+        if entry is None:
+            return vram_match
+        need_pages = entry.prefix_len // self.page_size
+        # Require unlocked capacity for the restored prefix + at least 1 extend page, and
+        # 1 GDN slot for the restored snapshot + 3 for the incoming request (live + ping-pong).
+        if self.available_size < entry.prefix_len + self.page_size:
+            return vram_match
+        if self.mamba_available_size < 4:
+            return vram_match
+
+        # Build page offsets before reserving pages so an allocation failure here cannot leak slots.
+        try:
+            offsets = torch.arange(self.page_size, dtype=torch.int32, device=self.device)
+        except Exception:
+            return vram_match
+
+        reserved_pages = None
+        dst_kv_indices = None
+        mamba_slot = None
+        restored_ok = False
+        try:
+            with store.pin_entry(entry.key_digest):
+                reserved_pages = self._allocate(need_pages)
+                dst_kv_indices = (reserved_pages.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+                self.ensure_mamba_slots(1)
+                if self.linear_state_pool.num_free_slots < 1:
+                    self.free_slots = torch.cat([self.free_slots, reserved_pages])
+                    reserved_pages = None
+                    # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
+                    return self.prefix_cache.match_prefix(ids)
+                mamba_slot = self.linear_state_pool.alloc(1)[0]
+                restored_ok = store.restore_snapshot(entry, dst_kv_indices, mamba_slot)
+        except Exception:
+            if mamba_slot is not None:
+                self.linear_state_pool.free([mamba_slot])
+            if reserved_pages is not None:
+                self.free_slots = torch.cat([self.free_slots, reserved_pages])
+            return self.prefix_cache.match_prefix(ids)
+
+        if not restored_ok:
+            if mamba_slot is not None:
+                self.linear_state_pool.free([mamba_slot])
+            if reserved_pages is not None:
+                self.free_slots = torch.cat([self.free_slots, reserved_pages])
+            # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
+            return self.prefix_cache.match_prefix(ids)
+
+        prefix_len, mamba_exist = self.prefix_cache.insert(entry.keys_cpu, dst_kv_indices, mamba_slot)
+        reserved_pages = None  # ownership transferred to prefix_cache (or freed below)
+        if prefix_len > 0:
+            self._free(dst_kv_indices[:prefix_len])
+        if mamba_exist:
+            self.linear_state_pool.free([mamba_slot])
         return self.prefix_cache.match_prefix(ids)
 
     @property
@@ -187,8 +253,12 @@ class CacheManager:
     def ensure_mamba_slots(self, n: int) -> None:
         """Free GDN state slots until >= ``n`` are available by tombstoning LRU tree snapshots
         (evict_mamba), returning their slots + any freed KV to the pools."""
+        on_evict = self.nvme_store.save_snapshot if self.nvme_store is not None else None
         while self.linear_state_pool.num_free_slots < n:
-            er = self.prefix_cache.evict_mamba(n - self.linear_state_pool.num_free_slots)
+            er = self.prefix_cache.evict_mamba(
+                n - self.linear_state_pool.num_free_slots,
+                on_evict_snapshot=on_evict,
+            )
             if not er.mamba_slots:
                 break
             self.linear_state_pool.free(er.mamba_slots)
@@ -717,6 +787,8 @@ class CacheManager:
         # reclaim the whole LinearStatePool free-list (else those slots leak -> admission hangs).
         if self.is_hybrid:
             self.linear_state_pool.reclaim_all_slots()
+        if self.nvme_store is not None:
+            self.nvme_store.clear()
 
     @contextmanager
     def lazy_free_region(self):
@@ -739,11 +811,13 @@ class CacheManager:
         """Evict every unlocked prefix-cache entry and return the number of tokens freed."""
         evictable = (self.prefix_cache.full_evictable_size if (self.is_hybrid or self.is_swa)
                      else self.prefix_cache.size_info.evictable_size)
-        evicted = self._evict(evictable)
+        evicted = self._evict(evictable, spill=False)
         self._free(evicted)
+        if self.nvme_store is not None:
+            self.nvme_store.clear()
         return len(evicted)
 
-    def _evict(self, need: int) -> torch.Tensor:
+    def _evict(self, need: int, *, spill: bool = True) -> torch.Tensor:
         if self.is_swa:
             # Evicting KV leaf nodes drops their swa slots too -> return both pools.
             ev = self.prefix_cache.evict_full(need)
@@ -751,7 +825,8 @@ class CacheManager:
             return ev.kv_indices
         if self.is_hybrid:
             # Evicting KV leaf nodes drops their GDN snapshots too -> return both pools.
-            er = self.prefix_cache.evict_full(need)
+            on_evict = self.nvme_store.save_snapshot if (spill and self.nvme_store is not None) else None
+            er = self.prefix_cache.evict_full(need, on_evict_snapshot=on_evict)
             if er.mamba_slots:
                 self.linear_state_pool.free(er.mamba_slots)
             return er.kv_indices

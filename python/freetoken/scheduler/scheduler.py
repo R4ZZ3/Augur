@@ -104,6 +104,22 @@ class Scheduler(SchedulerIOMixin):
         # virtual full-token coordinate; model-specific tiers ride the plug-ins -- DSV4's
         # window/cmp/idx shadows via swa_pool, Gemma's swa via swa_pool, GDN state via
         # linear_state_pool. No model supplies its own manager.
+        radix_lookahead = self.spec is not None and self.spec.radix_lookahead
+        nvme_store = None
+        if config.cache_type == "hybrid_radix":
+            from freetoken.kvcache.nvme_kv_store import NvmeKvStore
+
+            mtp_kv = getattr(getattr(self.spec, "proposer", None), "kv", None) if self.spec is not None else None
+            nvme_store = NvmeKvStore.from_env(
+                model_id=config.model_path,
+                kv_cache=self.engine.kv_cache,
+                linear_state_pool=self.engine.linear_state_pool,
+                page_size=config.page_size,
+                device=self.device,
+                radix_lookahead=radix_lookahead,
+                mtp_kv_cache=mtp_kv,
+                tp_size=config.tp_info.size,
+            )
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type,
             linear_state_pool=self.engine.linear_state_pool,
@@ -112,7 +128,8 @@ class Scheduler(SchedulerIOMixin):
                 (g.sliding_window for g in config.model_config.kv_cache_group_specs() if g.is_swa),
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
-            radix_lookahead=self.spec is not None and self.spec.radix_lookahead,
+            radix_lookahead=radix_lookahead,
+            nvme_store=nvme_store,
         )
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
@@ -210,16 +227,30 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.synchronize(self.device)
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
+        nvme_store = getattr(self.cache_manager, "nvme_store", None)
+        resize_pools = num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None
+        rebuild_kw: dict[str, object] = {}
+        if resize_pools and nvme_store is not None:
+            # Release old KV/GDN/MTP pool references only AFTER validation passes, right at
+            # the engine teardown boundary before old tensors are freed and new ones allocated.
+            rebuild_kw["on_before_teardown"] = nvme_store.release_pools
         self.engine.rebuild_runtime_cache(
             moe_cache_size=moe_cache_size, num_pages=num_pages, num_mamba_slots=num_mamba_slots,
-            num_swa_pages=num_swa_pages,
+            num_swa_pages=num_swa_pages, **rebuild_kw,
         )
-        if num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None:
+        if resize_pools:
             # Any of these resizes invalidates the prefix cache: a KV resize leaves stale page
             # indices, a mamba resize leaves stale GDN-snapshot slot ids, and a window-pool resize
             # (num_swa_pages) reallocates the SWA/window token pool, leaving stale slot ids in the
             # radix tree. Rebuild the prefix cache + reclaim the resized free-lists.
             self.cache_manager.rebuild(self.engine.num_pages, self.engine.page_table)
+            if nvme_store is not None:
+                mtp_kv = getattr(getattr(self.spec, "proposer", None), "kv", None) if self.spec is not None else None
+                nvme_store.rebind_pools(
+                    kv_cache=self.engine.kv_cache,
+                    linear_state_pool=self.engine.linear_state_pool,
+                    mtp_kv_cache=mtp_kv,
+                )
             if num_pages is not None:
                 # token_pool is sized to the page table; only a KV-page resize reallocates it.
                 # A mamba-only rebuild leaves the page table untouched, so skip this (else it
@@ -344,6 +375,9 @@ class Scheduler(SchedulerIOMixin):
 
     def shutdown(self) -> None:
         torch.cuda.synchronize(self.device)
+        nvme_store = getattr(self.cache_manager, "nvme_store", None)
+        if nvme_store is not None:
+            nvme_store.close()
         self.sync_all_ranks()
         self.engine.shutdown()
 

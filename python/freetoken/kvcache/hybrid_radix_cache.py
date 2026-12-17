@@ -16,7 +16,7 @@ from __future__ import annotations
 import heapq
 import time
 from dataclasses import dataclass
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -148,7 +148,11 @@ class HybridRadixCache:
             cur = cur.parent
 
     # ---------------------------------------------------------------- eviction (dual)
-    def evict_full(self, num_tokens: int) -> EvictResult:
+    def evict_full(
+        self,
+        num_tokens: int,
+        on_evict_snapshot: Optional[Callable[[torch.Tensor, torch.Tensor, int], None]] = None,
+    ) -> EvictResult:
         """Evict KV tokens by LRU over UNLOCKED LEAF nodes (an internal node's KV is a prefix
         dependency for all descendants). Frees each evicted node's snapshot too."""
         leaves = [n for n in self._leaves() if n.ref_count == 0]
@@ -158,6 +162,8 @@ class HybridRadixCache:
             node = heapq.heappop(leaves)
             if node.ref_count != 0 or not node.is_leaf() or node.is_root():
                 continue
+            if on_evict_snapshot is not None and node.mamba_value is not None:
+                on_evict_snapshot(self._collect_keys(node), self._collect_kv(node), node.mamba_value)
             freed += node.length
             kv.append(node.value)
             self.full_evictable -= node.length
@@ -168,7 +174,11 @@ class HybridRadixCache:
                 heapq.heappush(leaves, parent)
         return EvictResult(torch.cat(kv) if kv else self.empty, mamba)
 
-    def evict_mamba(self, num: int) -> EvictResult:
+    def evict_mamba(
+        self,
+        num: int,
+        on_evict_snapshot: Optional[Callable[[torch.Tensor, torch.Tensor, int], None]] = None,
+    ) -> EvictResult:
         """Evict GDN snapshots by LRU over UNLOCKED snapshot-bearing nodes -- internal nodes
         too. Internal node -> TOMBSTONE (free the slot, keep KV + children). Leaf node -> free
         both KV and slot and unlink, then cascade-delete any KV-only tombstone leaves it exposes
@@ -180,6 +190,8 @@ class HybridRadixCache:
             node = heapq.heappop(cands)
             if node.mamba_value is None or node.mamba_ref_count != 0 or node.is_root():
                 continue
+            if on_evict_snapshot is not None:
+                on_evict_snapshot(self._collect_keys(node), self._collect_kv(node), node.mamba_value)
             if node.is_leaf() and node.ref_count == 0:
                 kv.append(node.value)
                 self.full_evictable -= node.length
@@ -245,6 +257,15 @@ class HybridRadixCache:
             total += n.length
             n = n.parent
         return total
+
+    def _collect_keys(self, node: RadixTreeNode) -> torch.Tensor:
+        keys: List[torch.Tensor] = []
+        n = node
+        while not n.is_root():
+            keys.append(n._key)
+            n = n.parent
+        keys.reverse()
+        return torch.cat(keys) if keys else torch.empty(0, dtype=torch.int64, device="cpu")
 
     def _collect_kv(self, node: RadixTreeNode) -> torch.Tensor:
         vals: List[torch.Tensor] = []
