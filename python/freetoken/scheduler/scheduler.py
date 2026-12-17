@@ -104,6 +104,21 @@ class Scheduler(SchedulerIOMixin):
         # virtual full-token coordinate; model-specific tiers ride the plug-ins -- DSV4's
         # window/cmp/idx shadows via swa_pool, Gemma's swa via swa_pool, GDN state via
         # linear_state_pool. No model supplies its own manager.
+        radix_lookahead = self.spec is not None and self.spec.radix_lookahead
+        nvme_store = None
+        if config.cache_type == "hybrid_radix":
+            from freetoken.kvcache.nvme_kv_store import NvmeKvStore
+
+            mtp_kv = getattr(getattr(self.spec, "proposer", None), "kv", None) if self.spec is not None else None
+            nvme_store = NvmeKvStore.from_env(
+                model_id=config.model_path,
+                kv_cache=self.engine.kv_cache,
+                linear_state_pool=self.engine.linear_state_pool,
+                page_size=config.page_size,
+                device=self.device,
+                radix_lookahead=radix_lookahead,
+                mtp_kv_cache=mtp_kv,
+            )
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type,
             linear_state_pool=self.engine.linear_state_pool,
@@ -112,7 +127,8 @@ class Scheduler(SchedulerIOMixin):
                 (g.sliding_window for g in config.model_config.kv_cache_group_specs() if g.is_swa),
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
-            radix_lookahead=self.spec is not None and self.spec.radix_lookahead,
+            radix_lookahead=radix_lookahead,
+            nvme_store=nvme_store,
         )
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)

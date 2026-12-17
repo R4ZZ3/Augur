@@ -1,0 +1,499 @@
+from __future__ import annotations
+
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+from freetoken.kvcache.nvme_kv_store import NvmeKvStore, compute_nvme_schema_hash
+from freetoken.scheduler.cache import CacheManager
+
+
+class _FakeQsaPool:
+    def __init__(
+        self,
+        num_pages: int,
+        page_size: int,
+        *,
+        num_layers: int = 2,
+        kv_heads: int = 2,
+        head_dim: int = 16,
+        index_ratio: int = 4,
+        index_dim: int = 8,
+        mrope: bool = False,
+        device: torch.device = torch.device("cpu"),
+    ) -> None:
+        self.kv_format = types.SimpleNamespace(name="nvfp4")
+        self._index_ratio = index_ratio
+        self._index_fp8 = True
+        self._kv_buffer = torch.zeros(
+            (2, num_layers, num_pages, page_size, kv_heads, head_dim),
+            dtype=torch.uint8,
+            device=device,
+        )
+        self._scale_buffer = torch.zeros(
+            (2, num_layers, num_pages * page_size, kv_heads, 2),
+            dtype=torch.uint8,
+            device=device,
+        )
+        self._cmp_k_buffer = torch.zeros(
+            (num_layers, num_pages * page_size // index_ratio + 4, index_dim),
+            dtype=torch.uint8,
+            device=device,
+        )
+        self._rope_positions = (
+            torch.zeros((num_pages * page_size, 3), dtype=torch.int32, device=device)
+            if mrope
+            else None
+        )
+
+
+class _FakeLinearStatePool:
+    def __init__(self, num_slots: int = 8, device: torch.device = torch.device("cpu")) -> None:
+        self._num_slots = num_slots
+        self.num_slots = num_slots
+        self.padding_slot = 0
+        self._free_slots = list(range(1, num_slots))
+        self.conv_states = torch.zeros((3, num_slots, 16, 3), dtype=torch.bfloat16, device=device)
+        self.recurrent_states = torch.zeros((3, num_slots, 4, 8, 8), dtype=torch.float32, device=device)
+        self.slot_states = {
+            "ple_conv": torch.zeros((1, num_slots, 16, 2), dtype=torch.bfloat16, device=device),
+            "ple_ngram_ctx": torch.zeros((1, num_slots, 2), dtype=torch.int32, device=device),
+        }
+
+    @property
+    def num_free_slots(self) -> int:
+        return len(self._free_slots)
+
+    def alloc(self, n: int) -> list[int]:
+        assert len(self._free_slots) >= n
+        out = [self._free_slots.pop() for _ in range(n)]
+        return out
+
+    def free(self, slots: list[int]) -> None:
+        for s in slots:
+            assert s not in self._free_slots and s != self.padding_slot
+            self._free_slots.append(s)
+
+    def reclaim_all_slots(self) -> None:
+        self._free_slots = list(range(1, self._num_slots))
+
+
+def _pages_to_kv_indices(page_ids: list[int], page_size: int) -> torch.Tensor:
+    out = []
+    for p in page_ids:
+        out.extend(range(p * page_size, (p + 1) * page_size))
+    return torch.tensor(out, dtype=torch.int32)
+
+
+def _make_pending_req(tokens: list[int]):
+    t = torch.tensor(tokens, dtype=torch.int32)
+    return types.SimpleNamespace(input_ids=t, input_len=len(tokens))
+
+
+class TestNvmeKvStoreUnit:
+    def test_bit_exact_save_and_restore_across_scrambled_pages_and_slots(self, tmp_path: Path):
+        page_size = 64
+        kv = _FakeQsaPool(num_pages=10, page_size=page_size, mrope=True)
+        mtp = _FakeQsaPool(num_pages=10, page_size=page_size, num_layers=1, mrope=True)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-test",
+            page_size=page_size,
+            radix_lookahead=True,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            mtp_kv_cache=mtp,
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            mtp_kv_cache=mtp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        try:
+            # Populate scrambled non-monotonic source pages [5, 1, 7, 3] and GDN slot 2
+            src_pages = [5, 1, 7, 3]
+            src_kv = _pages_to_kv_indices(src_pages, page_size)
+            src_slot = 2
+            gen = torch.Generator().manual_seed(12345)
+
+            orig_kv = torch.randint(0, 255, (2, 2, 4, page_size, 2, 16), dtype=torch.uint8, generator=gen)
+            orig_scale = torch.randint(0, 255, (2, 2, 4 * page_size, 2, 2), dtype=torch.uint8, generator=gen)
+            orig_cmp = torch.randint(0, 255, (2, 4 * page_size // 4, 8), dtype=torch.uint8, generator=gen)
+            orig_rope = torch.randint(0, 1000, (4 * page_size, 3), dtype=torch.int32, generator=gen)
+            orig_conv = torch.randn((3, 16, 3), generator=gen).to(torch.bfloat16)
+            orig_rec = torch.randn((3, 4, 8, 8), dtype=torch.float32, generator=gen)
+            orig_ple = torch.randn((1, 16, 2), generator=gen).to(torch.bfloat16)
+            orig_ng = torch.tensor([[42, 99]], dtype=torch.int32)
+            orig_mtp_kv = torch.randint(0, 255, (2, 1, 4, page_size, 2, 16), dtype=torch.uint8, generator=gen)
+
+            kv._kv_buffer[:, :, src_pages] = orig_kv
+            kv._scale_buffer[:, :, src_kv.long()] = orig_scale
+            kv._cmp_k_buffer[:, (src_kv[::4] // 4).long()] = orig_cmp
+            kv._rope_positions[src_kv.long()] = orig_rope
+            lsp.conv_states[:, src_slot] = orig_conv
+            lsp.recurrent_states[:, src_slot] = orig_rec
+            lsp.slot_states["ple_conv"][:, src_slot] = orig_ple
+            lsp.slot_states["ple_ngram_ctx"][:, src_slot] = orig_ng
+            mtp._kv_buffer[:, :, src_pages] = orig_mtp_kv
+
+            keys = torch.arange(100, 100 + 4 * page_size, dtype=torch.int64)
+            assert store.save_snapshot(keys, src_kv, src_slot) is True
+            assert store.saves == 1
+            assert store.num_entries == 1
+
+            # Destructively zero ALL pools
+            kv._kv_buffer.zero_()
+            kv._scale_buffer.zero_()
+            kv._cmp_k_buffer.zero_()
+            kv._rope_positions.zero_()
+            lsp.conv_states.zero_()
+            lsp.recurrent_states.zero_()
+            for t in lsp.slot_states.values():
+                t.zero_()
+            mtp._kv_buffer.zero_()
+
+            # Lookup and restore into completely different pages [0, 6, 2, 4] and GDN slot 5!
+            query = torch.cat([keys, torch.tensor([999, 998], dtype=torch.int64)])
+            entry = store.lookup(query, min_len=0)
+            assert entry is not None and entry.prefix_len == 4 * page_size
+
+            dst_pages = [0, 6, 2, 4]
+            dst_kv = _pages_to_kv_indices(dst_pages, page_size)
+            dst_slot = 5
+            assert store.restore_snapshot(entry, dst_kv, dst_slot) is True
+            assert store.restores == 1
+
+            assert torch.equal(kv._kv_buffer[:, :, dst_pages], orig_kv)
+            assert torch.equal(kv._scale_buffer[:, :, dst_kv.long()], orig_scale)
+            assert torch.equal(kv._cmp_k_buffer[:, (dst_kv[::4] // 4).long()], orig_cmp)
+            assert torch.equal(kv._rope_positions[dst_kv.long()], orig_rope)
+            assert torch.equal(lsp.conv_states[:, dst_slot], orig_conv)
+            assert torch.equal(lsp.recurrent_states[:, dst_slot], orig_rec)
+            assert torch.equal(lsp.slot_states["ple_conv"][:, dst_slot], orig_ple)
+            assert torch.equal(lsp.slot_states["ple_ngram_ctx"][:, dst_slot], orig_ng)
+            assert torch.equal(mtp._kv_buffer[:, :, dst_pages], orig_mtp_kv)
+        finally:
+            store.close()
+
+    def test_cache_manager_ping_pong_spill_restore_and_integrity(self, tmp_path: Path):
+        page_size = 64
+        num_pages = 8  # 512 tokens total VRAM
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-test",
+            page_size=page_size,
+            radix_lookahead=False,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        cm = CacheManager(
+            num_pages=num_pages,
+            page_size=page_size,
+            page_table=page_table,
+            type="hybrid_radix",
+            linear_state_pool=lsp,
+            radix_lookahead=False,
+            nvme_store=store,
+        )
+        try:
+            # Session A: 6 pages = 384 tokens inserted into HybridRadixCache
+            pages_a = cm._allocate(6)
+            offsets = torch.arange(page_size, dtype=torch.int32)
+            kv_a = (pages_a.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_a = lsp.alloc(1)[0]
+            # Stamp distinct payload for Session A
+            kv._kv_buffer[:, :, (pages_a // page_size).long()] = 0x5A
+            lsp.recurrent_states[:, slot_a] = 3.25
+            keys_a = torch.arange(1000, 1000 + 384, dtype=torch.int32)
+            cm.prefix_cache.insert(keys_a, kv_a, slot_a)
+            cm.check_integrity()
+
+            # Session B: needs 6 pages -> evicts Session A -> automatically spills A to NVMe!
+            pages_b = cm._allocate(6)
+            kv_b = (pages_b.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_b = lsp.alloc(1)[0]
+            kv._kv_buffer[:, :, (pages_b // page_size).long()] = 0x3C
+            lsp.recurrent_states[:, slot_b] = -7.5
+            keys_b = torch.arange(5000, 5000 + 384, dtype=torch.int32)
+            cm.prefix_cache.insert(keys_b, kv_b, slot_b)
+            cm.check_integrity()
+            assert store.saves == 1
+            assert store.num_entries == 1
+
+            # Session A returns! match_req should spill B to NVMe and restore A into VRAM!
+            req_a = _make_pending_req(keys_a.tolist() + [9999])
+            mr_a = cm.match_req(req_a)
+            assert mr_a.cuda_handle.cached_len == 384
+            assert mr_a.mamba_value is not None
+            assert store.saves == 2  # Session B spilled during A's restore
+            assert store.restores == 1
+            restored_pages_a = (mr_a.cuda_handle.get_matched_indices()[::page_size] // page_size).long()
+            assert torch.all(kv._kv_buffer[:, :, restored_pages_a] == 0x5A)
+            assert torch.allclose(lsp.recurrent_states[:, mr_a.mamba_value], torch.tensor(3.25))
+            cm.check_integrity()
+
+            # Explicit flush must clear BOTH VRAM and NVMe without spilling again!
+            saves_before_flush = store.saves
+            cm.flush()
+            assert store.saves == saves_before_flush
+            assert store.num_entries == 0
+            assert list(tmp_path.glob("*.nvkv")) == []
+            cm.check_integrity()
+        finally:
+            store.close()
+
+    def test_pin_entry_protects_restoring_snapshot_under_tight_disk_budget(self, tmp_path: Path):
+        page_size = 64
+        num_pages = 8
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-tight",
+            page_size=page_size,
+            radix_lookahead=False,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+        )
+        # Allow enough space for only ONE 384-token snapshot on disk!
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            max_bytes=64 * (1 << 20),  # floor is 64 MiB; override directly after init to test 1-entry cap
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        cm = CacheManager(
+            num_pages=num_pages,
+            page_size=page_size,
+            page_table=page_table,
+            type="hybrid_radix",
+            linear_state_pool=lsp,
+            radix_lookahead=False,
+            nvme_store=store,
+        )
+        try:
+            offsets = torch.arange(page_size, dtype=torch.int32)
+            pages_a = cm._allocate(6)
+            kv_a = (pages_a.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_a = lsp.alloc(1)[0]
+            kv._kv_buffer[:, :, (pages_a // page_size).long()] = 0x77
+            keys_a = torch.arange(100, 100 + 384, dtype=torch.int32)
+            cm.prefix_cache.insert(keys_a, kv_a, slot_a)
+
+            # Evict A to NVMe by inserting B
+            pages_b = cm._allocate(6)
+            kv_b = (pages_b.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_b = lsp.alloc(1)[0]
+            keys_b = torch.arange(2000, 2000 + 384, dtype=torch.int32)
+            cm.prefix_cache.insert(keys_b, kv_b, slot_b)
+            assert store.num_entries == 1
+            # Tighten cap to exact size of 1 snapshot so spilling B would try to evict A!
+            store.max_bytes = store.used_bytes
+
+            req_a = _make_pending_req(keys_a.tolist() + [42])
+            mr_a = cm.match_req(req_a)
+            assert mr_a.cuda_handle.cached_len == 384
+            restored_pages_a = (mr_a.cuda_handle.get_matched_indices()[::page_size] // page_size).long()
+            assert torch.all(kv._kv_buffer[:, :, restored_pages_a] == 0x77)
+            cm.check_integrity()
+        finally:
+            store.close()
+
+    def test_corrupt_snapshot_degrades_cleanly_with_zero_leaks(self, tmp_path: Path):
+        page_size = 64
+        num_pages = 8
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-corrupt",
+            page_size=page_size,
+            radix_lookahead=False,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        cm = CacheManager(
+            num_pages=num_pages,
+            page_size=page_size,
+            page_table=page_table,
+            type="hybrid_radix",
+            linear_state_pool=lsp,
+            radix_lookahead=False,
+            nvme_store=store,
+        )
+        try:
+            offsets = torch.arange(page_size, dtype=torch.int32)
+            pages_a = cm._allocate(6)
+            kv_a = (pages_a.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_a = lsp.alloc(1)[0]
+            keys_a = torch.arange(100, 100 + 384, dtype=torch.int32)
+            cm.prefix_cache.insert(keys_a, kv_a, slot_a)
+
+            # Spill A
+            cm._allocate(6)
+            assert store.num_entries == 1
+            # Corrupt the file on disk!
+            entry = next(iter(store._by_digest.values()))
+            raw = bytearray(entry.path.read_bytes())
+            raw[:10] = b"BADMAGIC!!"
+            entry.path.write_bytes(bytes(raw))
+
+            # Clear allocated 6 pages back to free_slots so VRAM has room to attempt restore
+            cm.free_slots = torch.arange(num_pages, dtype=torch.int32) * page_size
+            cm.check_integrity()
+
+            req_a = _make_pending_req(keys_a.tolist() + [7])
+            mr = cm.match_req(req_a)
+            assert mr.cuda_handle.cached_len == 0
+            assert store.errors == 1
+            assert store.num_entries == 0
+            # Critical: zero leaked pages or GDN slots after failed restore!
+            cm.check_integrity()
+        finally:
+            store.close()
+
+    def test_from_env_opt_in_and_schema_hash_sensitivity(self, monkeypatch, tmp_path: Path):
+        monkeypatch.delenv("FREETOKEN_KV_NVME_DIR", raising=False)
+        kv = _FakeQsaPool(num_pages=4, page_size=64)
+        lsp = _FakeLinearStatePool(num_slots=4)
+        assert (
+            NvmeKvStore.from_env(
+                model_id="m",
+                kv_cache=kv,
+                linear_state_pool=lsp,
+                page_size=64,
+                device=torch.device("cpu"),
+                radix_lookahead=True,
+            )
+            is None
+        )
+
+        h1 = compute_nvme_schema_hash(
+            model_id="m1", page_size=64, radix_lookahead=True, kv_cache=kv, linear_state_pool=lsp
+        )
+        h2 = compute_nvme_schema_hash(
+            model_id="m2", page_size=64, radix_lookahead=True, kv_cache=kv, linear_state_pool=lsp
+        )
+        h3 = compute_nvme_schema_hash(
+            model_id="m1", page_size=64, radix_lookahead=False, kv_cache=kv, linear_state_pool=lsp
+        )
+        assert len({h1, h2, h3}) == 3
+
+        monkeypatch.setenv("FREETOKEN_KV_NVME_DIR", str(tmp_path))
+        store = NvmeKvStore.from_env(
+            model_id="m1",
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=64,
+            device=torch.device("cpu"),
+            radix_lookahead=True,
+        )
+        assert store is not None
+        store.close()
+
+    def test_partial_vram_prefix_dedup_and_free_disk_floor(self, monkeypatch, tmp_path: Path):
+        page_size = 64
+        num_pages = 10
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-dedup",
+            page_size=page_size,
+            radix_lookahead=False,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        cm = CacheManager(
+            num_pages=num_pages,
+            page_size=page_size,
+            page_table=page_table,
+            type="hybrid_radix",
+            linear_state_pool=lsp,
+            radix_lookahead=False,
+            nvme_store=store,
+        )
+        try:
+            offsets = torch.arange(page_size, dtype=torch.int32)
+            # Save a 256-token (4-page) snapshot directly to NVMe
+            pages_full = cm._allocate(4)
+            kv_full = (pages_full.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_full = lsp.alloc(1)[0]
+            kv._kv_buffer[:, :, (pages_full // page_size).long()] = 0x22
+            keys_full = torch.arange(10, 10 + 256, dtype=torch.int32)
+            assert store.save_snapshot(keys_full, kv_full, slot_full) is True
+            lsp.free([slot_full])
+            cm._free(kv_full)
+
+            # Now keep ONLY the 128-token (2-page) shared head in VRAM!
+            pages_head = cm._allocate(2)
+            kv_head = (pages_head.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_head = lsp.alloc(1)[0]
+            kv._kv_buffer[:, :, (pages_head // page_size).long()] = 0x11
+            cm.prefix_cache.insert(keys_full[:128], kv_head, slot_head)
+            cm.check_integrity()
+
+            # Match full 256-token prompt -> restores 256 from NVMe and dedups the 128-token head cleanly!
+            req = _make_pending_req(keys_full.tolist() + [777])
+            mr = cm.match_req(req)
+            assert mr.cuda_handle.cached_len == 256
+            assert store.restores == 1
+            cm.check_integrity()
+
+            # Verify low-disk-space floor refuses spill cleanly without raising
+            import freetoken.kvcache.nvme_kv_store as nvme_mod
+
+            monkeypatch.setattr(
+                nvme_mod.shutil,
+                "disk_usage",
+                lambda _p: types.SimpleNamespace(total=100, used=99, free=1024),
+            )
+            keys_other = torch.arange(9000, 9000 + 256, dtype=torch.int32)
+            assert store.save_snapshot(keys_other, kv_full, slot_head) is False
+        finally:
+            store.close()
