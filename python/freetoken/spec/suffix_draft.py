@@ -157,7 +157,7 @@ class TokenSuffixAutomaton:
         for offset, tok in enumerate(new_tokens):
             self._extend_one(tok, base + offset)
 
-    def query(self, k: int, min_match: int = 5, max_hops: int = 32) -> tuple[int, List[int]] | None:
+    def query(self, k: int, min_match: int = 10, max_hops: int = 32) -> tuple[int, List[int]] | None:
         """Return ``(match_len, continuation[0:k])`` for the longest historical suffix
         of length >= ``min_match`` with a complete k-token continuation, or ``None``.
 
@@ -193,7 +193,7 @@ class RequestSuffixCache:
     never leak tokens across requests.
     """
 
-    def __init__(self, *, min_match: int = 5, max_tokens: int = 65536) -> None:
+    def __init__(self, *, min_match: int = 10, max_tokens: int = 65536) -> None:
         self.min_match = max(2, int(min_match))
         self.max_tokens = max(256, int(max_tokens))
         # table_idx -> (uid, indexed_len_in_req, sam, stats)
@@ -222,7 +222,7 @@ class RequestSuffixCache:
             )
             return None
 
-        min_match = int(os.environ.get("FREETOKEN_SPEC_SUFFIX_MIN_MATCH", "5") or "5")
+        min_match = int(os.environ.get("FREETOKEN_SPEC_SUFFIX_MIN_MATCH", "10") or "10")
         max_tokens = int(os.environ.get("FREETOKEN_SPEC_SUFFIX_MAX_TOKENS", "65536") or "65536")
         logger.info_rank0(
             "spec suffix drafter enabled (opt-in): request-local SAM, min_match=%d, max_tokens=%d",
