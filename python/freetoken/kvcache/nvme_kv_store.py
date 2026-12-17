@@ -12,6 +12,7 @@ overhead, zero disk writes).
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import Future, ThreadPoolExecutor, wait as _wait_futures
 from contextlib import contextmanager
 import ctypes
 import hashlib
@@ -20,6 +21,7 @@ import mmap
 import os
 import shutil
 import sys
+import threading
 import time
 import weakref
 import zlib
@@ -35,6 +37,70 @@ logger = init_logger(__name__)
 _MAGIC = b"AUGURNVKV1"
 _ALIGN = 4096
 _MIN_FREE_DISK_BYTES = 2 * (1 << 30)  # Never fill a drive below 2 GiB free
+_CHECKSUM_CHUNK_BYTES = 16 * (1 << 20)  # Fixed 16 MiB chunks -> thread-count-independent digest
+_DEFAULT_CHECKSUM_WORKERS = min(8, max(2, (os.cpu_count() or 4) // 2))
+
+try:
+    import xxhash as _XXHASH  # type: ignore[import-not-found]
+    if not hasattr(_XXHASH, "xxh3_64"):
+        _XXHASH = None
+except Exception:  # noqa: BLE001 -- optional accelerator
+    _XXHASH = None
+
+
+def _default_checksum_alg() -> str:
+    return "xxh3_64" if _XXHASH is not None else "crc32_chunked16m"
+
+
+def _compute_payload_checksum(
+    buf: mmap.mmap,
+    offset: int,
+    length: int,
+    *,
+    alg: str,
+    executor: Optional[ThreadPoolExecutor] = None,
+) -> str:
+    """Compute a deterministic integrity digest over ``buf[offset : offset + length]``.
+
+    Supports:
+      - ``xxh3_64``: optional native xxHash3-64 when ``xxhash`` is installed.
+      - ``crc32_chunked16m``: zero-dependency parallel ``zlib.crc32`` over fixed
+        16 MiB chunks combined with a root CRC32 (identical across thread counts).
+      - ``crc32_v1``: legacy single-stream ``zlib.crc32`` for backward compatibility.
+    """
+    mv = memoryview(buf)[offset : offset + length]
+    try:
+        if alg == "xxh3_64":
+            if _XXHASH is None:
+                raise RuntimeError("xxhash package is required to verify xxh3_64 snapshots")
+            return str(_XXHASH.xxh3_64(mv).hexdigest())
+        if alg == "crc32_chunked16m":
+            if length == 0:
+                return f"{zlib.crc32(b'') & 0xFFFFFFFF:08x}"
+            chunks = [
+                mv[i : min(i + _CHECKSUM_CHUNK_BYTES, length)]
+                for i in range(0, length, _CHECKSUM_CHUNK_BYTES)
+            ]
+            futs: List[Future] = []
+            try:
+                if len(chunks) == 1 or executor is None:
+                    vals = [zlib.crc32(c) & 0xFFFFFFFF for c in chunks]
+                else:
+                    for c in chunks:
+                        futs.append(executor.submit(zlib.crc32, c))
+                    vals = [f.result() & 0xFFFFFFFF for f in futs]
+            finally:
+                if futs:
+                    _wait_futures(futs)
+                for c in chunks:
+                    c.release()
+            root = zlib.crc32(b"".join(v.to_bytes(4, "little") for v in vals)) & 0xFFFFFFFF
+            return f"{root:08x}"
+        if alg == "crc32_v1":
+            return f"{zlib.crc32(mv) & 0xFFFFFFFF:08x}"
+        raise ValueError(f"Unsupported NVMe KV checksum algorithm: {alg!r}")
+    finally:
+        mv.release()
 
 _DTYPE_MAP: dict[str, torch.dtype] = {
     "torch.uint8": torch.uint8,
@@ -52,6 +118,13 @@ if hasattr(torch, "float8_e4m3fn"):
 
 def _align_up(n: int, align: int = _ALIGN) -> int:
     return (n + align - 1) & ~(align - 1)
+
+
+def _path_exists_safe(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
 
 
 def _tensor_spec_signature(ten: torch.Tensor | None, drop_dims: tuple[int, ...] = ()) -> Any:
@@ -166,7 +239,10 @@ class _PinnedStagingSlab:
         self._addr = addr
         self._cap = new_cap
         self._pinned = pinned
-        self._tensor_u8 = torch.frombuffer(buf, dtype=torch.uint8, count=new_cap)
+        # Construct outside inference_mode so the staging tensor is never tagged as an
+        # inference tensor when first allocated inside Scheduler.run_forever().
+        with torch.inference_mode(False):
+            self._tensor_u8 = torch.frombuffer(buf, dtype=torch.uint8, count=new_cap)
 
     def close(self) -> None:
         self._tensor_u8 = None
@@ -210,10 +286,19 @@ def _write_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: in
             except OSError:
                 pass
     view = memoryview(slab._buf)[:nbytes_aligned]  # type: ignore[arg-type]
-    with tmp_path.open("wb") as f:
-        f.write(view)
-        f.flush()
-    os.replace(tmp_path, path)
+    try:
+        with tmp_path.open("wb") as f:
+            f.write(view)
+            f.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        view.release()
     return False
 
 
@@ -226,10 +311,13 @@ def _read_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int
         except OSError as exc:
             logger.debug(f"Win32 unbuffered read fallback for {path}: {exc}")
     view = memoryview(slab._buf)[:nbytes_aligned]  # type: ignore[arg-type]
-    with path.open("rb") as f:
-        n = f.readinto(view)
-        if n != nbytes_aligned:
-            raise OSError(f"Short read from {path}: expected {nbytes_aligned}, got {n}")
+    try:
+        with path.open("rb") as f:
+            n = f.readinto(view)
+            if n != nbytes_aligned:
+                raise OSError(f"Short read from {path}: expected {nbytes_aligned}, got {n}")
+    finally:
+        view.release()
     return False
 
 
@@ -324,6 +412,8 @@ class NvmeSnapshotEntry:
     manifest: List[Dict[str, Any]]
     schema_hash: str
     last_access: float
+    checksum_alg: str = "crc32_chunked16m"
+    payload_checksum: str = ""
 
 
 def _hash_keys(keys_cpu: torch.Tensor) -> str:
@@ -375,10 +465,17 @@ class NvmeKvStore:
     Thread/stream safety:
       - Synchronizes CUDA before D2H save and after H2D restore so async engine
         kernels never race with spilled/restored pages or GDN slots.
-      - Uses a single reusable 4096-byte-aligned CUDA-pinned staging slab.
+      - Uses two reusable 4096-byte-aligned CUDA-pinned staging slabs:
+        ``_write_slab`` for foreground D2H + background async checksum/NVMe write,
+        and ``_read_slab`` for NVMe read + parallel checksum verify + H2D restore,
+        so a ping-pong restore never stalls on an unrelated in-flight spill.
+      - Strictly joins/cancels any in-flight spill on ``flush()``, matching
+        ``lookup()`` / ``restore_snapshot()``, back-to-back ``save_snapshot()``,
+        ``clear()``, ``release_pools()``, ``rebind_pools()``, and ``close()``.
       - Enforces strict ``max_bytes`` LRU eviction and a 2 GiB free-disk floor.
-      - Validates exact ``schema_hash`` and exact ``torch.equal(keys)`` before
-        restoring; any I/O error degrades cleanly to a cache miss.
+      - Validates exact ``schema_hash``, ``torch.equal(keys)``, header metadata,
+        and full payload integrity checksum before touching any GPU pool; any
+        I/O or corruption error degrades cleanly to a cache miss.
     """
 
     def __init__(
@@ -395,6 +492,9 @@ class NvmeKvStore:
         min_tokens: int = 1024,
         pin_cuda: bool = True,
         cleanup_on_exit: bool = True,
+        async_spill: bool = True,
+        checksum_alg: Optional[str] = None,
+        checksum_workers: int = _DEFAULT_CHECKSUM_WORKERS,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -407,23 +507,61 @@ class NvmeKvStore:
         self.max_bytes = max(64 * (1 << 20), int(max_bytes))
         self.min_tokens = max(self.page_size, int(min_tokens))
         self._cleanup_on_exit = cleanup_on_exit
+        self._async_spill = bool(async_spill)
+        self._checksum_alg = checksum_alg or _default_checksum_alg()
+        if self._checksum_alg == "xxh3_64" and _XXHASH is None:
+            raise ValueError("checksum_alg='xxh3_64' requested but xxhash is not installed")
+        if self._checksum_alg not in ("xxh3_64", "crc32_chunked16m", "crc32_v1"):
+            raise ValueError(f"Unsupported checksum_alg: {self._checksum_alg!r}")
+        self._checksum_workers = max(1, int(checksum_workers))
 
-        self._slab = _PinnedStagingSlab(pin_cuda=pin_cuda)
+        self._fg_lock = threading.RLock()  # Serializes foreground save/restore/lifecycle; worker never acquires
+        self._lock = threading.RLock()
+        self._write_slab = _PinnedStagingSlab(pin_cuda=pin_cuda)
+        self._read_slab = _PinnedStagingSlab(pin_cuda=pin_cuda)
         # prefix_len -> {key_digest -> NvmeSnapshotEntry}
         self._by_len: Dict[int, Dict[str, NvmeSnapshotEntry]] = {}
         self._by_digest: Dict[str, NvmeSnapshotEntry] = {}
         self._pinned_digests: set[str] = set()
         self._used_bytes: int = 0
+        self._unreclaimed_paths: Dict[Path, int] = {}
+        self._unreclaimed_bytes: int = 0
+        self._clear_gen: int = 0
+        self._closed: bool = False
+
+        # Single-slot bounded in-flight async spill state (guarded by self._lock)
+        self._pending_future: Optional[Future] = None
+        self._pending_digest: Optional[str] = None
+        self._pending_prefix_len: int = 0
+        self._pending_bytes: int = 0
+        self._pending_path: Optional[Path] = None
+        self._pending_keys_cpu: Optional[torch.Tensor] = None
+
+        self._io_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="nvme-kv-io")
+            if self._async_spill
+            else None
+        )
+        self._crc_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=self._checksum_workers, thread_name_prefix="nvme-kv-crc")
+            if self._checksum_alg == "crc32_chunked16m" and self._checksum_workers > 1
+            else None
+        )
 
         # Observability counters
         self.saves: int = 0
+        self.saves_submitted: int = 0
         self.restores: int = 0
         self.evictions: int = 0
         self.errors: int = 0
         self.total_save_ms: float = 0.0
+        self.total_save_foreground_ms: float = 0.0
         self.total_restore_ms: float = 0.0
         self.last_save_d2h_ms: float = 0.0
+        self.last_save_foreground_ms: float = 0.0
+        self.last_save_checksum_ms: float = 0.0
         self.last_save_write_ms: float = 0.0
+        self.last_save_async_ms: float = 0.0
         self.last_restore_read_ms: float = 0.0
         self.last_restore_verify_ms: float = 0.0
         self.last_restore_h2d_ms: float = 0.0
@@ -443,12 +581,43 @@ class NvmeKvStore:
             self._atexit_cb = _cleanup_ref
             atexit.register(_cleanup_ref)
 
+    @property
+    def _slab(self) -> _PinnedStagingSlab:
+        """Backward-compatible alias for the write staging slab."""
+        return self._write_slab
+
+    @property
+    def checksum_alg(self) -> str:
+        return self._checksum_alg
+
+    @property
+    def async_spill(self) -> bool:
+        return self._async_spill
+
+    @property
+    def has_pending_spill(self) -> bool:
+        with self._lock:
+            return self._pending_future is not None
+
+    def flush(self) -> None:
+        """Wait for any in-flight background NVMe spill to finish writing and commit."""
+        while True:
+            with self._lock:
+                fut = self._pending_future
+            if fut is None:
+                return
+            try:
+                fut.result()
+            except Exception:  # noqa: BLE001 -- worker already logged & accounted for errors
+                pass
+
     def release_pools(self) -> None:
-        """Clear NVMe entries and drop GPU pool references before a runtime cache resize."""
-        self.clear()
-        self.kv_cache = None
-        self.linear_state_pool = None
-        self.mtp_kv_cache = None
+        """Join/cancel pending spills, clear NVMe entries, and drop GPU pool refs before resize."""
+        with self._fg_lock:
+            self.clear()
+            self.kv_cache = None
+            self.linear_state_pool = None
+            self.mtp_kv_cache = None
 
     def rebind_pools(
         self,
@@ -458,10 +627,11 @@ class NvmeKvStore:
         mtp_kv_cache: Any = None,
     ) -> None:
         """Rebind pool references after a runtime cache rebuild (which recreates MTP draft KV)."""
-        self.clear()
-        self.kv_cache = kv_cache
-        self.linear_state_pool = linear_state_pool
-        self.mtp_kv_cache = mtp_kv_cache
+        with self._fg_lock:
+            self.clear()
+            self.kv_cache = kv_cache
+            self.linear_state_pool = linear_state_pool
+            self.mtp_kv_cache = mtp_kv_cache
 
     @classmethod
     def from_env(
@@ -490,6 +660,8 @@ class NvmeKvStore:
             return None
         max_gb = float(os.environ.get("FREETOKEN_KV_NVME_MAX_GB", "16.0") or "16.0")
         min_tokens = int(os.environ.get("FREETOKEN_KV_NVME_MIN_TOKENS", "1024") or "1024")
+        async_raw = os.environ.get("FREETOKEN_KV_NVME_ASYNC_SPILL", "1").strip().lower()
+        async_spill = async_raw not in ("0", "false", "no", "off")
         schema = compute_nvme_schema_hash(
             model_id=model_id,
             page_size=page_size,
@@ -508,21 +680,25 @@ class NvmeKvStore:
             mtp_kv_cache=mtp_kv_cache,
             max_bytes=int(max_gb * (1 << 30)),
             min_tokens=min_tokens,
+            async_spill=async_spill,
         )
         logger.info_rank0(
             f"Tiered NVMe Radix KV+GDN cache enabled: dir={store.cache_dir} "
             f"max={max_gb:.1f} GiB min_tokens={store.min_tokens} schema={schema[:12]} "
-            f"mtp_kv={'yes' if mtp_kv_cache is not None else 'no'}"
+            f"mtp_kv={'yes' if mtp_kv_cache is not None else 'no'} "
+            f"async_spill={store.async_spill} checksum={store.checksum_alg}"
         )
         return store
 
     @property
     def num_entries(self) -> int:
-        return len(self._by_digest)
+        with self._lock:
+            return len(self._by_digest)
 
     @property
     def used_bytes(self) -> int:
-        return self._used_bytes
+        with self._lock:
+            return self._used_bytes + self._unreclaimed_bytes
 
     def _free_space_ok(self, needed_bytes: int) -> bool:
         try:
@@ -534,38 +710,222 @@ class NvmeKvStore:
     @contextmanager
     def pin_entry(self, key_digest: str):
         """Protect an entry from LRU eviction while it is being restored."""
-        self._pinned_digests.add(key_digest)
+        with self._lock:
+            self._pinned_digests.add(key_digest)
         try:
             yield
         finally:
-            self._pinned_digests.discard(key_digest)
+            with self._lock:
+                self._pinned_digests.discard(key_digest)
 
     def _evict_lru_to_fit(self, needed_bytes: int) -> bool:
-        while self._used_bytes + needed_bytes > self.max_bytes:
-            cands = [e for e in self._by_digest.values() if e.key_digest not in self._pinned_digests]
-            if not cands:
-                return False
-            oldest = min(cands, key=lambda e: e.last_access)
-            self._remove_entry(oldest)
-            self.evictions += 1
-        return True
+        with self._lock:
+            while self._used_bytes + self._unreclaimed_bytes + self._pending_bytes + needed_bytes > self.max_bytes:
+                cands = [e for e in self._by_digest.values() if e.key_digest not in self._pinned_digests]
+                if not cands:
+                    return False
+                oldest = min(cands, key=lambda e: e.last_access)
+                self._remove_entry(oldest)
+                self.evictions += 1
+            return True
+
+    def _unlink_or_track(self, path: Path, fallback_bytes: int) -> bool:
+        """Unlink ``path`` and release any orphan charge; if unlink fails and the file is not
+        confirmed absent, retain its byte count in ``_unreclaimed_paths`` so disk budget stays exact."""
+        try:
+            path.unlink(missing_ok=True)
+            with self._lock:
+                if path in self._unreclaimed_paths:
+                    self._unreclaimed_paths.pop(path, None)
+                    self._unreclaimed_bytes = sum(self._unreclaimed_paths.values())
+            return True
+        except OSError as exc:
+            try:
+                actual_sz = int(path.stat().st_size)
+            except FileNotFoundError:
+                with self._lock:
+                    if path in self._unreclaimed_paths:
+                        self._unreclaimed_paths.pop(path, None)
+                        self._unreclaimed_bytes = sum(self._unreclaimed_paths.values())
+                return True
+            except OSError:
+                actual_sz = 0
+            logger.warning(f"Failed to unlink NVMe KV file {path}: {exc}")
+            with self._lock:
+                prev_sz = self._unreclaimed_paths.get(path, 0)
+                if actual_sz > 0:
+                    tracked_sz = actual_sz
+                else:
+                    tracked_sz = max(prev_sz, max(0, int(fallback_bytes)))
+                self._unreclaimed_paths[path] = tracked_sz
+                self._unreclaimed_bytes = sum(self._unreclaimed_paths.values())
+            return False
 
     def _remove_entry(self, entry: NvmeSnapshotEntry) -> None:
-        self._by_digest.pop(entry.key_digest, None)
-        bucket = self._by_len.get(entry.prefix_len)
-        if bucket is not None:
-            bucket.pop(entry.key_digest, None)
-            if not bucket:
-                self._by_len.pop(entry.prefix_len, None)
-        self._used_bytes = max(0, self._used_bytes - entry.file_bytes)
+        with self._lock:
+            removed = self._by_digest.pop(entry.key_digest, None)
+            bucket = self._by_len.get(entry.prefix_len)
+            if bucket is not None:
+                bucket.pop(entry.key_digest, None)
+                if not bucket:
+                    self._by_len.pop(entry.prefix_len, None)
+            if removed is not None:
+                self._used_bytes = max(0, self._used_bytes - removed.file_bytes)
+        self._unlink_or_track(entry.path, entry.file_bytes)
+
+    def _clear_pending_state_locked(self) -> None:
+        self._pending_future = None
+        self._pending_digest = None
+        self._pending_prefix_len = 0
+        self._pending_bytes = 0
+        self._pending_path = None
+        self._pending_keys_cpu = None
+
+    def _finish_spill_job(
+        self,
+        *,
+        save_gen: int,
+        digest: str,
+        prefix_len: int,
+        num_pages: int,
+        keys_cpu: torch.Tensor,
+        snap_path: Path,
+        manifest: List[Dict[str, Any]],
+        payload_bytes: int,
+        total_aligned: int,
+        d2h_ms: float,
+        fg_ms: float,
+    ) -> bool:
+        """Compute payload checksum, write 4K header, and flush aligned slab to NVMe."""
+        t_bg0 = time.perf_counter()
+        tmp_path = snap_path.with_suffix(snap_path.suffix + ".tmp")
         try:
-            entry.path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            with self._lock:
+                if self._closed or self._clear_gen != save_gen:
+                    return False
+
+            buf = self._write_slab._buf
+            if buf is None:
+                raise RuntimeError("NVMe KV write slab closed before background spill finished")
+
+            t_c0 = time.perf_counter()
+            payload_checksum = _compute_payload_checksum(
+                buf,
+                _ALIGN,
+                payload_bytes,
+                alg=self._checksum_alg,
+                executor=self._crc_executor,
+            )
+            checksum_ms = (time.perf_counter() - t_c0) * 1000.0
+            payload_crc32 = int(payload_checksum[-8:], 16) & 0xFFFFFFFF
+
+            header = json.dumps(
+                {
+                    "schema_hash": self.schema_hash,
+                    "key_digest": digest,
+                    "prefix_len": prefix_len,
+                    "num_pages": num_pages,
+                    "payload_bytes": payload_bytes,
+                    "checksum_alg": self._checksum_alg,
+                    "payload_checksum": payload_checksum,
+                    "payload_crc32": payload_crc32,
+                    "manifest": manifest,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            hdr_blob = _MAGIC + len(header).to_bytes(4, "little") + header
+            if len(hdr_blob) > _ALIGN:
+                raise ValueError(f"NVMe KV header too large ({len(hdr_blob)} > {_ALIGN})")
+            # Write directly to mmap bytes (never touches torch tensor / InferenceMode on worker thread).
+            buf[: len(hdr_blob)] = hdr_blob
+
+            with self._lock:
+                if self._closed or self._clear_gen != save_gen:
+                    return False
+
+            t_w0 = time.perf_counter()
+            unbuf = _write_aligned_file(snap_path, self._write_slab, total_aligned)
+            write_ms = (time.perf_counter() - t_w0) * 1000.0
+            bg_ms = (time.perf_counter() - t_bg0) * 1000.0
+
+            with self._lock:
+                if self._closed or self._clear_gen != save_gen:
+                    cancelled = True
+                else:
+                    cancelled = False
+                    # os.replace atomically moved tmp_path -> snap_path; retire any stale
+                    # unreclaimed charge for either path before accounting for the new entry.
+                    self._unreclaimed_paths.pop(snap_path, None)
+                    self._unreclaimed_paths.pop(tmp_path, None)
+                    self._unreclaimed_bytes = sum(self._unreclaimed_paths.values())
+                    entry = NvmeSnapshotEntry(
+                        key_digest=digest,
+                        prefix_len=prefix_len,
+                        num_pages=num_pages,
+                        keys_cpu=keys_cpu,
+                        path=snap_path,
+                        file_bytes=total_aligned,
+                        payload_bytes=payload_bytes,
+                        payload_crc32=payload_crc32,
+                        manifest=manifest,
+                        schema_hash=self.schema_hash,
+                        last_access=time.monotonic(),
+                        checksum_alg=self._checksum_alg,
+                        payload_checksum=payload_checksum,
+                    )
+                    prev = self._by_digest.get(digest)
+                    if prev is not None:
+                        self._used_bytes = max(0, self._used_bytes - prev.file_bytes)
+                    self._by_digest[digest] = entry
+                    self._by_len.setdefault(prefix_len, {})[digest] = entry
+                    self._used_bytes += total_aligned
+                    self.saves += 1
+                    self.total_save_ms += fg_ms + bg_ms
+                    self.last_save_checksum_ms = checksum_ms
+                    self.last_save_write_ms = write_ms
+                    self.last_save_async_ms = bg_ms
+                    self.last_write_unbuffered = unbuf
+            if cancelled:
+                self._unlink_or_track(snap_path, total_aligned)
+                self._unlink_or_track(tmp_path, total_aligned)
+                return False
+
+            logger.info_rank0(
+                f"NVMe KV spill: {prefix_len} tok ({total_aligned / (1 << 20):.1f} MiB) "
+                f"fg={fg_ms:.1f} ms (d2h {d2h_ms:.1f} ms) bg={bg_ms:.1f} ms "
+                f"(chk {checksum_ms:.1f} ms [{self._checksum_alg}], write {write_ms:.1f} ms, "
+                f"pinned={self._write_slab.is_pinned}, unbuffered={unbuf}, async={self._async_spill})"
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 -- never crash eviction/worker on NVMe errors
+            self._unlink_or_track(tmp_path, total_aligned)
+            with self._lock:
+                is_live_entry = any(e.path == snap_path for e in self._by_digest.values())
+            if not is_live_entry:
+                self._unlink_or_track(snap_path, total_aligned)
+            with self._lock:
+                self.errors += 1
+            logger.warning(f"NVMe KV spill write failed for prefix_len={prefix_len}: {exc}")
+            return False
+        finally:
+            with self._lock:
+                if self._pending_digest == digest:
+                    self._clear_pending_state_locked()
 
     def save_snapshot(self, keys: torch.Tensor, kv_indices: torch.Tensor, mamba_slot: int) -> bool:
-        """Spill a live HybridRadixCache snapshot from GPU to NVMe before its GPU slots are freed."""
-        if self.kv_cache is None or self.linear_state_pool is None:
+        """Spill a live HybridRadixCache snapshot from GPU to NVMe before its GPU slots are freed.
+
+        D2H into the pinned write slab is synchronous so GPU pages & GDN slots are
+        safe to free immediately on return; checksum + NVMe write execute on a bounded
+        single-worker background thread when ``async_spill=True``.
+        """
+        with self._fg_lock:
+            return self._save_snapshot_locked(keys, kv_indices, mamba_slot)
+
+    def _save_snapshot_locked(self, keys: torch.Tensor, kv_indices: torch.Tensor, mamba_slot: int) -> bool:
+        t_start = time.perf_counter()
+        if self._closed or self.kv_cache is None or self.linear_state_pool is None:
             return False
         prefix_len = int(keys.numel())
         if prefix_len < self.min_tokens or (prefix_len % self.page_size) != 0:
@@ -574,13 +934,27 @@ class NvmeKvStore:
             return False
         keys_cpu = keys.detach().to("cpu").contiguous()
         digest = _hash_keys(keys_cpu)
-        existing = self._by_digest.get(digest)
-        if existing is not None and existing.path.exists():
-            existing.last_access = time.monotonic()
-            return True
+
+        with self._lock:
+            existing = self._by_digest.get(digest)
+            if existing is not None and _path_exists_safe(existing.path):
+                existing.last_access = time.monotonic()
+                return True
+            need_join = self._pending_future is not None
+
+        # Serialize access to _write_slab: join any prior in-flight spill first!
+        if need_join:
+            self.flush()
+
+        with self._lock:
+            if self._closed or self.kv_cache is None or self.linear_state_pool is None:
+                return False
+            existing = self._by_digest.get(digest)
+            if existing is not None and _path_exists_safe(existing.path):
+                existing.last_access = time.monotonic()
+                return True
 
         try:
-            t_start = time.perf_counter()
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
 
@@ -647,18 +1021,26 @@ class NvmeKvStore:
                 return False
 
             if not self._evict_lru_to_fit(total_aligned):
-                logger.warning("NVMe KV spill skipped: all cached entries are pinned for restore")
+                with self._lock:
+                    n_pinned = len(self._pinned_digests)
+                    unrec_mib = self._unreclaimed_bytes / (1 << 20)
+                logger.warning(
+                    "NVMe KV spill skipped: cannot reclaim enough budget under FREETOKEN_KV_NVME_MAX_GB "
+                    "(pinned=%d, unreclaimed=%.1f MiB)",
+                    n_pinned,
+                    unrec_mib,
+                )
                 return False
             if not self._free_space_ok(total_aligned):
                 logger.warning("NVMe KV spill skipped: less than 2 GiB free disk space on %s", self.cache_dir)
                 return False
 
-            u8 = self._slab.u8_view(total_aligned)
+            u8 = self._write_slab.u8_view(total_aligned)
             # Zero header, inter-tensor alignment gaps, and trailing tail padding so prior
             # session bytes in the reusable slab never leak onto disk.
             u8[:_ALIGN].zero_()
 
-            # Stream D2H one tensor at a time directly into the reusable pinned slab!
+            # Stream D2H one tensor at a time directly into the reusable pinned write slab!
             t_d2h0 = time.perf_counter()
             prev_end = _ALIGN
             for meta, (_, getter) in zip(manifest, specs):
@@ -677,68 +1059,65 @@ class NvmeKvStore:
             if total_aligned > prev_end:
                 u8[prev_end:total_aligned].zero_()
             d2h_ms = (time.perf_counter() - t_d2h0) * 1000.0
-
-            payload_crc = zlib.crc32(memoryview(self._slab._buf)[_ALIGN : _ALIGN + payload_bytes]) & 0xFFFFFFFF  # type: ignore[arg-type]
-
-            header = json.dumps(
-                {
-                    "schema_hash": self.schema_hash,
-                    "key_digest": digest,
-                    "prefix_len": prefix_len,
-                    "num_pages": num_pages,
-                    "payload_bytes": payload_bytes,
-                    "payload_crc32": payload_crc,
-                    "manifest": manifest,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            hdr_blob = _MAGIC + len(header).to_bytes(4, "little") + header
-            if len(hdr_blob) > _ALIGN:
-                raise ValueError(f"NVMe KV header too large ({len(hdr_blob)} > {_ALIGN})")
-            u8[: len(hdr_blob)].copy_(torch.frombuffer(bytearray(hdr_blob), dtype=torch.uint8))
+            fg_ms = (time.perf_counter() - t_start) * 1000.0
 
             snap_path = self.cache_dir / f"pid{self._pid}_{self.schema_hash[:8]}_{prefix_len}_{digest[:16]}.nvkv"
-            t_w0 = time.perf_counter()
-            unbuf = _write_aligned_file(snap_path, self._slab, total_aligned)
-            write_ms = (time.perf_counter() - t_w0) * 1000.0
+            with self._lock:
+                if self._closed:
+                    return False
+                save_gen = self._clear_gen
+                if self._async_spill and self._io_executor is not None:
+                    fut = self._io_executor.submit(
+                        self._finish_spill_job,
+                        save_gen=save_gen,
+                        digest=digest,
+                        prefix_len=prefix_len,
+                        num_pages=num_pages,
+                        keys_cpu=keys_cpu,
+                        snap_path=snap_path,
+                        manifest=manifest,
+                        payload_bytes=payload_bytes,
+                        total_aligned=total_aligned,
+                        d2h_ms=d2h_ms,
+                        fg_ms=fg_ms,
+                    )
+                    self._pending_digest = digest
+                    self._pending_prefix_len = prefix_len
+                    self._pending_bytes = total_aligned
+                    self._pending_path = snap_path
+                    self._pending_keys_cpu = keys_cpu
+                    self._pending_future = fut
+                    self.saves_submitted += 1
+                    self.last_save_d2h_ms = d2h_ms
+                    self.last_save_foreground_ms = fg_ms
+                    self.total_save_foreground_ms += fg_ms
+                    return True
+                self.saves_submitted += 1
+                self.last_save_d2h_ms = d2h_ms
+                self.last_save_foreground_ms = fg_ms
+                self.total_save_foreground_ms += fg_ms
 
-            entry = NvmeSnapshotEntry(
-                key_digest=digest,
+            return self._finish_spill_job(
+                save_gen=save_gen,
+                digest=digest,
                 prefix_len=prefix_len,
                 num_pages=num_pages,
                 keys_cpu=keys_cpu,
-                path=snap_path,
-                file_bytes=total_aligned,
-                payload_bytes=payload_bytes,
-                payload_crc32=payload_crc,
+                snap_path=snap_path,
                 manifest=manifest,
-                schema_hash=self.schema_hash,
-                last_access=time.monotonic(),
+                payload_bytes=payload_bytes,
+                total_aligned=total_aligned,
+                d2h_ms=d2h_ms,
+                fg_ms=fg_ms,
             )
-            self._by_digest[digest] = entry
-            self._by_len.setdefault(prefix_len, {})[digest] = entry
-            self._used_bytes += total_aligned
-
-            total_ms = (time.perf_counter() - t_start) * 1000.0
-            self.saves += 1
-            self.total_save_ms += total_ms
-            self.last_save_d2h_ms = d2h_ms
-            self.last_save_write_ms = write_ms
-            self.last_write_unbuffered = unbuf
-            logger.info_rank0(
-                f"NVMe KV spill: {prefix_len} tok ({total_aligned / (1 << 20):.1f} MiB) "
-                f"in {total_ms:.1f} ms (d2h {d2h_ms:.1f} ms, write {write_ms:.1f} ms, "
-                f"pinned={self._slab.is_pinned}, unbuffered={unbuf})"
-            )
-            return True
         except Exception as exc:  # noqa: BLE001 -- never crash eviction on NVMe errors
             if self.device.type == "cuda":
                 try:
                     torch.cuda.synchronize(self.device)
                 except Exception:  # noqa: BLE001
                     pass
-            self.errors += 1
+            with self._lock:
+                self.errors += 1
             logger.warning(f"NVMe KV spill failed for prefix_len={prefix_len}: {exc}")
             return False
 
@@ -772,30 +1151,48 @@ class NvmeKvStore:
         return out
 
     def lookup(self, query_keys: torch.Tensor, *, min_len: int = 0) -> Optional[NvmeSnapshotEntry]:
-        """Find the longest exact-matching NVMe snapshot strictly longer than ``min_len``."""
-        if not self._by_len:
+        """Find the longest exact-matching NVMe snapshot strictly longer than ``min_len``.
+
+        If the currently in-flight background spill matches a prefix of ``query_keys``
+        longer than ``min_len``, waits for that spill to commit before returning.
+        Unrelated in-flight spills are NOT waited on (zero ping-pong stall).
+        """
+        with self._lock:
+            pending_digest = self._pending_digest
+            pending_len = self._pending_prefix_len
+            has_committed = bool(self._by_len)
+        if not has_committed and pending_digest is None:
             return None
         q_len = int(query_keys.numel())
         if q_len <= min_len:
             return None
         q_cpu = query_keys.detach().to("cpu")
-        for length in sorted(self._by_len.keys(), reverse=True):
-            if length <= min_len:
-                break
-            if length > q_len:
-                continue
-            bucket = self._by_len[length]
-            prefix = q_cpu[:length]
-            digest = _hash_keys(prefix)
-            entry = bucket.get(digest)
-            if entry is None:
-                continue
-            if entry.schema_hash != self.schema_hash or not entry.path.exists():
-                self._remove_entry(entry)
-                continue
-            if torch.equal(entry.keys_cpu, prefix):
-                entry.last_access = time.monotonic()
-                return entry
+
+        if pending_digest is not None and pending_len > min_len and pending_len <= q_len:
+            if _hash_keys(q_cpu[:pending_len]) == pending_digest:
+                self.flush()
+
+        with self._lock:
+            lengths = sorted(self._by_len.keys(), reverse=True)
+            for length in lengths:
+                if length <= min_len:
+                    break
+                if length > q_len:
+                    continue
+                bucket = self._by_len.get(length)
+                if not bucket:
+                    continue
+                prefix = q_cpu[:length]
+                digest = _hash_keys(prefix)
+                entry = bucket.get(digest)
+                if entry is None:
+                    continue
+                if entry.schema_hash != self.schema_hash or not _path_exists_safe(entry.path):
+                    self._remove_entry(entry)
+                    continue
+                if torch.equal(entry.keys_cpu, prefix):
+                    entry.last_access = time.monotonic()
+                    return entry
         return None
 
     def restore_snapshot(
@@ -804,24 +1201,39 @@ class NvmeKvStore:
         dst_kv_indices: torch.Tensor,
         dst_mamba_slot: int,
     ) -> bool:
-        """Read ``entry`` from NVMe into the reusable pinned slab, verify integrity, and H2D into GPU pools."""
-        if self.kv_cache is None or self.linear_state_pool is None:
+        """Read ``entry`` from NVMe into the pinned read slab, verify integrity, and H2D into GPU pools."""
+        with self._fg_lock:
+            return self._restore_snapshot_locked(entry, dst_kv_indices, dst_mamba_slot)
+
+    def _restore_snapshot_locked(
+        self,
+        entry: NvmeSnapshotEntry,
+        dst_kv_indices: torch.Tensor,
+        dst_mamba_slot: int,
+    ) -> bool:
+        if self._closed or self.kv_cache is None or self.linear_state_pool is None:
             return False
         if int(dst_kv_indices.numel()) != entry.prefix_len:
             raise ValueError(f"Expected {entry.prefix_len} dst kv_indices, got {dst_kv_indices.numel()}")
+
+        with self._lock:
+            need_join = self._pending_digest == entry.key_digest
+        if need_join:
+            self.flush()
+
         try:
             t_start = time.perf_counter()
             actual_size = entry.path.stat().st_size
             if actual_size != entry.file_bytes:
                 raise ValueError(f"NVMe KV file size mismatch: expected {entry.file_bytes}, got {actual_size}")
 
-            u8 = self._slab.u8_view(entry.file_bytes)
+            u8 = self._read_slab.u8_view(entry.file_bytes)
 
             t_r0 = time.perf_counter()
-            unbuf = _read_aligned_file(entry.path, self._slab, entry.file_bytes)
+            unbuf = _read_aligned_file(entry.path, self._read_slab, entry.file_bytes)
             read_ms = (time.perf_counter() - t_r0) * 1000.0
 
-            # Validate header magic, bounded length, schema, manifest bounds, and payload CRC32
+            # Validate header magic, bounded length, schema, manifest bounds, and payload checksum
             # against trusted in-memory entry BEFORE touching any GPU pool!
             t_v0 = time.perf_counter()
             magic_len = len(_MAGIC)
@@ -834,12 +1246,20 @@ class NvmeKvStore:
                 raise ValueError(f"NVMe KV header length out of bounds: {hdr_len}")
             hdr_json = bytes(u8[magic_len + 4 : magic_len + 4 + hdr_len].tolist())
             hdr = json.loads(hdr_json.decode("utf-8"))
+            expected_alg = entry.checksum_alg or "crc32_v1"
+            expected_chk = entry.payload_checksum or f"{entry.payload_crc32:08x}"
+            hdr_alg = hdr.get("checksum_alg", "crc32_v1")
+            hdr_chk = hdr.get("payload_checksum")
+            if hdr_chk is None and "payload_crc32" in hdr:
+                hdr_chk = f"{int(hdr['payload_crc32']) & 0xFFFFFFFF:08x}"
             if (
                 hdr.get("schema_hash") != self.schema_hash
                 or hdr.get("key_digest") != entry.key_digest
                 or hdr.get("prefix_len") != entry.prefix_len
                 or hdr.get("payload_bytes") != entry.payload_bytes
                 or hdr.get("manifest") != entry.manifest
+                or hdr_alg != expected_alg
+                or hdr_chk != expected_chk
             ):
                 raise ValueError("NVMe KV snapshot header metadata mismatch")
             for meta in entry.manifest:
@@ -847,9 +1267,17 @@ class NvmeKvStore:
                 nb = int(meta["nbytes"])
                 if off < _ALIGN or nb < 0 or off + nb > entry.file_bytes or meta["dtype"] not in _DTYPE_MAP:
                     raise ValueError(f"NVMe KV manifest bounds invalid for {meta.get('name')}")
-            actual_crc = zlib.crc32(memoryview(self._slab._buf)[_ALIGN : _ALIGN + entry.payload_bytes]) & 0xFFFFFFFF  # type: ignore[arg-type]
-            if actual_crc != entry.payload_crc32:
-                raise ValueError(f"NVMe KV payload CRC32 mismatch: expected {entry.payload_crc32:#x}, got {actual_crc:#x}")
+            actual_chk = _compute_payload_checksum(
+                self._read_slab._buf,  # type: ignore[arg-type]
+                _ALIGN,
+                entry.payload_bytes,
+                alg=expected_alg,
+                executor=self._crc_executor,
+            )
+            if actual_chk != expected_chk:
+                raise ValueError(
+                    f"NVMe KV payload checksum ({expected_alg}) mismatch: expected {expected_chk}, got {actual_chk}"
+                )
             verify_ms = (time.perf_counter() - t_v0) * 1000.0
 
             kv_dev = dst_kv_indices.to(self.device, dtype=torch.long)
@@ -898,16 +1326,17 @@ class NvmeKvStore:
             h2d_ms = (time.perf_counter() - t_h2d0) * 1000.0
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
-            self.restores += 1
-            self.total_restore_ms += total_ms
-            self.last_restore_read_ms = read_ms
-            self.last_restore_verify_ms = verify_ms
-            self.last_restore_h2d_ms = h2d_ms
-            self.last_read_unbuffered = unbuf
+            with self._lock:
+                self.restores += 1
+                self.total_restore_ms += total_ms
+                self.last_restore_read_ms = read_ms
+                self.last_restore_verify_ms = verify_ms
+                self.last_restore_h2d_ms = h2d_ms
+                self.last_read_unbuffered = unbuf
             logger.info_rank0(
                 f"NVMe KV restore: {entry.prefix_len} tok ({entry.file_bytes / (1 << 20):.1f} MiB) "
-                f"in {total_ms:.1f} ms (read {read_ms:.1f} ms, verify {verify_ms:.1f} ms, h2d {h2d_ms:.1f} ms, "
-                f"pinned={self._slab.is_pinned}, unbuffered={unbuf})"
+                f"in {total_ms:.1f} ms (read {read_ms:.1f} ms, verify {verify_ms:.1f} ms [{expected_alg}], "
+                f"h2d {h2d_ms:.1f} ms, pinned={self._read_slab.is_pinned}, unbuffered={unbuf})"
             )
             return True
         except Exception as exc:  # noqa: BLE001
@@ -916,28 +1345,58 @@ class NvmeKvStore:
                     torch.cuda.synchronize(self.device)
                 except Exception:  # noqa: BLE001
                     pass
-            self.errors += 1
+            with self._lock:
+                self.errors += 1
             logger.warning(f"NVMe KV restore failed for {entry.path.name}: {exc}")
             self._remove_entry(entry)
             return False
 
     def clear(self) -> None:
-        for entry in list(self._by_digest.values()):
-            self._remove_entry(entry)
-        self._by_len.clear()
-        self._by_digest.clear()
-        self._used_bytes = 0
+        with self._fg_lock:
+            with self._lock:
+                self._clear_gen += 1
+            self.flush()
+            with self._lock:
+                entries = list(self._by_digest.values())
+                unreclaimed = dict(self._unreclaimed_paths)
+                self._by_len.clear()
+                self._by_digest.clear()
+                self._used_bytes = 0
+            for entry in entries:
+                self._unlink_or_track(entry.path, entry.file_bytes)
+            for p, sz in unreclaimed.items():
+                self._unlink_or_track(p, sz)
+            # Clean up any leftover .tmp files for this PID/schema and track if locked
+            prefix = f"pid{self._pid}_{self.schema_hash[:8]}_"
+            try:
+                tmp_files = list(self.cache_dir.glob(f"{prefix}*.tmp"))
+            except OSError:
+                tmp_files = []
+            for p in tmp_files:
+                self._unlink_or_track(p, _ALIGN)
 
     def close(self) -> None:
-        if self._atexit_cb is not None:
-            try:
-                atexit.unregister(self._atexit_cb)
-            except Exception:  # noqa: BLE001
-                pass
-            self._atexit_cb = None
-        if self._cleanup_on_exit:
-            self.clear()
-        self._slab.close()
-        self.kv_cache = None
-        self.linear_state_pool = None
-        self.mtp_kv_cache = None
+        with self._fg_lock:
+            if self._atexit_cb is not None:
+                try:
+                    atexit.unregister(self._atexit_cb)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._atexit_cb = None
+            with self._lock:
+                self._closed = True
+                self._clear_gen += 1
+            self.flush()
+            if self._io_executor is not None:
+                self._io_executor.shutdown(wait=True)
+                self._io_executor = None
+            if self._crc_executor is not None:
+                self._crc_executor.shutdown(wait=True)
+                self._crc_executor = None
+            if self._cleanup_on_exit:
+                self.clear()
+            self._write_slab.close()
+            self._read_slab.close()
+            self.kv_cache = None
+            self.linear_state_pool = None
+            self.mtp_kv_cache = None
