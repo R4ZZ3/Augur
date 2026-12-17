@@ -21,6 +21,7 @@ import os
 import shutil
 import sys
 import time
+import weakref
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -429,9 +430,25 @@ class NvmeKvStore:
         self.last_write_unbuffered: bool = False
         self.last_read_unbuffered: bool = False
         self._pid: int = os.getpid()
+        self._atexit_cb: Optional[Callable[[], None]] = None
 
         if cleanup_on_exit:
-            atexit.register(self.close)
+            ref = weakref.ref(self)
+
+            def _cleanup_ref() -> None:
+                obj = ref()
+                if obj is not None:
+                    obj.close()
+
+            self._atexit_cb = _cleanup_ref
+            atexit.register(_cleanup_ref)
+
+    def release_pools(self) -> None:
+        """Clear NVMe entries and drop GPU pool references before a runtime cache resize."""
+        self.clear()
+        self.kv_cache = None
+        self.linear_state_pool = None
+        self.mtp_kv_cache = None
 
     def rebind_pools(
         self,
@@ -548,6 +565,8 @@ class NvmeKvStore:
 
     def save_snapshot(self, keys: torch.Tensor, kv_indices: torch.Tensor, mamba_slot: int) -> bool:
         """Spill a live HybridRadixCache snapshot from GPU to NVMe before its GPU slots are freed."""
+        if self.kv_cache is None or self.linear_state_pool is None:
+            return False
         prefix_len = int(keys.numel())
         if prefix_len < self.min_tokens or (prefix_len % self.page_size) != 0:
             return False
@@ -786,6 +805,8 @@ class NvmeKvStore:
         dst_mamba_slot: int,
     ) -> bool:
         """Read ``entry`` from NVMe into the reusable pinned slab, verify integrity, and H2D into GPU pools."""
+        if self.kv_cache is None or self.linear_state_pool is None:
+            return False
         if int(dst_kv_indices.numel()) != entry.prefix_len:
             raise ValueError(f"Expected {entry.prefix_len} dst kv_indices, got {dst_kv_indices.numel()}")
         try:
@@ -908,6 +929,15 @@ class NvmeKvStore:
         self._used_bytes = 0
 
     def close(self) -> None:
+        if self._atexit_cb is not None:
+            try:
+                atexit.unregister(self._atexit_cb)
+            except Exception:  # noqa: BLE001
+                pass
+            self._atexit_cb = None
         if self._cleanup_on_exit:
             self.clear()
         self._slab.close()
+        self.kv_cache = None
+        self.linear_state_pool = None
+        self.mtp_kv_cache = None

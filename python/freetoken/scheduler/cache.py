@@ -172,18 +172,24 @@ class CacheManager:
         if self.mamba_available_size < 4:
             return vram_match
 
+        # Build page offsets before reserving pages so an allocation failure here cannot leak slots.
+        try:
+            offsets = torch.arange(self.page_size, dtype=torch.int32, device=self.device)
+        except Exception:
+            return vram_match
+
+        reserved_pages = None
         dst_kv_indices = None
         mamba_slot = None
         restored_ok = False
         try:
             with store.pin_entry(entry.key_digest):
-                pages = self._allocate(need_pages)
-                offsets = torch.arange(self.page_size, dtype=torch.int32, device=self.device)
-                dst_kv_indices = (pages.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+                reserved_pages = self._allocate(need_pages)
+                dst_kv_indices = (reserved_pages.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
                 self.ensure_mamba_slots(1)
                 if self.linear_state_pool.num_free_slots < 1:
-                    self._free(dst_kv_indices)
-                    dst_kv_indices = None
+                    self.free_slots = torch.cat([self.free_slots, reserved_pages])
+                    reserved_pages = None
                     # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
                     return self.prefix_cache.match_prefix(ids)
                 mamba_slot = self.linear_state_pool.alloc(1)[0]
@@ -191,19 +197,20 @@ class CacheManager:
         except Exception:
             if mamba_slot is not None:
                 self.linear_state_pool.free([mamba_slot])
-            if dst_kv_indices is not None:
-                self._free(dst_kv_indices)
+            if reserved_pages is not None:
+                self.free_slots = torch.cat([self.free_slots, reserved_pages])
             return self.prefix_cache.match_prefix(ids)
 
         if not restored_ok:
             if mamba_slot is not None:
                 self.linear_state_pool.free([mamba_slot])
-            if dst_kv_indices is not None:
-                self._free(dst_kv_indices)
+            if reserved_pages is not None:
+                self.free_slots = torch.cat([self.free_slots, reserved_pages])
             # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
             return self.prefix_cache.match_prefix(ids)
 
         prefix_len, mamba_exist = self.prefix_cache.insert(entry.keys_cpu, dst_kv_indices, mamba_slot)
+        reserved_pages = None  # ownership transferred to prefix_cache (or freed below)
         if prefix_len > 0:
             self._free(dst_kv_indices[:prefix_len])
         if mamba_exist:

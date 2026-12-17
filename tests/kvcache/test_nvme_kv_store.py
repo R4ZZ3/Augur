@@ -643,3 +643,143 @@ class TestNvmeKvStoreUnit:
             assert store.num_entries == 0
         finally:
             store.close()
+
+    def test_index_expansion_memory_error_returns_reserved_pages_without_leak(self, monkeypatch, tmp_path: Path):
+        """Fault-inject MemoryError both at torch.arange (pre-reserve) and during page->token expansion
+        after _allocate() reserves pages; assert exact free-page IDs, slot counts, and integrity."""
+        page_size = 64
+        num_pages = 8
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-oom", page_size=page_size, radix_lookahead=False, kv_cache=kv, linear_state_pool=lsp
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        try:
+            page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+            cm = CacheManager(
+                num_pages=num_pages,
+                page_size=page_size,
+                page_table=page_table,
+                type="hybrid_radix",
+                linear_state_pool=lsp,
+                radix_lookahead=False,
+                nvme_store=store,
+            )
+
+            # Seed a 6-page (384-tok) snapshot on NVMe while all 8 pages stay free in VRAM
+            keys_a = torch.arange(1000, 1000 + 6 * page_size + 5, dtype=torch.int32)
+            src_kv = _pages_to_kv_indices([0, 1, 2, 3, 4, 5], page_size)
+            assert store.save_snapshot(keys_a[: 6 * page_size], src_kv, mamba_slot=0) is True
+            expected_free = sorted(cm.free_slots.tolist())
+            expected_mamba_free = lsp.num_free_slots
+            assert len(expected_free) == num_pages
+
+            # Fault 1: torch.arange raises MemoryError BEFORE _allocate
+            orig_arange = torch.arange
+
+            def _boom_arange(*args, **kwargs):
+                raise MemoryError("injected arange OOM")
+
+            monkeypatch.setattr(torch, "arange", _boom_arange)
+            m1 = cm.match_req(_make_pending_req(keys_a.tolist()))
+            assert m1.cuda_handle.cached_len == 0
+            assert sorted(cm.free_slots.tolist()) == expected_free
+            assert lsp.num_free_slots == expected_mamba_free
+            cm.check_integrity()
+            monkeypatch.setattr(torch, "arange", orig_arange)
+
+            # Fault 2: index expansion raises MemoryError AFTER _allocate reserved 6 of 8 pages!
+            orig_allocate = cm._allocate
+
+            def _alloc_then_fail_unsqueeze(n: int) -> torch.Tensor:
+                raw = orig_allocate(n)
+                assert len(cm.free_slots) == num_pages - n
+
+                class _Proxy:
+                    def __init__(self, inner: torch.Tensor):
+                        self._inner = inner
+
+                    def unsqueeze(self, *_a, **_kw):
+                        raise MemoryError("injected post-allocate expansion OOM")
+
+                    def __getattr__(self, item: str):
+                        return getattr(self._inner, item)
+
+                return _Proxy(raw)  # type: ignore[return-value]
+
+            orig_cat = torch.cat
+
+            def _cat_unwrap(tensors, *args, **kwargs):
+                unwrapped = [t._inner if hasattr(t, "_inner") else t for t in tensors]
+                return orig_cat(unwrapped, *args, **kwargs)
+
+            monkeypatch.setattr(cm, "_allocate", _alloc_then_fail_unsqueeze)
+            monkeypatch.setattr(torch, "cat", _cat_unwrap)
+
+            m2 = cm.match_req(_make_pending_req(keys_a.tolist()))
+            monkeypatch.setattr(cm, "_allocate", orig_allocate)
+            monkeypatch.setattr(torch, "cat", orig_cat)
+
+            assert m2.cuda_handle.cached_len == 0
+            assert sorted(cm.free_slots.tolist()) == expected_free
+            assert lsp.num_free_slots == expected_mamba_free
+            cm.check_integrity()
+        finally:
+            store.close()
+
+    def test_close_unregisters_atexit_and_release_pools_drops_gpu_refs(self, tmp_path: Path):
+        import gc
+        import weakref
+
+        page_size = 64
+        kv = _FakeQsaPool(num_pages=4, page_size=page_size)
+        mtp = _FakeQsaPool(num_pages=4, page_size=page_size, num_layers=1)
+        lsp = _FakeLinearStatePool(num_slots=4)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-life", page_size=page_size, radix_lookahead=False, kv_cache=kv, linear_state_pool=lsp, mtp_kv_cache=mtp
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            mtp_kv_cache=mtp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+            cleanup_on_exit=True,
+        )
+        assert store._atexit_cb is not None
+        keys = torch.arange(10, 10 + 128, dtype=torch.int64)
+        assert store.save_snapshot(keys, _pages_to_kv_indices([0, 1], page_size), mamba_slot=0) is True
+        assert store.num_entries == 1
+
+        mtp_ref = weakref.ref(mtp)
+        del mtp
+
+        # release_pools() clears NVMe entries AND releases GPU pool references before reallocation
+        store.release_pools()
+        assert store.num_entries == 0
+        assert store.kv_cache is None and store.linear_state_pool is None and store.mtp_kv_cache is None
+        assert store.save_snapshot(keys, _pages_to_kv_indices([0, 1], page_size), mamba_slot=0) is False
+        gc.collect()
+        assert mtp_ref() is None, "Old MTP KV pool should be collectable before resize reallocation!"
+
+        # Rebind new pools, then close() must unregister atexit and release all pool refs
+        mtp2 = _FakeQsaPool(num_pages=6, page_size=page_size, num_layers=1)
+        store.rebind_pools(kv_cache=kv, linear_state_pool=lsp, mtp_kv_cache=mtp2)
+        assert store.mtp_kv_cache is mtp2
+        store.close()
+        assert store._atexit_cb is None
+        assert store.kv_cache is None and store.linear_state_pool is None and store.mtp_kv_cache is None

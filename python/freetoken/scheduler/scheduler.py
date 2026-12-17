@@ -227,6 +227,12 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.synchronize(self.device)
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
+        if (
+            (num_pages is not None or num_mamba_slots is not None or num_swa_pages is not None)
+            and self.cache_manager.nvme_store is not None
+        ):
+            # Drop old KV/GDN/MTP pool references before reallocation so peak VRAM doesn't hold both.
+            self.cache_manager.nvme_store.release_pools()
         self.engine.rebuild_runtime_cache(
             moe_cache_size=moe_cache_size, num_pages=num_pages, num_mamba_slots=num_mamba_slots,
             num_swa_pages=num_swa_pages,
@@ -368,6 +374,8 @@ class Scheduler(SchedulerIOMixin):
 
     def shutdown(self) -> None:
         torch.cuda.synchronize(self.device)
+        if self.cache_manager.nvme_store is not None:
+            self.cache_manager.nvme_store.close()
         self.sync_all_ranks()
         self.engine.shutdown()
 
