@@ -16,6 +16,7 @@ from freetoken.kvcache.format import NONE
 from freetoken.models.blocks import embed_input_ids
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.spec.mtp.relay import HiddenRelay
+from freetoken.spec.suffix_draft import RequestSuffixCache
 from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
@@ -197,6 +198,7 @@ class MTPProposer(Proposer):
         self.mrope = config.model_config.model_is_mrope
         self._prefill_state: dict[int, tuple[int, int]] = {}  # table row -> (uid, first position not drafted yet)
         self._prefill_sink: _PrefillSink | None = None
+        self.suffix_cache: RequestSuffixCache | None = RequestSuffixCache.from_env()
         self.kv = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -242,10 +244,14 @@ class MTPProposer(Proposer):
         self.relay = self.verify_hidden = self.picked_rows = None
         self.extend_backend = self.chain_backend = None
         self._prefill_state.clear()
+        if self.suffix_cache is not None:
+            self.suffix_cache.clear()
         super().detach(keep_kv=keep_kv)
 
     def release(self, req: Req) -> None:
         self._prefill_state.pop(req.table_idx, None)
+        if self.suffix_cache is not None:
+            self.suffix_cache.release(req)
 
     # ------------------------------------------------------------------ draft forwards
 
@@ -325,6 +331,19 @@ class MTPProposer(Proposer):
             self.chain_graphs = ChainGraphs(self, bs_list, self.extend_graphs.graph_pool)
 
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
+        if self.suffix_cache is not None and len(reqs) == 1:
+            suffix_tokens = self.suffix_cache.propose_for_req(reqs[0], self.k)
+            if suffix_tokens is not None:
+                # Populate predictor state deterministically so SpecRouteHooks never reads
+                # stale features from a previous step or request before post_verify runs.
+                self.state_hidden[:1, 0].copy_(self.draft.head_input(self.relay.carry[rows]))
+                h1 = self.draft.head_input(self.relay.hidden[rows])
+                self.state_hidden[:1, 1:].copy_(h1.unsqueeze(1).expand(-1, self.k, -1))
+                self.state_q[:1, 0, 0].copy_(self.relay.p1[rows])
+                if self.k > 1:
+                    self.state_q[:1, 1:, 0].fill_(0.5)
+                drafts = make_device_tensor(suffix_tokens, torch.int64, self.device).unsqueeze(0)
+                return SpecProposal(drafts)
         cs = [r.cached_len for r in reqs]
         if self.chain_graphs is not None and (drafts := self.chain_graphs.replay(reqs, cs)) is not None:
             return SpecProposal(drafts)
