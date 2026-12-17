@@ -46,8 +46,30 @@ def _detach_process_group() -> None:
         pass
 
 
+def _leave_background_priority_windows() -> bool:
+    """Exit Windows process background scheduling mode if inherited from the launcher.
+
+    Scheduled tasks, background terminals, and EcoQoS wrappers can start worker
+    processes in PROCESS_MODE_BACKGROUND_BEGIN, throttling CPU MoE threads and
+    disk PLE I/O. Calling SetPriorityClass(PROCESS_MODE_BACKGROUND_END) is a
+    harmless no-op when already running at normal priority.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        PROCESS_MODE_BACKGROUND_END = 0x00200000
+        kernel32 = ctypes.windll.kernel32
+        proc = kernel32.GetCurrentProcess()
+        return bool(kernel32.SetPriorityClass(proc, PROCESS_MODE_BACKGROUND_END))
+    except Exception:  # noqa: BLE001 -- best-effort startup guard
+        return False
+
+
 def _run_tokenize_worker(detach: bool, **kwargs) -> None:
     """Module-level so it survives the spawn pickle; exists only to detach the group first."""
+    _leave_background_priority_windows()
     if detach:
         _detach_process_group()
     from freetoken.tokenizer import tokenize_worker
@@ -56,6 +78,7 @@ def _run_tokenize_worker(detach: bool, **kwargs) -> None:
 
 
 def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
+    _leave_background_priority_windows()
     if args.shell_mode:
         _detach_process_group()
 

@@ -4,6 +4,7 @@ import ctypes
 import functools
 import gc
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -87,8 +88,106 @@ def _determine_cuda_graph_bs(
     return [bs for bs in candidates if bs <= cuda_graph_max_bs]
 
 
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+@functools.cache
+def _is_wddm_platform() -> bool:
+    if sys.platform == "win32":
+        return True
+    try:
+        with open("/proc/version", "r", encoding="utf-8", errors="ignore") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+@functools.cache
+def _load_nvml():
+    if sys.platform == "win32":
+        candidates = [
+            "nvml.dll",
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
+            os.path.join(
+                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                "NVIDIA Corporation",
+                "NVSMI",
+                "nvml.dll",
+            ),
+        ]
+    else:
+        candidates = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            if lib.nvmlInit_v2() == 0:
+                return lib
+        except (OSError, AttributeError):
+            try:
+                lib = ctypes.CDLL(path)
+                if lib.nvmlInit() == 0:
+                    return lib
+            except (OSError, AttributeError):
+                continue
+    return None
+
+
+def _nvml_free_memory(device: torch.device) -> int | None:
+    """Query NVML physical device free VRAM in bytes, or None on any failure.
+
+    On Windows/WSL2 WDDM, cudaMemGetInfo can diverge from NVML free dedicated
+    VRAM (e.g., +271 MiB discrepancy measured on RTX 4080 WDDM). Taking
+    min(cuda_free, nvml_free) keeps auto-sizing conservative without assuming
+    CUDA ordinals equal NVML indices on multi-GPU or CUDA_VISIBLE_DEVICES hosts.
+    """
+    lib = _load_nvml()
+    if lib is None:
+        return None
+    try:
+        handle = ctypes.c_void_p()
+        rc = -1
+        try:
+            props = torch.cuda.get_device_properties(device)
+            uuid = getattr(props, "uuid", None)
+            if uuid is not None:
+                uuid_str = f"GPU-{uuid}" if not str(uuid).startswith("GPU-") else str(uuid)
+                rc = lib.nvmlDeviceGetHandleByUUID(uuid_str.encode("ascii"), ctypes.byref(handle))
+        except Exception:  # noqa: BLE001
+            rc = -1
+        if rc != 0:
+            # Never assume CUDA ordinal == NVML index when multiple GPUs or
+            # CUDA_VISIBLE_DEVICES remapping may be active; only fall back to
+            # index 0 when NVML and CUDA both report exactly one physical GPU.
+            if os.environ.get("CUDA_VISIBLE_DEVICES"):
+                return None
+            nvml_count = ctypes.c_int(0)
+            if lib.nvmlDeviceGetCount_v2(ctypes.byref(nvml_count)) != 0 or nvml_count.value != 1:
+                return None
+            if torch.cuda.device_count() != 1:
+                return None
+            rc = lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
+        if rc != 0:
+            return None
+        mem = _NvmlMemory()
+        if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+            return None
+        return int(mem.free)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def get_free_memory(device: torch.device) -> int:
-    return torch.cuda.mem_get_info(device)[0]
+    cuda_free = torch.cuda.mem_get_info(device)[0]
+    if _is_wddm_platform():
+        nvml_free = _nvml_free_memory(device)
+        if nvml_free is not None:
+            return min(cuda_free, nvml_free)
+    return cuda_free
 
 
 @functools.cache

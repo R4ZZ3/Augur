@@ -525,6 +525,14 @@ class Scheduler(SchedulerIOMixin):
                         active_batch_size=len(batch.reqs),
                         max_running_req=int(getattr(getattr(self, "config", None), "max_running_req", 1) or 1),
                     )
+                    suffix_cache = getattr(getattr(self.spec, "proposer", None), "suffix_cache", None)
+                    if suffix_cache is not None:
+                        s_stats = suffix_cache.get_req_stats(req)
+                        if s_stats is not None:
+                            msg.timings["suffix_queries"] = s_stats.queries
+                            msg.timings["suffix_hits"] = s_stats.hits
+                            msg.timings["suffix_build_ms"] = round(s_stats.build_ms, 3)
+                            msg.timings["suffix_query_ms"] = round(s_stats.query_ms, 3)
             req.commit_pending(n)
             self.cache_manager.rollback_tail(req, req.cached_len, cached + k + 1)
             counts.append(n)
