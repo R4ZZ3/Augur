@@ -118,6 +118,7 @@ class Scheduler(SchedulerIOMixin):
                 device=self.device,
                 radix_lookahead=radix_lookahead,
                 mtp_kv_cache=mtp_kv,
+                tp_size=config.tp_info.size,
             )
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type,
@@ -236,6 +237,13 @@ class Scheduler(SchedulerIOMixin):
             # (num_swa_pages) reallocates the SWA/window token pool, leaving stale slot ids in the
             # radix tree. Rebuild the prefix cache + reclaim the resized free-lists.
             self.cache_manager.rebuild(self.engine.num_pages, self.engine.page_table)
+            if self.cache_manager.nvme_store is not None:
+                mtp_kv = getattr(getattr(self.spec, "proposer", None), "kv", None) if self.spec is not None else None
+                self.cache_manager.nvme_store.rebind_pools(
+                    kv_cache=self.engine.kv_cache,
+                    linear_state_pool=self.engine.linear_state_pool,
+                    mtp_kv_cache=mtp_kv,
+                )
             if num_pages is not None:
                 # token_pool is sized to the page table; only a KV-page resize reallocates it.
                 # A mamba-only rebuild leaves the page table untouched, so skip this (else it

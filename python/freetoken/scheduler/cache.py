@@ -172,19 +172,36 @@ class CacheManager:
         if self.mamba_available_size < 4:
             return vram_match
 
-        with store.pin_entry(entry.key_digest):
-            pages = self._allocate(need_pages)
-            offsets = torch.arange(self.page_size, dtype=torch.int32, device=self.device)
-            dst_kv_indices = (pages.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
-            self.ensure_mamba_slots(1)
-            if self.linear_state_pool.num_free_slots < 1:
-                self._free(dst_kv_indices)
-                return vram_match
-            mamba_slot = self.linear_state_pool.alloc(1)[0]
-            if not store.restore_snapshot(entry, dst_kv_indices, mamba_slot):
+        dst_kv_indices = None
+        mamba_slot = None
+        restored_ok = False
+        try:
+            with store.pin_entry(entry.key_digest):
+                pages = self._allocate(need_pages)
+                offsets = torch.arange(self.page_size, dtype=torch.int32, device=self.device)
+                dst_kv_indices = (pages.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+                self.ensure_mamba_slots(1)
+                if self.linear_state_pool.num_free_slots < 1:
+                    self._free(dst_kv_indices)
+                    dst_kv_indices = None
+                    # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
+                    return self.prefix_cache.match_prefix(ids)
+                mamba_slot = self.linear_state_pool.alloc(1)[0]
+                restored_ok = store.restore_snapshot(entry, dst_kv_indices, mamba_slot)
+        except Exception:
+            if mamba_slot is not None:
                 self.linear_state_pool.free([mamba_slot])
+            if dst_kv_indices is not None:
                 self._free(dst_kv_indices)
-                return vram_match
+            return self.prefix_cache.match_prefix(ids)
+
+        if not restored_ok:
+            if mamba_slot is not None:
+                self.linear_state_pool.free([mamba_slot])
+            if dst_kv_indices is not None:
+                self._free(dst_kv_indices)
+            # Re-match fresh: _allocate/ensure_mamba_slots may have evicted vram_match!
+            return self.prefix_cache.match_prefix(ids)
 
         prefix_len, mamba_exist = self.prefix_cache.insert(entry.keys_cpu, dst_kv_indices, mamba_slot)
         if prefix_len > 0:

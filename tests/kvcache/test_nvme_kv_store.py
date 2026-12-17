@@ -497,3 +497,149 @@ class TestNvmeKvStoreUnit:
             assert store.save_snapshot(keys_other, kv_full, slot_head) is False
         finally:
             store.close()
+
+    def test_failed_restore_rematches_fresh_when_allocate_evicted_vram_prefix(self, tmp_path: Path):
+        """Regression test for stale vram_match bug: when _allocate evicts the prior VRAM head
+        and NVMe restore fails, match_req must return a fresh match (0), never freed pages/slots."""
+        page_size = 64
+        num_pages = 8
+        kv = _FakeQsaPool(num_pages=num_pages, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=8)
+        page_table = torch.zeros((4, num_pages * page_size), dtype=torch.int32)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-stale", page_size=page_size, radix_lookahead=False, kv_cache=kv, linear_state_pool=lsp
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        cm = CacheManager(
+            num_pages=num_pages,
+            page_size=page_size,
+            page_table=page_table,
+            type="hybrid_radix",
+            linear_state_pool=lsp,
+            radix_lookahead=False,
+            nvme_store=store,
+        )
+        try:
+            offsets = torch.arange(page_size, dtype=torch.int32)
+            # Save a 384-token (6-page) entry on disk, then free its VRAM pages/slot
+            pages_6 = cm._allocate(6)
+            kv_6 = (pages_6.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_6 = lsp.alloc(1)[0]
+            keys_6 = torch.arange(100, 100 + 384, dtype=torch.int32)
+            assert store.save_snapshot(keys_6, kv_6, slot_6) is True
+            lsp.free([slot_6])
+            cm._free(kv_6)
+
+            # Corrupt disk magic
+            entry = next(iter(store._by_digest.values()))
+            raw = bytearray(entry.path.read_bytes())
+            raw[:10] = b"CORRUPTED!"
+            entry.path.write_bytes(bytes(raw))
+
+            # Insert ONLY the matching 192-token (3-page) head into VRAM (5 free pages left;
+            # restoring 6 pages MUST evict these 3 VRAM pages first!)
+            pages_3 = cm._allocate(3)
+            kv_3 = (pages_3.unsqueeze(1) + offsets.unsqueeze(0)).reshape(-1)
+            slot_3 = lsp.alloc(1)[0]
+            cm.prefix_cache.insert(keys_6[:192], kv_3, slot_3)
+            cm.check_integrity()
+
+            req = _make_pending_req(keys_6.tolist() + [999])
+            mr = cm.match_req(req)
+            # Must NOT return the evicted 192-token handle!
+            assert mr.cuda_handle.cached_len == 0
+            assert mr.mamba_value is None
+            assert len(cm.free_slots) == num_pages
+            assert lsp.num_free_slots == 7
+            cm.check_integrity()
+        finally:
+            store.close()
+
+    def test_same_size_payload_bitflip_detected_before_gpu_write(self, tmp_path: Path):
+        """Flipping a single byte inside the payload (same file size) must fail CRC32
+        before mutating any destination GPU buffer."""
+        page_size = 64
+        kv = _FakeQsaPool(num_pages=6, page_size=page_size)
+        lsp = _FakeLinearStatePool(num_slots=6)
+        schema = compute_nvme_schema_hash(
+            model_id="qwen4-crc", page_size=page_size, radix_lookahead=False, kv_cache=kv, linear_state_pool=lsp
+        )
+        store = NvmeKvStore(
+            tmp_path,
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=page_size,
+            device=torch.device("cpu"),
+            schema_hash=schema,
+            min_tokens=128,
+            pin_cuda=False,
+        )
+        try:
+            src_kv = _pages_to_kv_indices([0, 1], page_size)
+            kv._kv_buffer[:, :, [0, 1]] = 0x12
+            keys = torch.arange(500, 500 + 128, dtype=torch.int64)
+            assert store.save_snapshot(keys, src_kv, mamba_slot=1) is True
+
+            # Flip byte 4096 (first byte of payload), keeping exact file size and header intact!
+            entry = next(iter(store._by_digest.values()))
+            raw = bytearray(entry.path.read_bytes())
+            raw[4096] ^= 0x01
+            entry.path.write_bytes(bytes(raw))
+
+            # Sentinel destination buffer must remain untouched when CRC32 rejects the payload
+            dst_kv = _pages_to_kv_indices([2, 3], page_size)
+            kv._kv_buffer[:, :, [2, 3]] = 0xEE
+            assert store.restore_snapshot(entry, dst_kv, dst_mamba_slot=2) is False
+            assert store.errors == 1
+            assert store.num_entries == 0
+            assert torch.all(kv._kv_buffer[:, :, [2, 3]] == 0xEE)
+        finally:
+            store.close()
+
+    def test_tp_gt_1_disabled_and_rebind_pools_updates_mtp_kv(self, monkeypatch, tmp_path: Path):
+        kv = _FakeQsaPool(num_pages=4, page_size=64)
+        mtp1 = _FakeQsaPool(num_pages=4, page_size=64, num_layers=1)
+        mtp2 = _FakeQsaPool(num_pages=6, page_size=64, num_layers=1)
+        lsp = _FakeLinearStatePool(num_slots=4)
+        monkeypatch.setenv("FREETOKEN_KV_NVME_DIR", str(tmp_path))
+
+        assert (
+            NvmeKvStore.from_env(
+                model_id="m",
+                kv_cache=kv,
+                linear_state_pool=lsp,
+                page_size=64,
+                device=torch.device("cpu"),
+                radix_lookahead=True,
+                mtp_kv_cache=mtp1,
+                tp_size=2,
+            )
+            is None
+        )
+        store = NvmeKvStore.from_env(
+            model_id="m",
+            kv_cache=kv,
+            linear_state_pool=lsp,
+            page_size=64,
+            device=torch.device("cpu"),
+            radix_lookahead=True,
+            mtp_kv_cache=mtp1,
+            tp_size=1,
+        )
+        assert store is not None
+        try:
+            assert store.mtp_kv_cache is mtp1
+            store.rebind_pools(kv_cache=kv, linear_state_pool=lsp, mtp_kv_cache=mtp2)
+            assert store.mtp_kv_cache is mtp2
+            assert store.num_entries == 0
+        finally:
+            store.close()

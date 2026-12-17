@@ -21,6 +21,7 @@ import os
 import shutil
 import sys
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -193,13 +194,14 @@ class _PinnedStagingSlab:
 # Platform unbuffered aligned file I/O (Windows FILE_FLAG_NO_BUFFERING + POSIX fallback)
 # --------------------------------------------------------------------------- #
 
-def _write_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int) -> None:
+def _write_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int) -> bool:
+    """Write ``nbytes_aligned`` bytes from ``slab`` to ``path``. Returns True if unbuffered I/O was used."""
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     if sys.platform == "win32" and (slab.addr % _ALIGN == 0) and (nbytes_aligned % _ALIGN == 0):
         try:
             _win32_write_unbuffered(tmp_path, slab.addr, nbytes_aligned)
             os.replace(tmp_path, path)
-            return
+            return True
         except OSError as exc:
             logger.debug(f"Win32 unbuffered write fallback for {path}: {exc}")
             try:
@@ -211,13 +213,15 @@ def _write_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: in
         f.write(view)
         f.flush()
     os.replace(tmp_path, path)
+    return False
 
 
-def _read_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int) -> None:
+def _read_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int) -> bool:
+    """Read ``nbytes_aligned`` bytes from ``path`` into ``slab``. Returns True if unbuffered I/O was used."""
     if sys.platform == "win32" and (slab.addr % _ALIGN == 0) and (nbytes_aligned % _ALIGN == 0):
         try:
             _win32_read_unbuffered(path, slab.addr, nbytes_aligned)
-            return
+            return True
         except OSError as exc:
             logger.debug(f"Win32 unbuffered read fallback for {path}: {exc}")
     view = memoryview(slab._buf)[:nbytes_aligned]  # type: ignore[arg-type]
@@ -225,6 +229,7 @@ def _read_aligned_file(path: Path, slab: _PinnedStagingSlab, nbytes_aligned: int
         n = f.readinto(view)
         if n != nbytes_aligned:
             raise OSError(f"Short read from {path}: expected {nbytes_aligned}, got {n}")
+    return False
 
 
 def _win32_write_unbuffered(path: Path, src_ptr: int, nbytes_aligned: int) -> None:
@@ -313,6 +318,8 @@ class NvmeSnapshotEntry:
     keys_cpu: torch.Tensor
     path: Path
     file_bytes: int
+    payload_bytes: int
+    payload_crc32: int
     manifest: List[Dict[str, Any]]
     schema_hash: str
     last_access: float
@@ -417,10 +424,27 @@ class NvmeKvStore:
         self.last_save_d2h_ms: float = 0.0
         self.last_save_write_ms: float = 0.0
         self.last_restore_read_ms: float = 0.0
+        self.last_restore_verify_ms: float = 0.0
         self.last_restore_h2d_ms: float = 0.0
+        self.last_write_unbuffered: bool = False
+        self.last_read_unbuffered: bool = False
+        self._pid: int = os.getpid()
 
         if cleanup_on_exit:
             atexit.register(self.close)
+
+    def rebind_pools(
+        self,
+        *,
+        kv_cache: Any,
+        linear_state_pool: Any,
+        mtp_kv_cache: Any = None,
+    ) -> None:
+        """Rebind pool references after a runtime cache rebuild (which recreates MTP draft KV)."""
+        self.clear()
+        self.kv_cache = kv_cache
+        self.linear_state_pool = linear_state_pool
+        self.mtp_kv_cache = mtp_kv_cache
 
     @classmethod
     def from_env(
@@ -433,9 +457,13 @@ class NvmeKvStore:
         device: torch.device,
         radix_lookahead: bool,
         mtp_kv_cache: Any = None,
+        tp_size: int = 1,
     ) -> Optional["NvmeKvStore"]:
         raw_dir = os.environ.get("FREETOKEN_KV_NVME_DIR", "").strip()
         if not raw_dir:
+            return None
+        if tp_size > 1:
+            logger.warning("FREETOKEN_KV_NVME_DIR ignored for tp_size=%d > 1 (single-rank only)", tp_size)
             return None
         if kv_cache is None or linear_state_pool is None:
             logger.warning("FREETOKEN_KV_NVME_DIR ignored: requires hybrid KV + LinearStatePool")
@@ -541,25 +569,51 @@ class NvmeKvStore:
             page_ids = kv_dev[:: self.page_size] // self.page_size
             num_pages = int(page_ids.numel())
 
-            gpu_items: List[Tuple[str, torch.Tensor]] = []
-            gpu_items.extend(_collect_pool_slices(self.kv_cache, page_ids, kv_dev, "target"))
-            lsp = self.linear_state_pool
-            gpu_items.append(("gdn.conv_states", lsp.conv_states[:, mamba_slot].contiguous()))
-            gpu_items.append(("gdn.recurrent_states", lsp.recurrent_states[:, mamba_slot].contiguous()))
-            for sname, stensor in sorted(lsp.slot_states.items()):
-                gpu_items.append((f"gdn.slot.{sname}", stensor[:, mamba_slot].contiguous()))
-            if self.mtp_kv_cache is not None:
-                gpu_items.extend(_collect_pool_slices(self.mtp_kv_cache, page_ids, kv_dev, "mtp"))
+            # Pre-compute tensor descriptors without holding all GPU copies simultaneously
+            specs: List[Tuple[str, Callable[[], torch.Tensor]]] = []
+            specs.append(("target.kv_buffer", lambda: self.kv_cache._kv_buffer[:, :, page_ids].contiguous()))
+            if getattr(self.kv_cache, "_scale_buffer", None) is not None:
+                specs.append(("target.scale_buffer", lambda: self.kv_cache._scale_buffer[:, :, kv_dev].contiguous()))
+            if getattr(self.kv_cache, "_cmp_k_buffer", None) is not None:
+                _tr = int(self.kv_cache._index_ratio)
+                _t_cmp = (kv_dev[:: _tr] // _tr).to(dtype=torch.long)
+                specs.append(("target.cmp_k_buffer", lambda c=_t_cmp: self.kv_cache._cmp_k_buffer[:, c].contiguous()))
+            if getattr(self.kv_cache, "_rope_positions", None) is not None:
+                specs.append(("target.rope_positions", lambda: self.kv_cache._rope_positions[kv_dev].contiguous()))
 
+            lsp = self.linear_state_pool
+            specs.append(("gdn.conv_states", lambda: lsp.conv_states[:, mamba_slot].contiguous()))
+            specs.append(("gdn.recurrent_states", lambda: lsp.recurrent_states[:, mamba_slot].contiguous()))
+            for sname, stensor in sorted(lsp.slot_states.items()):
+                specs.append((f"gdn.slot.{sname}", lambda st=stensor: st[:, mamba_slot].contiguous()))
+
+            if self.mtp_kv_cache is not None:
+                specs.append(("mtp.kv_buffer", lambda: self.mtp_kv_cache._kv_buffer[:, :, page_ids].contiguous()))
+                if getattr(self.mtp_kv_cache, "_scale_buffer", None) is not None:
+                    specs.append(("mtp.scale_buffer", lambda: self.mtp_kv_cache._scale_buffer[:, :, kv_dev].contiguous()))
+                if getattr(self.mtp_kv_cache, "_cmp_k_buffer", None) is not None:
+                    _mr = int(self.mtp_kv_cache._index_ratio)
+                    _m_cmp = (kv_dev[:: _mr] // _mr).to(dtype=torch.long)
+                    specs.append(("mtp.cmp_k_buffer", lambda c=_m_cmp: self.mtp_kv_cache._cmp_k_buffer[:, c].contiguous()))
+                if getattr(self.mtp_kv_cache, "_rope_positions", None) is not None:
+                    specs.append(("mtp.rope_positions", lambda: self.mtp_kv_cache._rope_positions[kv_dev].contiguous()))
+
+            # First pass: compute exact manifest layout & aligned file size with zero extra GPU alloc
             manifest: List[Dict[str, Any]] = []
             payload_bytes = 0
-            for name, ten in gpu_items:
+            shape_dtypes = self._expected_shapes_and_dtypes(num_pages, prefix_len)
+            for name, _ in specs:
+                shape, dt = shape_dtypes[name]
                 payload_bytes = _align_up(payload_bytes, 16)
-                nb = int(ten.numel() * ten.element_size())
+                el_sz = torch.empty((), dtype=dt).element_size()
+                nb = 1
+                for dim in shape:
+                    nb *= dim
+                nb *= el_sz
                 manifest.append({
                     "name": name,
-                    "shape": list(ten.shape),
-                    "dtype": str(ten.dtype),
+                    "shape": list(shape),
+                    "dtype": str(dt),
                     "nbytes": nb,
                     "offset": _ALIGN + payload_bytes,
                 })
@@ -581,6 +635,32 @@ class NvmeKvStore:
                 return False
 
             u8 = self._slab.u8_view(total_aligned)
+            # Zero header, inter-tensor alignment gaps, and trailing tail padding so prior
+            # session bytes in the reusable slab never leak onto disk.
+            u8[:_ALIGN].zero_()
+
+            # Stream D2H one tensor at a time directly into the reusable pinned slab!
+            t_d2h0 = time.perf_counter()
+            prev_end = _ALIGN
+            for meta, (_, getter) in zip(manifest, specs):
+                off = meta["offset"]
+                nb = meta["nbytes"]
+                if off > prev_end:
+                    u8[prev_end:off].zero_()
+                ten = getter()
+                assert list(ten.shape) == meta["shape"] and str(ten.dtype) == meta["dtype"]
+                dst_view = u8[off : off + nb].view(ten.dtype).reshape(ten.shape)
+                dst_view.copy_(ten, non_blocking=(self.device.type == "cuda"))
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                del ten
+                prev_end = off + nb
+            if total_aligned > prev_end:
+                u8[prev_end:total_aligned].zero_()
+            d2h_ms = (time.perf_counter() - t_d2h0) * 1000.0
+
+            payload_crc = zlib.crc32(memoryview(self._slab._buf)[_ALIGN : _ALIGN + payload_bytes]) & 0xFFFFFFFF  # type: ignore[arg-type]
+
             header = json.dumps(
                 {
                     "schema_hash": self.schema_hash,
@@ -588,6 +668,7 @@ class NvmeKvStore:
                     "prefix_len": prefix_len,
                     "num_pages": num_pages,
                     "payload_bytes": payload_bytes,
+                    "payload_crc32": payload_crc,
                     "manifest": manifest,
                 },
                 sort_keys=True,
@@ -596,22 +677,11 @@ class NvmeKvStore:
             hdr_blob = _MAGIC + len(header).to_bytes(4, "little") + header
             if len(hdr_blob) > _ALIGN:
                 raise ValueError(f"NVMe KV header too large ({len(hdr_blob)} > {_ALIGN})")
-            u8[:_ALIGN].zero_()
             u8[: len(hdr_blob)].copy_(torch.frombuffer(bytearray(hdr_blob), dtype=torch.uint8))
 
-            # Direct D2H into our pre-pinned staging slab!
-            t_d2h0 = time.perf_counter()
-            for meta, (_, ten) in zip(manifest, gpu_items):
-                dst_u8 = u8[meta["offset"] : meta["offset"] + meta["nbytes"]]
-                dst_view = dst_u8.view(ten.dtype).reshape(ten.shape)
-                dst_view.copy_(ten, non_blocking=(self.device.type == "cuda"))
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
-            d2h_ms = (time.perf_counter() - t_d2h0) * 1000.0
-
-            snap_path = self.cache_dir / f"{self.schema_hash[:8]}_{prefix_len}_{digest[:16]}.nvkv"
+            snap_path = self.cache_dir / f"pid{self._pid}_{self.schema_hash[:8]}_{prefix_len}_{digest[:16]}.nvkv"
             t_w0 = time.perf_counter()
-            _write_aligned_file(snap_path, self._slab, total_aligned)
+            unbuf = _write_aligned_file(snap_path, self._slab, total_aligned)
             write_ms = (time.perf_counter() - t_w0) * 1000.0
 
             entry = NvmeSnapshotEntry(
@@ -621,6 +691,8 @@ class NvmeKvStore:
                 keys_cpu=keys_cpu,
                 path=snap_path,
                 file_bytes=total_aligned,
+                payload_bytes=payload_bytes,
+                payload_crc32=payload_crc,
                 manifest=manifest,
                 schema_hash=self.schema_hash,
                 last_access=time.monotonic(),
@@ -634,15 +706,51 @@ class NvmeKvStore:
             self.total_save_ms += total_ms
             self.last_save_d2h_ms = d2h_ms
             self.last_save_write_ms = write_ms
+            self.last_write_unbuffered = unbuf
             logger.info_rank0(
                 f"NVMe KV spill: {prefix_len} tok ({total_aligned / (1 << 20):.1f} MiB) "
-                f"in {total_ms:.1f} ms (d2h {d2h_ms:.1f} ms, write {write_ms:.1f} ms, pinned={self._slab.is_pinned})"
+                f"in {total_ms:.1f} ms (d2h {d2h_ms:.1f} ms, write {write_ms:.1f} ms, "
+                f"pinned={self._slab.is_pinned}, unbuffered={unbuf})"
             )
             return True
         except Exception as exc:  # noqa: BLE001 -- never crash eviction on NVMe errors
+            if self.device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(self.device)
+                except Exception:  # noqa: BLE001
+                    pass
             self.errors += 1
             logger.warning(f"NVMe KV spill failed for prefix_len={prefix_len}: {exc}")
             return False
+
+    def _expected_shapes_and_dtypes(self, num_pages: int, prefix_len: int) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
+        out: Dict[str, Tuple[Tuple[int, ...], torch.dtype]] = {}
+
+        def _add_pool(pool: Any, prefix: str) -> None:
+            kv = pool._kv_buffer
+            out[f"{prefix}.kv_buffer"] = ((kv.shape[0], kv.shape[1], num_pages, kv.shape[3], kv.shape[4], kv.shape[5]), kv.dtype)
+            if getattr(pool, "_scale_buffer", None) is not None:
+                sc = pool._scale_buffer
+                out[f"{prefix}.scale_buffer"] = ((sc.shape[0], sc.shape[1], prefix_len, sc.shape[3], sc.shape[4]), sc.dtype)
+            if getattr(pool, "_cmp_k_buffer", None) is not None:
+                ck = pool._cmp_k_buffer
+                ratio = int(pool._index_ratio)
+                out[f"{prefix}.cmp_k_buffer"] = ((ck.shape[0], prefix_len // ratio, ck.shape[2]), ck.dtype)
+            if getattr(pool, "_rope_positions", None) is not None:
+                rp = pool._rope_positions
+                out[f"{prefix}.rope_positions"] = ((prefix_len, rp.shape[1]), rp.dtype)
+
+        _add_pool(self.kv_cache, "target")
+        lsp = self.linear_state_pool
+        cs = lsp.conv_states
+        out["gdn.conv_states"] = ((cs.shape[0], cs.shape[2], cs.shape[3]), cs.dtype)
+        rs = lsp.recurrent_states
+        out["gdn.recurrent_states"] = ((rs.shape[0], rs.shape[2], rs.shape[3], rs.shape[4]), rs.dtype)
+        for sname, st in sorted(lsp.slot_states.items()):
+            out[f"gdn.slot.{sname}"] = ((st.shape[0], *st.shape[2:]), st.dtype)
+        if self.mtp_kv_cache is not None:
+            _add_pool(self.mtp_kv_cache, "mtp")
+        return out
 
     def lookup(self, query_keys: torch.Tensor, *, min_len: int = 0) -> Optional[NvmeSnapshotEntry]:
         """Find the longest exact-matching NVMe snapshot strictly longer than ``min_len``."""
@@ -677,47 +785,93 @@ class NvmeKvStore:
         dst_kv_indices: torch.Tensor,
         dst_mamba_slot: int,
     ) -> bool:
-        """Read ``entry`` from NVMe into the reusable pinned slab and H2D copy into GPU pools."""
+        """Read ``entry`` from NVMe into the reusable pinned slab, verify integrity, and H2D into GPU pools."""
         if int(dst_kv_indices.numel()) != entry.prefix_len:
             raise ValueError(f"Expected {entry.prefix_len} dst kv_indices, got {dst_kv_indices.numel()}")
         try:
             t_start = time.perf_counter()
+            actual_size = entry.path.stat().st_size
+            if actual_size != entry.file_bytes:
+                raise ValueError(f"NVMe KV file size mismatch: expected {entry.file_bytes}, got {actual_size}")
+
             u8 = self._slab.u8_view(entry.file_bytes)
 
             t_r0 = time.perf_counter()
-            _read_aligned_file(entry.path, self._slab, entry.file_bytes)
+            unbuf = _read_aligned_file(entry.path, self._slab, entry.file_bytes)
             read_ms = (time.perf_counter() - t_r0) * 1000.0
 
-            # Validate header magic & schema before touching GPU memory!
-            hdr_bytes = bytes(u8[: len(_MAGIC) + 4].tolist())
-            if hdr_bytes[: len(_MAGIC)] != _MAGIC:
+            # Validate header magic, bounded length, schema, manifest bounds, and payload CRC32
+            # against trusted in-memory entry BEFORE touching any GPU pool!
+            t_v0 = time.perf_counter()
+            magic_len = len(_MAGIC)
+            hdr_prefix = bytes(u8[: magic_len + 4].tolist())
+            if hdr_prefix[:magic_len] != _MAGIC:
                 raise ValueError("NVMe KV snapshot magic mismatch")
-            hdr_len = int.from_bytes(hdr_bytes[len(_MAGIC) :], "little")
-            hdr_json = bytes(u8[len(_MAGIC) + 4 : len(_MAGIC) + 4 + hdr_len].tolist())
+            hdr_len = int.from_bytes(hdr_prefix[magic_len:], "little")
+            max_hdr_len = _ALIGN - magic_len - 4
+            if hdr_len <= 0 or hdr_len > max_hdr_len:
+                raise ValueError(f"NVMe KV header length out of bounds: {hdr_len}")
+            hdr_json = bytes(u8[magic_len + 4 : magic_len + 4 + hdr_len].tolist())
             hdr = json.loads(hdr_json.decode("utf-8"))
-            if hdr.get("schema_hash") != self.schema_hash or hdr.get("key_digest") != entry.key_digest:
-                raise ValueError("NVMe KV snapshot schema or key digest mismatch")
+            if (
+                hdr.get("schema_hash") != self.schema_hash
+                or hdr.get("key_digest") != entry.key_digest
+                or hdr.get("prefix_len") != entry.prefix_len
+                or hdr.get("payload_bytes") != entry.payload_bytes
+                or hdr.get("manifest") != entry.manifest
+            ):
+                raise ValueError("NVMe KV snapshot header metadata mismatch")
+            for meta in entry.manifest:
+                off = int(meta["offset"])
+                nb = int(meta["nbytes"])
+                if off < _ALIGN or nb < 0 or off + nb > entry.file_bytes or meta["dtype"] not in _DTYPE_MAP:
+                    raise ValueError(f"NVMe KV manifest bounds invalid for {meta.get('name')}")
+            actual_crc = zlib.crc32(memoryview(self._slab._buf)[_ALIGN : _ALIGN + entry.payload_bytes]) & 0xFFFFFFFF  # type: ignore[arg-type]
+            if actual_crc != entry.payload_crc32:
+                raise ValueError(f"NVMe KV payload CRC32 mismatch: expected {entry.payload_crc32:#x}, got {actual_crc:#x}")
+            verify_ms = (time.perf_counter() - t_v0) * 1000.0
 
             kv_dev = dst_kv_indices.to(self.device, dtype=torch.long)
             page_ids = kv_dev[:: self.page_size] // self.page_size
 
+            # Stream H2D one tensor at a time directly into GPU pools to bound transient VRAM!
             t_h2d0 = time.perf_counter()
-            restored: Dict[str, torch.Tensor] = {}
             non_blocking = self.device.type == "cuda"
+            lsp = self.linear_state_pool
             for meta in entry.manifest:
+                name = meta["name"]
                 dt = _DTYPE_MAP[meta["dtype"]]
                 raw = u8[meta["offset"] : meta["offset"] + meta["nbytes"]]
                 cpu_view = raw.view(dt).reshape(meta["shape"])
-                restored[meta["name"]] = cpu_view.to(self.device, non_blocking=non_blocking)
-
-            _restore_pool_slices(self.kv_cache, page_ids, kv_dev, "target", restored)
-            lsp = self.linear_state_pool
-            lsp.conv_states[:, dst_mamba_slot] = restored["gdn.conv_states"]
-            lsp.recurrent_states[:, dst_mamba_slot] = restored["gdn.recurrent_states"]
-            for sname, stensor in sorted(lsp.slot_states.items()):
-                stensor[:, dst_mamba_slot] = restored[f"gdn.slot.{sname}"]
-            if self.mtp_kv_cache is not None:
-                _restore_pool_slices(self.mtp_kv_cache, page_ids, kv_dev, "mtp", restored)
+                gpu_ten = cpu_view.to(self.device, non_blocking=non_blocking)
+                if name == "target.kv_buffer":
+                    self.kv_cache._kv_buffer[:, :, page_ids] = gpu_ten
+                elif name == "target.scale_buffer":
+                    self.kv_cache._scale_buffer[:, :, kv_dev] = gpu_ten
+                elif name == "target.cmp_k_buffer":
+                    ratio = int(self.kv_cache._index_ratio)
+                    cmp_ids = (kv_dev[::ratio] // ratio).to(dtype=torch.long)
+                    self.kv_cache._cmp_k_buffer[:, cmp_ids] = gpu_ten
+                elif name == "target.rope_positions":
+                    self.kv_cache._rope_positions[kv_dev] = gpu_ten
+                elif name == "gdn.conv_states":
+                    lsp.conv_states[:, dst_mamba_slot] = gpu_ten
+                elif name == "gdn.recurrent_states":
+                    lsp.recurrent_states[:, dst_mamba_slot] = gpu_ten
+                elif name.startswith("gdn.slot."):
+                    sname = name[len("gdn.slot.") :]
+                    lsp.slot_states[sname][:, dst_mamba_slot] = gpu_ten
+                elif name == "mtp.kv_buffer":
+                    self.mtp_kv_cache._kv_buffer[:, :, page_ids] = gpu_ten
+                elif name == "mtp.scale_buffer":
+                    self.mtp_kv_cache._scale_buffer[:, :, kv_dev] = gpu_ten
+                elif name == "mtp.cmp_k_buffer":
+                    ratio = int(self.mtp_kv_cache._index_ratio)
+                    cmp_ids = (kv_dev[::ratio] // ratio).to(dtype=torch.long)
+                    self.mtp_kv_cache._cmp_k_buffer[:, cmp_ids] = gpu_ten
+                elif name == "mtp.rope_positions":
+                    self.mtp_kv_cache._rope_positions[kv_dev] = gpu_ten
+                del gpu_ten
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
             h2d_ms = (time.perf_counter() - t_h2d0) * 1000.0
@@ -726,13 +880,21 @@ class NvmeKvStore:
             self.restores += 1
             self.total_restore_ms += total_ms
             self.last_restore_read_ms = read_ms
+            self.last_restore_verify_ms = verify_ms
             self.last_restore_h2d_ms = h2d_ms
+            self.last_read_unbuffered = unbuf
             logger.info_rank0(
                 f"NVMe KV restore: {entry.prefix_len} tok ({entry.file_bytes / (1 << 20):.1f} MiB) "
-                f"in {total_ms:.1f} ms (read {read_ms:.1f} ms, h2d {h2d_ms:.1f} ms, pinned={self._slab.is_pinned})"
+                f"in {total_ms:.1f} ms (read {read_ms:.1f} ms, verify {verify_ms:.1f} ms, h2d {h2d_ms:.1f} ms, "
+                f"pinned={self._slab.is_pinned}, unbuffered={unbuf})"
             )
             return True
         except Exception as exc:  # noqa: BLE001
+            if self.device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(self.device)
+                except Exception:  # noqa: BLE001
+                    pass
             self.errors += 1
             logger.warning(f"NVMe KV restore failed for {entry.path.name}: {exc}")
             self._remove_entry(entry)
