@@ -757,4 +757,59 @@ def test_spec_route_hooks_per_session_ema_cache():
     assert "sess-C" in hooks._session_ema
     assert "sess-B" not in hooks._session_ema
 
+    # Explicit release_session frees EMA slot immediately
+    assert hooks.release_session("sess-A") is True
+    assert "sess-A" not in hooks._session_ema
+    assert hooks.release_session("sess-A") is False
+
+
+def test_mean_entropy_telemetry_and_header():
+    from freetoken.server.openai_api import _augur_response_headers, _build_augur_telemetry
+
+    state = SimpleNamespace(
+        config=SimpleNamespace(enable_cache_report=True, enable_timings_report=True, max_running_req=1),
+        stats=SimpleNamespace(kv_used_pct=15.0, moe_slots=4096, waiting_requests=0),
+    )
+    tele = _build_augur_telemetry(
+        state,
+        timings={"prompt_ms": 12.0, "predicted_n": 10, "predicted_ms": 100.0, "mean_entropy": 0.84231},
+        prompt_tokens=100,
+        cached_tokens=80,
+        session_id="sess-ent",
+    )
+    assert tele["mean_entropy"] == 0.8423
+    hdrs = _augur_response_headers({}, tele)
+    assert hdrs["x-augur-mean-entropy"] == "0.8423"
+
+
+def test_ready_and_session_delete_routes():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from freetoken.server.openai_api import register_openai_routes
+
+    released_ids: list[str] = []
+    state = SimpleNamespace(
+        maintenance_state="loading",
+        config=SimpleNamespace(model_path="/models/qwen4", served_model_name="Qwen4-35B-A3B-FP8"),
+        spec_route_hooks=SimpleNamespace(release_session=lambda sid: (released_ids.append(sid) or True)),
+    )
+    app = FastAPI()
+    register_openai_routes(app, lambda: state, lambda: {})
+    client = TestClient(app)
+
+    r_load = client.get("/ready")
+    assert r_load.status_code == 503
+    assert r_load.json()["ready"] is False
+
+    state.maintenance_state = "serving"
+    r_ok = client.get("/ready")
+    assert r_ok.status_code == 200
+    assert r_ok.json() == {"ready": True, "state": "serving", "model": "Qwen4-35B-A3B-FP8"}
+
+    r_del = client.delete("/v1/sessions/sess-42")
+    assert r_del.status_code == 200
+    assert r_del.json() == {"released": True, "session_id": "sess-42"}
+    assert released_ids == ["sess-42"]
+
+
 

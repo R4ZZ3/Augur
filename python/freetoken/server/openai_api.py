@@ -183,6 +183,7 @@ def _build_augur_telemetry(
     kv_used_pct = _state_kv_used_pct(state)
     moe_dc: float | None = None
     queue_ms: float | None = None
+    mean_entropy: float | None = None
     queue_depth = _state_queue_depth(state)
 
     if cache_report:
@@ -215,12 +216,17 @@ def _build_augur_telemetry(
                 moe_dc = round(float(timings["moe_demand_copies_per_step"]), 3)
             if timings.get("queue_ms") is not None:
                 queue_ms = round(float(timings["queue_ms"]), 2)
+            if timings.get("mean_entropy") is not None:
+                val = float(timings["mean_entropy"])
+                if val >= 0.0:
+                    mean_entropy = round(val, 4)
 
     telemetry: dict[str, Any] = {
         "cache_hit_ratio": cache_hit_ratio,
         "prefill_ms": prefill_ms,
         "decode_tps": decode_tps,
         "spec_accept_rate": spec_accept_rate,
+        "mean_entropy": mean_entropy,
         "kv_used_pct": kv_used_pct,
         "kv_status": _kv_status(kv_used_pct),
         "moe_demand_copies_per_step": moe_dc,
@@ -248,6 +254,8 @@ def _augur_response_headers(
         headers["x-augur-decode-tps"] = f"{telemetry['decode_tps']:.2f}"
     if telemetry.get("spec_accept_rate") is not None:
         headers["x-augur-spec-accept-rate"] = f"{telemetry['spec_accept_rate']:.4f}"
+    if telemetry.get("mean_entropy") is not None:
+        headers["x-augur-mean-entropy"] = f"{float(telemetry['mean_entropy']):.4f}"
     if telemetry.get("moe_demand_copies_per_step") is not None:
         headers["x-augur-moe-demand-copies-per-step"] = f"{telemetry['moe_demand_copies_per_step']:.3f}"
     if telemetry.get("queue_depth") is not None:
@@ -346,6 +354,23 @@ def register_openai_routes(
         if (gate := _maintenance_gate(state)) is not None:
             return gate
         return await handle_completion(req, request, state, get_model_sampling())
+
+    @app.get("/ready")
+    async def ready():
+        state = get_state()
+        mstate = getattr(state, "maintenance_state", "serving")
+        if mstate != "serving":
+            return JSONResponse({"ready": False, "state": mstate}, status_code=503)
+        return {"ready": True, "state": "serving", "model": _served_model_name(state)}
+
+    @app.delete("/v1/sessions/{session_id}")
+    async def v1_release_session(session_id: str):
+        state = get_state()
+        released = False
+        hooks = getattr(state, "spec_route_hooks", None)
+        if hooks is not None and hasattr(hooks, "release_session"):
+            released = bool(hooks.release_session(session_id))
+        return {"released": released, "session_id": session_id}
 
     @app.get("/v1/models")
     async def v1_models():
