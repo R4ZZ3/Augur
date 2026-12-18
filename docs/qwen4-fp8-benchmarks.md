@@ -378,3 +378,55 @@ python scripts/bench_ab.py --preset thinkingcap-nvfp4 --model bottlecapai/Thinki
 # Optional: swap in the official 1207 FP8 MTP head onto ThinkingCap NVFP4:
 python scripts/bench_ab.py --preset thinkingcap-nvfp4 --model bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4 --draft Qwen/Qwen4-35B-A3B-FP8
 ```
+
+---
+
+## 11. Benchmark Suite v2: Retroactive Per-Section Audit & Live `Coding-102` Baselines (Dec 18, 2026)
+
+As documented in [`docs/benchmark-protocol.md`](benchmark-protocol.md), Augur shifted from **Suite v1** (`278-req pooled`, `72%` non-coding, `0` Gnomon trajectories) to **Suite v2** (`Coding-102` per-harness primary + `General-200` `>= -1.0%` non-regression guardrail, reporting per-section and per-harness within-block session-clustered 95% bootstrap CIs). All public defaults remain unchanged (`v3_w512` FP8, `v1_scratch` NVFP4, `AUTO_SPLIT=0`, `RESERVE_HOST_CORES=0`).
+
+### A. Retroactive Suite v2 Per-Section Re-Score of Quiet-Host 278-Req Confirmations
+
+Using the exact Suite v2 session-clustered bootstrap (`n=4,000`, conditional on the measured boots; per-harness CIs are exploratory and unadjusted), we re-scored eight existing 278-req ABBA JSONs (`0` GPU cost, `100%` exact match against stored overall pooled deltas):
+
+| Run & Contrast (Native Windows RTX 4080) | Pooled-278 *(95% CI)* | **Coding-78** *(95% CI)* | **General-200** *(95% CI)* | Exploratory Harnesses *(OC / Pi / NoH / Long)* | Parity *(hash)* |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **NVFP4 `v9_C` vs. `v1_scratch` (Quiet Run #1)** | **`+3.68%`** `[+2.66, +4.71]` | **`+4.83%`** `[+1.74, +8.20]`<br/>*(96.06 -> 100.70)* | **`+3.41%`** `[+2.37, +4.46]` | OC `+0.76%`, Pi `+3.47%`, NoH `+2.71%`, Long **`+9.59%`** `[+3.73, +14.09]` | `33/278` |
+| **NVFP4 `v9_C` vs. `v1_scratch` (Quiet Run #2)** | **`+2.98%`** `[+2.05, +3.93]` | **`+5.40%`** `[+2.75, +7.89]`<br/>*(94.82 -> 99.94)* | **`+2.42%`** `[+1.49, +3.36]` | OC `+2.77%`, Pi **`+8.03%`** `[+4.91, +11.46]`, NoH `+0.46%`, Long **`+9.60%`** `[+8.28, +11.51]` | `33/278` |
+| NVFP4 `v9_C + auto_split` vs. `v9_C` *(Run #2)* | `+0.40%` `[-0.52, +1.32]` | `+0.71%` `[-2.05, +3.98]` | `+0.33%` `[-0.53, +1.21]` | OC `+2.72%`, Pi `-2.29%` `[-4.66, -0.04]`, NoH `+0.86%`, Long `+0.47%` | `28/278` |
+| **FP8 `v8_C` vs. `v3_w512` (Quiet)** | `+0.52%` `[-0.40, +1.51]` | `+1.12%` `[-1.74, +4.06]` | **`+0.37%`** `[-0.58, +1.33]` | OC `+1.22%`, Pi **`+6.36%`** `[+4.39, +8.32]`, NoH `-0.81%`, Long `+0.29%` | `25/278` |
+| FP8 `v9_C` vs. `v3_w512` (Quiet) | `-1.45%` `[-2.24, -0.69]` | `-0.72%` `[-3.26, +1.55]` | `-1.66%` `[-2.40, -0.87]` *(fails guardrail)* | OC `+1.70%`, Pi `+1.12%`, NoH `-1.90%`, Long `-2.25%` | `24/278` |
+| **FP8 `RESERVE_HOST_CORES=1` vs. default** | **`+4.27%`** `[+3.96, +4.59]` | **`+4.08%`** `[+3.44, +4.77]` | **`+4.31%`** `[+3.98, +4.64]` | OC `+4.34%`, Pi `+3.84%`, NoH `+4.81%`, Long `+3.50%` *(4/4 CI > 0)* | **`278/278`** |
+| NVFP4 `RESERVE_HOST_CORES=1` vs. default *(see note)* | `+1.37%` `[+0.51, +2.46]` | `+8.45%` `[+4.35, +13.74]` | `-0.25%` `[-0.46, -0.02]` | OC `+14.88%`, Pi `+8.22%`, NoH `+9.84%`, Long `+3.65%` | **`278/278`** |
+| FP8 `v3_w512` vs. Plain LRU *(B1 only, 139 pairs)* | **`+33.74%`** `[+31.84, +35.68]` | **`+32.98%`** `[+26.66, +39.22]` *(Coding-39)* | **`+33.92%`** `[+31.99, +35.83]` *(General-100)* | OC `+21.64%`, Pi `+25.15%`, NoH `+35.58%`, Long `+42.90%` | `12/139` |
+| NVFP4 `v1_scratch` vs. Plain LRU *(pre-1207 MTP, AL 2.402)* | **`+20.38%`** `[+19.35, +21.49]` | **`+22.54%`** `[+19.78, +26.09]` | **`+19.84%`** `[+18.77, +20.93]` | OC `+24.28%`, Pi `+18.25%`, NoH `+25.48%`, Long `+21.35%` | `25/278` |
+
+*Notes: (1) FP8 `Step 2` `auto_split` vs. default (`+6.06%`, `[+4.57, +7.51]`, `14/139` hashes) was B2-only (`139` pairs: Coding-39 `+6.30%`, General-100 `+6.00%`). (2) On NVFP4 `Step 2` `RESERVE_HOST_CORES=1`, the paired `v1_scratch` Coding-78 baseline (`91.69 tok/s`) ran slower than in the two later quiet NVFP4 runs (`94.82 to 96.06 tok/s`, cause unconfirmed; treat the `+8.45%` Coding-78 delta cautiously). (3) NVFP4 `v9_C` replicated across two independent quiet 278-req runs (`+3.68%` and `+2.98%`, Coding-78 `+4.83%` and `+5.40%`, General-200 `+3.41%` and `+2.42%`), while stacking `auto_split` on top of `v9_C` was neutral (`+0.40%`, `[-0.52%, +1.32%]`).*
+
+### B. First Live Suite v2 `Coding-102` Per-Harness Baselines (Exploratory, Native Windows RTX 4080)
+
+Both runs executed on `Precog-spec` commit `eca6649` across **`102` requests / `90` sessions** (`78` reused single-turn coding prompts + `12` synthetic two-turn Gnomon sessions = `24` fixed-trajectory turns; `51 + 51` reversed ABBA blocks; `10` completed scored arms across `13` boot attempts including `3` FP8 first-attempt probe retries; all `10/10` scored boots verified `valid=51/51`, `dc_uids_ok=True` across `UID 2..52`, `0` request errors, median SM clock `2,775 MHz`, median temp `47 to 49 C`).
+
+*Pre-flight & scope disclosures:* Runner JSON pre-boot checks recorded `745 to 845 MiB` VRAM and `53.1 to 54.5 GB` free RAM across all attempts (`max 54.49 GB`), and separate manual pre-launch host checks recorded `6 to 9%` CPU and `0` CUDA compute PIDs. However, runner JSON `nvidia-smi` utilization snapshots exceeded the `<10%` target on several pre-boot checks (`23%` FP8 manifest, `18%` FP8 B1 `v3` pre-boot, `10%` and `18%` on rejected FP8 challenger attempts, and `22%` NVFP4 B1 `v1` pre-boot; the runner JSON records utilization but cannot identify its cause). Because of those pre-flight deviations, treat both `Coding-102` runs as **exploratory Suite v2 baselines** pending compliant replication and concurrent `Full-302` (`Coding-102 + General-200`) confirmation. All CIs below are within-block session-clustered (`n=4,000`), conditional on the measured boots, and per-harness intervals are exploratory and unadjusted; decode throughput does not establish task success or exact output equivalence.
+
+#### 1. `Qwen4-35B-A3B-FP8` `Coding-102` (`k=3`, `2,150` Slots, `--ple-backend auto -> disk`, `stripes=16`, `probe_cap=3.55s`)
+
+| Arm (`FP8 Coding-102`, `102/102` valid) | Pooled Tot / Med | E2E *(sum wall)* | B1 / B2 Tot | `dc/step` | `AL` | Paired Delta vs. `v3_w512` *(Headline 95% CI, Wins, Parity)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v3_w512` *(Kept Default)*** | `60.22 / 60.34` | `30.12` *(699.07s)* | `56.59 / 64.38` | `66.606` | `3.0255` | baseline |
+| **`fp8_v8_C_strictfut_mult_w512`** *(exploratory)* | **`62.28 / 62.88`** | **`31.27`** *(685.66s)* | **`59.32 / 65.42`** | **`65.370`** | `3.0413` | **`+3.43%` tot** `[+1.05%, +5.74%]`, `+4.21%` med, **`+3.82%` E2E**<br/>B1 **`+4.83%`** / B2 **`+1.61%`**, `66/102` wins, `27/102` hashes (`69/102` equal counts) |
+
+- **Exploratory per-harness deltas (`fp8_v8_C` vs. `v3_w512`):** `gnomon` (`24` synthetic turns) **`+8.13%`** `[+5.93%, +10.49%]` (`20/24`, `56.13 -> 60.69`), `opencode_holdout` (`24`) **`+5.47%`** `[+1.68%, +8.41%]` (`15/24`, `58.19 -> 61.37`), `pi` (`24`) **`+4.53%`** `[+1.84%, +6.96%]` (`17/24`, `61.73 -> 64.53`), `long_coding_1024` (`6`) `+1.50%` `[-4.77%, +8.45%]` (`4/6`, `60.99 -> 61.91`), `noharness` (`24`) `+0.33%` `[-3.85%, +4.64%]` (`10/24`, `63.28 -> 63.49`). Rescoring the `78` legacy coding prompts within this run yields `+2.59%` `[-0.05%, +5.31%]` (vs. `+3.43%` with Gnomon). Prior separate 278-req `General-200` (`+0.37%`, `[-0.58%, +1.33%]`) is historical context only; a concurrent `Full-302` run is required before any default change.
+
+#### 2. `Qwen4-35B-A3B-NVFP4` `Coding-102` 3-Checkpoint Comparison (Bundled `b5e5f103` `1207` MTP, `k=4`, `3,800` Slots, `pinned` PLE, `probe_cap=2.45s`)
+
+All `6/6` boots passed attempt `1/2` (`probe_ttft = 1.731 to 2.063s`, median VRAM `15,398 to 15,402 MiB`; note `nvfp4_v9_C` occupied the middle slot in both reversed block orders `v1/v9_C/v3` and `v3/v9_C/v1`):
+
+| Arm (`NVFP4 Coding-102`, `102/102` valid) | Pooled Tot / Med | E2E *(sum wall)* | B1 / B2 Tot | `dc/step` | `AL` | Paired Delta vs. `v1_scratch` *(Headline 95% CI, Wins, Parity)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v1_scratch` *(Kept Default)*** | `101.92 / 107.00` | **`52.70`** *(409.96s)* | `100.98 / 102.85` | `46.843` | `3.3574` | baseline |
+| `nvfp4_v3_w512` *(reference)* | `103.66 / 104.88` | `51.93` *(412.82s)* | `100.42 / 107.13` | `46.251` | `3.4177` | `+1.70%` `[-1.22%, +4.62%]`, `-1.98%` med, `-1.47%` E2E<br/>B1 `-0.56%` / B2 `+4.15%`, `52/102` wins, `30/102` hashes (`70/102` counts) |
+| **`nvfp4_v9_C_ft_pair_g085_w512`** *(opt-in)* | **`105.06 / 109.15`** | `52.65` *(413.02s)* | **`104.16 / 106.02`** | **`44.872`** | `3.4266` | **`+3.08%` tot** `[+0.73%, +5.62%]`, `+2.01%` med, `-0.10%` E2E<br/>B1 **`+3.15%`** / B2 **`+3.08%`**, `63/102` wins, `35/102` hashes (`72/102` counts) |
+
+- **Exploratory per-harness deltas (`nvfp4_v9_C` vs. `v1_scratch`):** `long_coding_1024` (`6`) **`+6.95%`** `[+0.47%, +11.80%]` (`5/6`), `gnomon` (`24`) **`+3.54%`** `[+1.38%, +5.76%]` (`16/24`), `pi` (`24`) **`+2.23%`** `[+0.09%, +4.28%]` (`15/24`), `opencode_holdout` (`24`) `+1.94%` `[-0.33%, +4.06%]` (`16/24`), `noharness` (`24`) `-1.28%` `[-4.01%, +1.48%]` (`11/24`).
+- **Head-to-head `nvfp4_v9_C` vs. `nvfp4_v3_w512`:** `+1.36%` tot `[-1.04%, +3.44%]` (spans zero, B1 `+3.72%` / B2 `-1.04%`, med `+4.07%`, E2E `+1.40%`, `67/102` wins, `30/102` hashes, `68/102` counts), with lower `dc/step` in both blocks (`46.251 -> 44.872`) and exploratory gains on `pi` (`+3.92%`, `[+2.00%, +5.89%]`, `19/24`) and `opencode_holdout` (`+2.69%`, `[+0.89%, +5.17%]`, `18/24`). Because `v3_w512` vs. `v1_scratch` and `v9_C` vs. `v3_w512` both span zero and reverse across blocks, this 3-checkpoint comparison neither isolates initialization vs. training loss causally nor justifies flipping defaults without matched training controls and compliant `Full-302` confirmation.
