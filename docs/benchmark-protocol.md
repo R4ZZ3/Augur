@@ -70,7 +70,7 @@ All confirmation runs enforce the following controls:
 
 ## 5. Promotion Gates (Public Default vs. Opt-In)
 
-Existing public defaults (`v1_scratch` NVFP4, `v3_w512` FP8, `swift_v8c_ft_v3_w512` Swift, `AUTO_SPLIT=0`, `RESERVE_HOST_CORES=0`, `FREETOKEN_SPEC_SUFFIX_DRAFT=0`, `FREETOKEN_KV_NVME_DIR` unset) remain unchanged until **all** of the following hold:
+Existing public defaults (`nvfp4_v9_C_ft_pair_g085_w512` for stock `qwen4-mtp` NVFP4, `v1_scratch` for `thinkingcap-nvfp4`, `v3_w512` for FP8, `swift_v8c_ft_v3_w512` for Swift, `AUTO_SPLIT=0`, `RESERVE_HOST_CORES=0`, `FREETOKEN_SPEC_SUFFIX_DRAFT=0`, `FREETOKEN_KV_NVME_DIR` unset) remain unchanged until **all** of the following hold:
 
 1. **Primary Coding Win:** On a compliant quiet-host concurrent `Full-302` run, evaluate the `coding` subset (`Coding-102`, never the pooled 302 delta): aggregate decode improves **`>= +2.0%`** with 95% session CI lower bound **`> 0`**, **both reversed blocks positive**, and non-negative median decode and E2E throughput.
 2. **General-200 Guardrail:** Within the same concurrent `Full-302` run, the `general_200` subset aggregate decode delta is **`>= -1.0%`** with no broad non-coding domain collapse. (`Coding-102` alone cannot establish `General-200` retention or justify a default flip.)

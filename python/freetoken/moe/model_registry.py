@@ -366,7 +366,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--reasoning-parser", "qwen3",
         ),
         policy_summary={
-            "eviction": "on (native 1207 MTP v1_scratch_h8_w512 global eviction + O(1) victim queue)",
+            "eviction": "on (native 1207 MTP nvfp4_v9_C_ft_pair_g085_w512 global eviction + O(1) victim queue)",
             "admission_gate": "on (admit_margin=0.0; cold misses stay on CPU hybrid lane)",
             "prefetch": "off",
         },
@@ -377,7 +377,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
             16: VramTierSpec(
                 16, 24576, 384, 0.86,
-                note="Native Windows RTX 4080 16 GB (3,800 slots): 113.7 med / 114.5 tot tok/s Fast40 (+22.9%, 40/40 vs LRU) and 92.6 med / 90.6 tot tok/s quiet-host 278-req confirmation.",
+                note="Native Windows RTX 4080 16 GB (3,800 slots): 113.7 med / 114.5 tot tok/s Fast40 (+22.9%, 40/40 vs LRU) with v1_scratch; promoted nvfp4_v9_C default hits 107.22 tok/s Coding-102 (+4.00% [+1.62, +6.46]) and 97.11 tok/s General-200 (+3.19% [+2.12, +4.39]) in compliant Full-302 ABBA.",
             ),
             24: VramTierSpec(
                 24, 65536, 1024, 0.88,
@@ -394,9 +394,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                 notes="Single-repo default winner for Qwen4-35B-A3B-NVFP4.",
             ),
         ),
-        notes="Single-repo Qwen4-NVFP4 default winner (bundled 1207 MTP k=4, zero external draft download).",
+        notes="Single-repo Qwen4-NVFP4 default winner (bundled 1207 MTP k=4, hybrid-aligned nvfp4_v9_C_ft_pair_g085_w512 default; zero external draft download).",
         predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
-        default_predictor_file="predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
+        default_predictor_file="predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt",
         default_accept_head_file="",
     ),
     "qwen4-fp8": ModelSpec(

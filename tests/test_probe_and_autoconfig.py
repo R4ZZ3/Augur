@@ -333,7 +333,7 @@ def test_model_registry_and_bench_ab_swift_and_thinkingcap():
     # Drafter- and quant-aware resolution for stock Qwen4 (MTP is default winner; DFlash2 selected when spec_algo='dflash').
     nvfp4_mtp = resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4")
     assert nvfp4_mtp.key == "qwen4-mtp"
-    assert nvfp4_mtp.default_predictor_file == "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
+    assert nvfp4_mtp.default_predictor_file == "predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
     assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4", spec_algo="mtp", expert_quant="nvfp4").key == "qwen4-mtp"
     assert resolve_model_spec("RadixArk/Qwen4-35B-A3B-NVFP4", spec_algo="dflash", expert_quant="nvfp4").key == "qwen4"
     assert resolve_model_spec("qwen4").key == "qwen4"
@@ -375,6 +375,22 @@ def test_model_registry_and_bench_ab_swift_and_thinkingcap():
     _, _, env_swift = bench_ab.build_preset(args_swift, 16376)
     assert env_swift["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt")
 
+    args_q4mtp = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "qwen4-mtp", "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+    ])
+    _, common_q4mtp, env_q4mtp = bench_ab.build_preset(args_q4mtp, 16376)
+    assert common_q4mtp.get("FREETOKEN_MTP_FP8") == "1"
+    assert env_q4mtp["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+    )
+
+    args_q4mtp_ov = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "qwen4-mtp", "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--predictor", "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
+    ])
+    _, _, env_q4mtp_ov = bench_ab.build_preset(args_q4mtp_ov, 16376)
+    assert env_q4mtp_ov["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt")
+
     args_tcap = _parse_bench_argv([
         "python", "scripts/bench_ab.py", "--preset", "thinkingcap-nvfp4", "--model", "bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4",
     ])
@@ -382,17 +398,24 @@ def test_model_registry_and_bench_ab_swift_and_thinkingcap():
     assert "FREETOKEN_MTP_FP8" not in common_tcap
     assert env_tcap["FREETOKEN_SPEC_PREDICTOR"].endswith("/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt")
 
+    args_tcap_ov = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "thinkingcap-nvfp4", "--model", "bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4",
+        "--predictor", "/tmp/custom_tcap.pt",
+    ])
+    _, _, env_tcap_ov = bench_ab.build_preset(args_tcap_ov, 16376)
+    assert env_tcap_ov["FREETOKEN_SPEC_PREDICTOR"] == "/tmp/custom_tcap.pt"
+
 
 @pytest.mark.parametrize(
     "model_hint,spec_algo,expert_quant,model_type,expected_file",
     [
-        ("RadixArk/Qwen4-35B-A3B-NVFP4", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+        ("RadixArk/Qwen4-35B-A3B-NVFP4", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"),
         ("RadixArk/Qwen4-35B-A3B-NVFP4", "dflash", "nvfp4", "qwen4_exp", "predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt"),
         ("Qwen/Qwen4-35B-A3B-FP8", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
         ("ukisai/Swift-Qwen4-35B-A3B-FP8", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt"),
         ("bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
         (r"E:\opaque_local_folder", "mtp", "fp8_block", "qwen4_exp", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
-        (r"E:\opaque_local_folder", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+        (r"E:\opaque_local_folder", "mtp", "nvfp4", "qwen4_exp", "predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"),
         ("thinkingmachines/Inkling-2-Mini", "dspark", "nvfp4", "inkling2", "predictor_dspark_k7_token_v17_inkling_base.pt"),
     ],
 )

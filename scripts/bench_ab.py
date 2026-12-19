@@ -245,7 +245,11 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             *(["--speculative-draft-model-path", args.draft] if args.draft else []),
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_mtp_pred = "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
+        default_mtp_pred = (
+            "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
+            if args.preset == "thinkingcap-nvfp4"
+            else "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+        )
         augur_env = {
             "FREETOKEN_SPEC_PREDICTOR": default_mtp_pred if args.predictor in (None, "auto") else args.predictor,
             "FREETOKEN_SPEC_PREFETCH": "0",
