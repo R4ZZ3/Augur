@@ -48,6 +48,7 @@ PROMPTS: list[tuple[str, str, int]] = [
 ]
 
 OFF_TRACK1_ENV = {
+    "FREETOKEN_PROFILE": "default",
     "FREETOKEN_SPEC_PREDICTOR": "",
     "FREETOKEN_SPEC_ACCEPT_HEAD": "",
     "FREETOKEN_SPEC_PREFETCH": "0",
@@ -156,7 +157,18 @@ def _auto_ple_cache_mb(explicit_mb: int | None, *, ple: str, is_fp8: bool) -> in
     return 0
 
 
+def _import_model_registry():
+    py_dir = str(Path(__file__).resolve().parents[1] / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    from freetoken.moe import model_registry
+
+    return model_registry
+
+
 def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    reg = _import_model_registry()
+    effective_profile = reg.resolve_profile(getattr(args, "profile", None))
     ratio = args.memory_ratio
     if ratio is None:
         if detect_platform() in ("Windows Native", "WSL2"):
@@ -245,13 +257,13 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             *(["--speculative-draft-model-path", args.draft] if args.draft else []),
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_mtp_pred = (
-            "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"
-            if args.preset == "thinkingcap-nvfp4"
-            else "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+        default_mtp_pred = reg.resolve_predictor_uri(
+            args.predictor,
+            model_hint=args.preset,
+            profile=effective_profile,
         )
         augur_env = {
-            "FREETOKEN_SPEC_PREDICTOR": default_mtp_pred if args.predictor in (None, "auto") else args.predictor,
+            "FREETOKEN_SPEC_PREDICTOR": default_mtp_pred,
             "FREETOKEN_SPEC_PREFETCH": "0",
             "FREETOKEN_SPEC_EVICT": "1",
             "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
@@ -297,13 +309,13 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
         ]
-        default_fp8_pred = (
-            "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt"
-            if args.preset == "qwen4-swift-fp8"
-            else "hf://RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+        default_fp8_pred = reg.resolve_predictor_uri(
+            args.predictor,
+            model_hint=args.preset,
+            profile=effective_profile,
         )
         augur_env = {
-            "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred if args.predictor in (None, "auto") else args.predictor,
+            "FREETOKEN_SPEC_PREDICTOR": default_fp8_pred,
             "FREETOKEN_SPEC_PREFETCH": "0",
             "FREETOKEN_SPEC_EVICT": "1",
             "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
@@ -396,6 +408,8 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
             "FREETOKEN_SPEC_HYBRID_3WAY": "1",
         }
+    if effective_profile != "default" or getattr(args, "profile", None) is not None:
+        augur_env["FREETOKEN_PROFILE"] = effective_profile
     return base_cmd, common_env, augur_env
 
 
@@ -736,6 +750,12 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="Local checkpoint path or Hugging Face repo ID")
     ap.add_argument("--draft", default=None, help="DFlash2 draft path/repo (required for qwen4 and qwen36)")
     ap.add_argument("--predictor", default="auto", help="Predictor checkpoint path or 'auto' (default: auto)")
+    ap.add_argument(
+        "--profile",
+        choices=("default", "gnomon"),
+        default=None,
+        help="Opt-in workload profile ('default' or 'gnomon'; falls back to FREETOKEN_PROFILE, default 'default')",
+    )
     ap.add_argument("--slots", type=int, default=0, help="Pin explicit MoE cache slots (0 = auto-size Arm A and match Arm B)")
     ap.add_argument("--auto-slots-b", action="store_true", help="Let Arm B also use --moe-cache-auto (captures Track 1 freed VRAM)")
     ap.add_argument("--memory-ratio", type=float, default=None, help="Override --memory-ratio")

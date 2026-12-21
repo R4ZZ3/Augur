@@ -7,9 +7,38 @@ without guessing flags.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+import logging
+import os
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+PROFILE_ENV_VAR = "FREETOKEN_PROFILE"
+SUPPORTED_PROFILES: tuple[str, ...] = ("default", "gnomon")
+
+
+def resolve_profile(
+    profile: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the effective workload profile (``'default'`` or ``'gnomon'``).
+
+    Precedence: explicit ``profile`` argument -> ``FREETOKEN_PROFILE`` env var -> ``'default'``.
+    """
+    raw = (profile or "").strip().lower()
+    if not raw:
+        source = os.environ if env is None else env
+        raw = (source.get(PROFILE_ENV_VAR) or "").strip().lower()
+    if not raw:
+        return "default"
+    if raw not in SUPPORTED_PROFILES:
+        valid = ", ".join(SUPPORTED_PROFILES)
+        raise ValueError(f"Unknown profile {raw!r}. Supported profiles: {valid}")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -48,7 +77,30 @@ class ModelSpec:
     predictor_hf_repo: str = ""
     default_predictor_file: str = ""
     default_accept_head_file: str = ""
+    profile_predictors: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+
+    def predictor_file_for_profile(
+        self,
+        profile: str | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> str:
+        """Return the predictor filename for ``profile``, falling back cleanly to ``default_predictor_file``."""
+        resolved = resolve_profile(profile, env=env)
+        if resolved == "default":
+            return self.default_predictor_file
+        specialized = (self.profile_predictors.get(resolved) or "").strip()
+        if specialized:
+            return specialized
+        logger.info(
+            "model_registry: model %r has no predictor override for profile %r; "
+            "falling back to default predictor %r",
+            self.key,
+            resolved,
+            self.default_predictor_file,
+        )
+        return self.default_predictor_file
 
     def allowed_trace_names(self, include_planned: bool = False) -> list[str]:
         return [t.name for t in self.traces if include_planned or t.status == "ready"]
@@ -398,6 +450,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
         default_predictor_file="predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt",
         default_accept_head_file="",
+        profile_predictors={
+            "gnomon": "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt",
+        },
     ),
     "qwen4-fp8": ModelSpec(
         key="qwen4-fp8",
@@ -716,6 +771,37 @@ def resolve_model_spec(
     raise KeyError(f"Unknown model {model_key_or_id!r}. Supported models: {valid}")
 
 
+def resolve_predictor_uri(
+    predictor: str | None,
+    *,
+    model_hint: str | None = None,
+    profile: str | None = None,
+    spec_algo: str | None = None,
+    expert_quant: str | None = None,
+    model_type: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a predictor specifier to an explicit path or ``hf://`` URI without downloading.
+
+    Explicit paths or URIs override ``profile``. When ``predictor`` is ``None``, empty, or
+    ``"auto"``, selects the profile-appropriate filename from ``MODEL_SPECS`` (falling back to
+    ``default_predictor_file`` if the model has no override for ``profile``).
+    """
+    raw = (predictor or "").strip()
+    if raw and raw.lower() != "auto":
+        return raw
+    mspec = resolve_model_spec(
+        model_hint or "",
+        spec_algo=spec_algo,
+        expert_quant=expert_quant,
+        model_type=model_type,
+    )
+    filename = mspec.predictor_file_for_profile(profile, env=env)
+    if not filename or not mspec.predictor_hf_repo:
+        return ""
+    return f"hf://{mspec.predictor_hf_repo}/{filename}"
+
+
 def resolve_checkpoint_path(
     spec_or_path: str,
     *,
@@ -724,19 +810,20 @@ def resolve_checkpoint_path(
     spec_algo: str | None = None,
     expert_quant: str | None = None,
     model_type: str | None = None,
+    profile: str | None = None,
 ) -> str:
     """Resolve a local path, Hugging Face checkpoint URI, or ``auto`` to a local ``.pt`` file.
 
     Supported forms:
       - Existing local file path -> returned unchanged.
-      - ``auto`` -> resolves the default checkpoint for ``(model_hint, spec_algo, expert_quant,
-        model_type)`` from ``MODEL_SPECS`` and downloads/caches it via
-        ``huggingface_hub.hf_hub_download``. Returns ``""`` if the model does not require an accept
-        head when ``kind == "accept_head"``.
+      - ``auto`` -> resolves the default (or ``profile``-specialized) checkpoint for
+        ``(model_hint, spec_algo, expert_quant, model_type, profile)`` from ``MODEL_SPECS`` and
+        downloads/caches it via ``huggingface_hub.hf_hub_download``. Returns ``""`` if the model
+        does not require an accept head when ``kind == "accept_head"``.
       - ``hf://<org>/<repo>/<filename>`` -> downloads ``filename`` from ``<org>/<repo>``.
       - ``<org>/<repo>:<filename>`` -> downloads ``filename`` from ``<org>/<repo>``.
       - ``<org>/<repo>`` (matching a registered ``predictor_hf_repo``) -> downloads its default
-        file for ``kind``.
+        (or ``profile``-specialized) file for ``kind``.
     """
     raw = (spec_or_path or "").strip()
     if not raw:
@@ -756,7 +843,11 @@ def resolve_checkpoint_path(
             model_type=model_type,
         )
         repo_id = mspec.predictor_hf_repo
-        filename = mspec.default_accept_head_file if kind == "accept_head" else mspec.default_predictor_file
+        filename = (
+            mspec.default_accept_head_file
+            if kind == "accept_head"
+            else mspec.predictor_file_for_profile(profile)
+        )
         if not filename:
             return ""
     elif raw.startswith("hf://"):
@@ -774,7 +865,11 @@ def resolve_checkpoint_path(
         for mspec in MODEL_SPECS.values():
             if mspec.predictor_hf_repo.lower() == raw.lower():
                 repo_id = mspec.predictor_hf_repo
-                filename = mspec.default_accept_head_file if kind == "accept_head" else mspec.default_predictor_file
+                filename = (
+                    mspec.default_accept_head_file
+                    if kind == "accept_head"
+                    else mspec.predictor_file_for_profile(profile)
+                )
                 break
 
     if not repo_id:

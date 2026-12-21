@@ -143,6 +143,7 @@ def parse_args(
     from freetoken.kvcache import SUPPORTED_CACHE_MANAGER
     from freetoken.kvcache.format import KV_FORMATS, NONE
     from freetoken.moe import MOE_STRATEGIES
+    from freetoken.moe.model_registry import SUPPORTED_PROFILES, resolve_profile
     from freetoken.moe.pool_policy import SCOPES
 
     def _parse_quant_backend(value: str) -> str:
@@ -845,6 +846,28 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--predictor",
+        dest="spec_predictor",
+        type=str,
+        default=ServerArgs.spec_predictor,
+        help=(
+            "Speculative MoE route predictor checkpoint path, HF URI, or 'auto'. "
+            "Overrides $FREETOKEN_SPEC_PREDICTOR and any --profile auto-selection when set to an explicit path/URI."
+        ),
+    )
+
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=list(SUPPORTED_PROFILES),
+        default=None,
+        help=(
+            "Opt-in workload profile for automatic predictor selection ('default' or 'gnomon'). "
+            "Falls back to $FREETOKEN_PROFILE if unset, otherwise 'default'."
+        ),
+    )
+
+    parser.add_argument(
         "--pretouch-host-banks",
         action="store_true",
         default=ServerArgs.pretouch_host_banks,
@@ -1219,6 +1242,7 @@ def parse_args(
         processor_kwargs=kwargs.pop("mm_processor_kwargs") or {},
     )
     kwargs["hf_overrides"] = kwargs["hf_overrides"] or {}
+    kwargs["profile"] = resolve_profile(kwargs["profile"])
     result = ServerArgs(**kwargs)
     logger.info(f"Parsed arguments:\n{result}")
     return result, run_shell

@@ -1912,7 +1912,19 @@ def _build_decode_hooks(config: EngineConfig) -> DecodeHooks | None:
     so the memory they reserve is charged before the cache is sized.
     """
     if config.expert_predictor is None:
-        record, predictor = os.environ.get("FREETOKEN_SPEC_RECORD_DIR"), os.environ.get("FREETOKEN_SPEC_PREDICTOR")
+        from freetoken.moe.model_registry import resolve_profile as resolve_workload_profile
+
+        record = os.environ.get("FREETOKEN_SPEC_RECORD_DIR")
+        effective_profile = resolve_workload_profile(getattr(config, "profile", None))
+        explicit_spec_predictor = getattr(config, "spec_predictor", None)
+        if explicit_spec_predictor is not None:
+            predictor = explicit_spec_predictor
+        elif "FREETOKEN_SPEC_PREDICTOR" in os.environ:
+            predictor = os.environ["FREETOKEN_SPEC_PREDICTOR"]
+        else:
+            predictor = None
+            if effective_profile != "default" and getattr(config, "decode_rows_per_req", 1) >= 2:
+                predictor = "auto"
         if not config.moe_demand_copy_stripes and not record and not predictor:
             return None
         from freetoken.moe.striped_demand import StripedDemandHooks
@@ -1925,8 +1937,10 @@ def _build_decode_hooks(config: EngineConfig) -> DecodeHooks | None:
                 raise ValueError("FREETOKEN_SPEC_RECORD_DIR and FREETOKEN_SPEC_PREDICTOR need speculative decoding")
             from freetoken.moe.spec_routes import SpecRouteHooks
 
-            return SpecRouteHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes or 16,
-                                  model.num_experts_per_tok, config.decode_rows_per_req, record, predictor)
+            hooks = SpecRouteHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes or 16,
+                                   model.num_experts_per_tok, config.decode_rows_per_req, record, predictor)
+            hooks._profile = effective_profile
+            return hooks
         return StripedDemandHooks(model.num_moe_layers, model.num_experts, config.moe_demand_copy_stripes,
                                   log_misses=os.environ.get("FREETOKEN_DEMAND_MISS_LOG") == "1",
                                   position_counters=folder_from_env(os.environ))

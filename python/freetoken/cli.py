@@ -18,6 +18,7 @@ Commands:
   checkpoint  Convert an HF safetensors checkpoint to FTW
   bench       Run a benchmark ("bench bw" = CPU vs PCIe bandwidth, "bench serve" = API speed)
   probe       Inspect GPU/CPU/RAM/CUDA and print auto-configured Augur settings
+  resolve     Resolve model spec and predictor selection for a model and opt-in profile
 
 Use "ft <command> --help" for command-specific options.
 Use "ft --version" to print the FreeToken version.""",
@@ -102,6 +103,75 @@ def _run_probe(argv: list[str]) -> int:
     return main(argv, prog="ft probe")
 
 
+def _run_resolve(argv: list[str]) -> int:
+    import argparse
+    import json
+    import os
+
+    from freetoken.moe.model_registry import (
+        SUPPORTED_PROFILES,
+        resolve_model_spec,
+        resolve_profile,
+    )
+
+    ap = argparse.ArgumentParser(
+        prog="ft resolve",
+        description="Resolve model registry spec and predictor selection without loading weights.",
+    )
+    ap.add_argument("--model", required=True, help="Model key, HF repo ID, or local path")
+    ap.add_argument(
+        "--profile",
+        choices=list(SUPPORTED_PROFILES),
+        default=None,
+        help="Opt-in workload profile ('default' or 'gnomon'; falls back to FREETOKEN_PROFILE, default 'default')",
+    )
+    ap.add_argument(
+        "--predictor",
+        default=None,
+        help="Explicit predictor path/URI or 'auto' (overrides FREETOKEN_SPEC_PREDICTOR and --profile when explicit)",
+    )
+    ap.add_argument("--spec-algo", default=None, help="Optional speculative algorithm hint (e.g. mtp, dflash, dspark)")
+    ap.add_argument("--expert-quant", default=None, help="Optional expert quantization hint (e.g. nvfp4, fp8_block)")
+    ap.add_argument("--model-type", default=None, help="Optional runtime model_type hint (e.g. qwen4_exp)")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    effective_profile = resolve_profile(args.profile)
+    spec = resolve_model_spec(
+        args.model,
+        spec_algo=args.spec_algo,
+        expert_quant=args.expert_quant,
+        model_type=args.model_type,
+    )
+    raw_predictor = args.predictor if args.predictor is not None else os.environ.get("FREETOKEN_SPEC_PREDICTOR")
+    predictor_spec = (raw_predictor or "").strip() or "auto"
+    explicit_override = predictor_spec.lower() != "auto"
+    if explicit_override:
+        predictor_uri = predictor_spec
+        predictor_file = predictor_spec
+    else:
+        predictor_file = spec.predictor_file_for_profile(effective_profile)
+        predictor_uri = (
+            f"hf://{spec.predictor_hf_repo}/{predictor_file}"
+            if predictor_file and spec.predictor_hf_repo
+            else ""
+        )
+    payload = {
+        "model": spec.key,
+        "hf_id": spec.hf_id,
+        "profile": effective_profile,
+        "predictor_hf_repo": spec.predictor_hf_repo,
+        "predictor_file": predictor_file,
+        "predictor": predictor_uri,
+        "explicit_override": explicit_override,
+    }
+    if args.as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"model={payload['model']} profile={payload['profile']} predictor={payload['predictor']}")
+    return 0
+
+
 COMMANDS = {
     "serve": "_run_serve",
     "shell": "_run_shell",
@@ -111,6 +181,7 @@ COMMANDS = {
     "checkpoint": "_run_checkpoint",
     "bench": "_run_bench",
     "probe": "_run_probe",
+    "resolve": "_run_resolve",
 }
 
 
