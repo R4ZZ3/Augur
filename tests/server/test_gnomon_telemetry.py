@@ -757,10 +757,16 @@ def test_spec_route_hooks_per_session_ema_cache():
     assert "sess-C" in hooks._session_ema
     assert "sess-B" not in hooks._session_ema
 
-    # Explicit release_session frees EMA slot immediately
+    # Explicit release_session frees cached EMA slot immediately
     assert hooks.release_session("sess-A") is True
     assert "sess-A" not in hooks._session_ema
     assert hooks.release_session("sess-A") is False
+    # Active-but-unsaved session also reports True when released
+    assert hooks._active_session_id == "sess-D"
+    assert "sess-D" not in hooks._session_ema
+    assert hooks.release_session("sess-D") is True
+    assert hooks._active_session_id is None
+    assert hooks.release_session("sess-D") is False
 
 
 def test_mean_entropy_telemetry_and_header():
@@ -770,6 +776,27 @@ def test_mean_entropy_telemetry_and_header():
         config=SimpleNamespace(enable_cache_report=True, enable_timings_report=True, max_running_req=1),
         stats=SimpleNamespace(kv_used_pct=15.0, moe_slots=4096, waiting_requests=0),
     )
+    # Omitted when absent (preserves strict payload shape for non-entropy engines)
+    tele_none = _build_augur_telemetry(
+        state,
+        timings={"prompt_ms": 12.0, "predicted_n": 10, "predicted_ms": 100.0},
+        prompt_tokens=100,
+        cached_tokens=80,
+    )
+    assert "mean_entropy" not in tele_none
+    assert "x-augur-mean-entropy" not in _augur_response_headers({}, tele_none)
+
+    # Non-finite or negative values are ignored (never break JSON serialization)
+    for bad in (float("inf"), float("-inf"), float("nan"), -0.1):
+        tele_bad = _build_augur_telemetry(
+            state,
+            timings={"prompt_ms": 12.0, "predicted_n": 10, "predicted_ms": 100.0, "mean_entropy": bad},
+            prompt_tokens=100,
+            cached_tokens=80,
+        )
+        assert "mean_entropy" not in tele_bad
+
+    # Valid finite non-negative value is emitted in payload + header
     tele = _build_augur_telemetry(
         state,
         timings={"prompt_ms": 12.0, "predicted_n": 10, "predicted_ms": 100.0, "mean_entropy": 0.84231},
@@ -782,34 +809,57 @@ def test_mean_entropy_telemetry_and_header():
     assert hdrs["x-augur-mean-entropy"] == "0.8423"
 
 
-def test_ready_and_session_delete_routes():
+def test_ready_route_parity_with_health_auth_and_logging():
+    import logging
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from freetoken.server.access_log_filter import PollingAccessLogFilter
+    from freetoken.server.api_server import install_api_key
     from freetoken.server.openai_api import register_openai_routes
 
-    released_ids: list[str] = []
     state = SimpleNamespace(
+        fatal_error=None,
         maintenance_state="loading",
         config=SimpleNamespace(model_path="/models/qwen4", served_model_name="Qwen4-35B-A3B-FP8"),
-        spec_route_hooks=SimpleNamespace(release_session=lambda sid: (released_ids.append(sid) or True)),
     )
     app = FastAPI()
+    install_api_key(app, "secret-token")
     register_openai_routes(app, lambda: state, lambda: {})
     client = TestClient(app)
 
+    # Exempt from --api-key (no 401), returns 503 while loading
     r_load = client.get("/ready")
     assert r_load.status_code == 503
-    assert r_load.json()["ready"] is False
+    assert r_load.json() == {"ready": False, "state": "loading"}
 
+    # Fatal backend error takes precedence even if maintenance_state == "serving"
     state.maintenance_state = "serving"
+    state.fatal_error = "worker exited"
+    r_err = client.get("/ready")
+    assert r_err.status_code == 503
+    assert r_err.json() == {"ready": False, "state": "error"}
+
+    # Healthy serving returns 200 without needing an API key
+    state.fatal_error = None
     r_ok = client.get("/ready")
     assert r_ok.status_code == 200
     assert r_ok.json() == {"ready": True, "state": "serving", "model": "Qwen4-35B-A3B-FP8"}
 
-    r_del = client.delete("/v1/sessions/sess-42")
-    assert r_del.status_code == 200
-    assert r_del.json() == {"released": True, "session_id": "sess-42"}
-    assert released_ids == ["sess-42"]
+    # Protected routes still require the API key
+    assert client.get("/v1/models").status_code == 401
+
+    # Suppressed from default uvicorn polling access logs
+    filt = PollingAccessLogFilter()
+    rec = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:12345", "GET", "/ready", "1.1", 200),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is False
 
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import time
@@ -218,7 +219,7 @@ def _build_augur_telemetry(
                 queue_ms = round(float(timings["queue_ms"]), 2)
             if timings.get("mean_entropy") is not None:
                 val = float(timings["mean_entropy"])
-                if val >= 0.0:
+                if math.isfinite(val) and val >= 0.0:
                     mean_entropy = round(val, 4)
 
     telemetry: dict[str, Any] = {
@@ -226,7 +227,6 @@ def _build_augur_telemetry(
         "prefill_ms": prefill_ms,
         "decode_tps": decode_tps,
         "spec_accept_rate": spec_accept_rate,
-        "mean_entropy": mean_entropy,
         "kv_used_pct": kv_used_pct,
         "kv_status": _kv_status(kv_used_pct),
         "moe_demand_copies_per_step": moe_dc,
@@ -234,6 +234,8 @@ def _build_augur_telemetry(
         "queue_depth": queue_depth,
         "queue_ms": queue_ms,
     }
+    if mean_entropy is not None:
+        telemetry["mean_entropy"] = mean_entropy
     if session_id is not None:
         telemetry["session_id"] = session_id
     return telemetry
@@ -358,19 +360,12 @@ def register_openai_routes(
     @app.get("/ready")
     async def ready():
         state = get_state()
+        if getattr(state, "fatal_error", None):
+            return JSONResponse({"ready": False, "state": "error"}, status_code=503)
         mstate = getattr(state, "maintenance_state", "serving")
         if mstate != "serving":
             return JSONResponse({"ready": False, "state": mstate}, status_code=503)
         return {"ready": True, "state": "serving", "model": _served_model_name(state)}
-
-    @app.delete("/v1/sessions/{session_id}")
-    async def v1_release_session(session_id: str):
-        state = get_state()
-        released = False
-        hooks = getattr(state, "spec_route_hooks", None)
-        if hooks is not None and hasattr(hooks, "release_session"):
-            released = bool(hooks.release_session(session_id))
-        return {"released": released, "session_id": session_id}
 
     @app.get("/v1/models")
     async def v1_models():

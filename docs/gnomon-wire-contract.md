@@ -67,6 +67,7 @@ Non-streamed responses return a single final header set (no separate start-of-st
 | `x-augur-prefill-ms` | `125.40` | Requires `--enable-timings-report`. |
 | `x-augur-decode-tps` | `64.20` | Requires `--enable-timings-report`. |
 | `x-augur-spec-accept-rate` | `0.7500` | Requires `--enable-timings-report`; omitted when speculative decoding is inactive. |
+| `x-augur-mean-entropy` | `0.8423` | Optional; requires `--enable-timings-report` and a finite non-negative `timings["mean_entropy"]` (wire-plumbing prep; omitted when absent). |
 | `x-augur-kv-used-pct` | `42.50` | Pre-free batch KV occupancy (%) at turn completion. |
 | `x-augur-moe-demand-copies-per-step` | `18.250` | Requires `--enable-timings-report` and `--max-running-requests 1`; omitted on dense, multi-pool, or `max_running_requests > 1` configurations. |
 
@@ -102,7 +103,15 @@ Non-streamed responses return a single final header set (no separate start-of-st
 - `kv_status` (`"ok" | "pressure" | "critical"`): Engine-calibrated KV pressure tier (`>= FREETOKEN_KV_PRESSURE_PCT` -> `"pressure"`, default `80.0`; `>= FREETOKEN_KV_CRITICAL_PCT` -> `"critical"`, default `95.0`). Lets client harnesses compact or escalate before hitting `100.0%` KV saturation without hardcoding VRAM-specific thresholds.
 - `moe_demand_copies_per_step` (`number | null`): Mean GPU demand-copy misses per verify/decode step on supported single-request offload paths (`--max-running-requests 1`, single-pool cache), or `null` when unavailable (dense model, multi-pool bypass, `--max-running-requests > 1`, or `--moe-demand-copy-stripes 0` without a predictor). Gated on `--enable-timings-report`.
 - `moe_slots` (`integer`): Active GPU MoE expert cache slot capacity.
+- `mean_entropy` (`number`, optional): Present only when `--enable-timings-report` is enabled and `timings["mean_entropy"]` supplies a finite non-negative float (omitted when `None`, `NaN`, or `±Inf` so non-entropy engines and strict clients stay unchanged; wire-plumbing prep until an engine producer populates it).
 - `session_id` (`string`, optional): Present only when a valid `x-session-id` header was supplied.
+
+### Readiness Probe (`GET /ready`)
+
+`GET /ready` provides a lightweight readiness probe for client harnesses and orchestrators (exempt from `--api-key` and suppressed from default uvicorn access logs alongside `GET /health`):
+
+- **`200 OK`:** `{"ready": true, "state": "serving", "model": "<served_model_name>"}` when `fatal_error` is unset and `maintenance_state == "serving"`.
+- **`503 Service Unavailable`:** `{"ready": false, "state": "error"}` if `fatal_error` is set, or `{"ready": false, "state": "<maintenance_state>"}` while loading/rebuilding/draining.
 
 ## 6. Engine-Level `--ple-backend auto` Policy
 
