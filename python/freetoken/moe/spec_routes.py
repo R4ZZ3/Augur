@@ -546,6 +546,14 @@ class SpecRouteHooks(StripedDemandHooks):
             oldest = next(iter(self._session_ema))
             del self._session_ema[oldest]
 
+    def release_session(self, session_id: str) -> bool:
+        """Evict a finished or handed-off session's cached EMA state."""
+        removed = self._session_ema.pop(session_id, None) is not None
+        was_active = self._active_session_id == session_id
+        if was_active:
+            self._active_session_id = None
+        return removed or was_active
+
     def begin_request(self, uid: int, session_id: str | None = None) -> None:
         self._join_early()
         if uid != self.uid:

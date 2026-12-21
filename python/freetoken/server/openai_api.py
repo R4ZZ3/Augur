@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import time
@@ -183,6 +184,7 @@ def _build_augur_telemetry(
     kv_used_pct = _state_kv_used_pct(state)
     moe_dc: float | None = None
     queue_ms: float | None = None
+    mean_entropy: float | None = None
     queue_depth = _state_queue_depth(state)
 
     if cache_report:
@@ -215,6 +217,10 @@ def _build_augur_telemetry(
                 moe_dc = round(float(timings["moe_demand_copies_per_step"]), 3)
             if timings.get("queue_ms") is not None:
                 queue_ms = round(float(timings["queue_ms"]), 2)
+            if timings.get("mean_entropy") is not None:
+                val = float(timings["mean_entropy"])
+                if math.isfinite(val) and val >= 0.0:
+                    mean_entropy = round(val, 4)
 
     telemetry: dict[str, Any] = {
         "cache_hit_ratio": cache_hit_ratio,
@@ -228,6 +234,8 @@ def _build_augur_telemetry(
         "queue_depth": queue_depth,
         "queue_ms": queue_ms,
     }
+    if mean_entropy is not None:
+        telemetry["mean_entropy"] = mean_entropy
     if session_id is not None:
         telemetry["session_id"] = session_id
     return telemetry
@@ -248,6 +256,8 @@ def _augur_response_headers(
         headers["x-augur-decode-tps"] = f"{telemetry['decode_tps']:.2f}"
     if telemetry.get("spec_accept_rate") is not None:
         headers["x-augur-spec-accept-rate"] = f"{telemetry['spec_accept_rate']:.4f}"
+    if telemetry.get("mean_entropy") is not None:
+        headers["x-augur-mean-entropy"] = f"{float(telemetry['mean_entropy']):.4f}"
     if telemetry.get("moe_demand_copies_per_step") is not None:
         headers["x-augur-moe-demand-copies-per-step"] = f"{telemetry['moe_demand_copies_per_step']:.3f}"
     if telemetry.get("queue_depth") is not None:
@@ -346,6 +356,16 @@ def register_openai_routes(
         if (gate := _maintenance_gate(state)) is not None:
             return gate
         return await handle_completion(req, request, state, get_model_sampling())
+
+    @app.get("/ready")
+    async def ready():
+        state = get_state()
+        if getattr(state, "fatal_error", None):
+            return JSONResponse({"ready": False, "state": "error"}, status_code=503)
+        mstate = getattr(state, "maintenance_state", "serving")
+        if mstate != "serving":
+            return JSONResponse({"ready": False, "state": mstate}, status_code=503)
+        return {"ready": True, "state": "serving", "model": _served_model_name(state)}
 
     @app.get("/v1/models")
     async def v1_models():
