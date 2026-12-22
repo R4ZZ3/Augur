@@ -30,6 +30,7 @@ def _parse_bench_argv(bench_argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--model", required=True)
     ap.add_argument("--draft", default=None)
     ap.add_argument("--predictor", default="auto")
+    ap.add_argument("--profile", choices=("default", "gnomon"), default=None)
     ap.add_argument("--slots", type=int, default=0)
     ap.add_argument("--auto-slots-b", action="store_true")
     ap.add_argument("--memory-ratio", type=float, default=None)
@@ -443,3 +444,457 @@ def test_resolve_checkpoint_path_auto_is_drafter_and_quant_aware(
     )
     assert seen["filename"] == expected_file
     assert out.endswith(f"/{expected_file}")
+
+
+def test_profile_default_leaves_every_model_predictor_unchanged(monkeypatch):
+    import huggingface_hub
+    from freetoken import cli
+    from freetoken.moe.model_registry import MODEL_SPECS, resolve_checkpoint_path, resolve_profile
+    from freetoken.server.args import parse_args
+
+    monkeypatch.delenv("FREETOKEN_PROFILE", raising=False)
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+
+    assert resolve_profile() == "default"
+    assert resolve_profile("default") == "default"
+
+    expected_defaults = {
+        "inkling2": "predictor_dspark_k7_token_v17_inkling_base.pt",
+        "qwen36": "predictor_dflash2_k7_token_v13_sep.pt",
+        "qwen4": "predictor_dflash2_k7_qwen4_v3_h8_w512_base.pt",
+        "qwen4-mtp": "predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt",
+        "qwen4-fp8": "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt",
+        "qwen4-swift-fp8": "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt",
+        "thinkingcap-nvfp4": "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
+    }
+    assert set(MODEL_SPECS) == set(expected_defaults)
+
+    seen_files: dict[str, str] = {}
+
+    def _fake_dl(*, repo_id: str, filename: str):
+        seen_files[filename] = repo_id
+        return f"/cache/{repo_id}/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+
+    for key, expected_file in expected_defaults.items():
+        spec = MODEL_SPECS[key]
+        assert spec.default_predictor_file == expected_file
+        assert spec.predictor_file_for_profile(None) == expected_file
+        assert spec.predictor_file_for_profile("default") == expected_file
+        out_omitted = resolve_checkpoint_path("auto", model_hint=key, kind="predictor")
+        out_default = resolve_checkpoint_path("auto", model_hint=key, kind="predictor", profile="default")
+        assert out_omitted.endswith(f"/{expected_file}")
+        assert out_default.endswith(f"/{expected_file}")
+
+    server_args, _ = parse_args([
+        "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--dtype", "bfloat16",
+        "--tool-call-parser", "qwen3_coder",
+        "--reasoning-parser", "qwen3",
+    ])
+    assert server_args.profile == "default"
+    assert server_args.spec_predictor is None
+
+    doc = recommend_profile(_hw())
+    assert doc["settings"]["profile"] == "default"
+    assert doc["settings"]["predictor_file"] == expected_defaults["qwen4-mtp"]
+    assert "--profile" not in (doc["bench_command"] or "")
+
+    with pytest.raises(ValueError, match="Unknown profile"):
+        resolve_profile("unknown_profile")
+    # Ensure cli.main(["resolve", ...]) default leaves qwen4-mtp untouched
+    rc = cli.main(["resolve", "--model", "qwen4-mtp", "--json"])
+    assert rc == 0
+
+
+def test_profile_gnomon_resolves_specialized_and_falls_back_with_info_log(monkeypatch, caplog, capsys):
+    import logging
+    import huggingface_hub
+    from freetoken import cli
+    from freetoken.moe.model_registry import resolve_checkpoint_path
+
+    monkeypatch.delenv("FREETOKEN_PROFILE", raising=False)
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+
+    downloads: list[tuple[str, str]] = []
+
+    def _fake_dl(*, repo_id: str, filename: str):
+        downloads.append((repo_id, filename))
+        return f"/cache/{repo_id}/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+
+    # Specialized Gnomon models (NVFP4 verified; FP8 falls back to v3_w512 default)
+    out_nvfp4 = resolve_checkpoint_path(
+        "auto",
+        model_hint="RadixArk/Qwen4-35B-A3B-NVFP4",
+        spec_algo="mtp",
+        expert_quant="nvfp4",
+        model_type="qwen4_exp",
+        profile="gnomon",
+    )
+    assert out_nvfp4.endswith("/predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt")
+
+    out_fp8 = resolve_checkpoint_path(
+        "auto",
+        model_hint="Qwen/Qwen4-35B-A3B-FP8",
+        spec_algo="mtp",
+        expert_quant="fp8_block",
+        model_type="qwen4_exp",
+        profile="gnomon",
+    )
+    assert out_fp8.endswith("/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt")
+
+    # Fallback models without a Gnomon entry must fall back cleanly with an info log
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="freetoken.moe.model_registry"):
+        out_ink = resolve_checkpoint_path(
+            "auto",
+            model_hint="thinkingmachines/Inkling-2-Mini",
+            spec_algo="dspark",
+            model_type="inkling2",
+            profile="gnomon",
+        )
+        out_tcap = resolve_checkpoint_path(
+            "auto",
+            model_hint="bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4",
+            spec_algo="mtp",
+            expert_quant="nvfp4",
+            model_type="qwen4_exp",
+            profile="gnomon",
+        )
+    assert out_ink.endswith("/predictor_dspark_k7_token_v17_inkling_base.pt")
+    assert out_tcap.endswith("/predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt")
+    assert any("inkling2" in rec.message and "gnomon" in rec.message for rec in caplog.records)
+    assert any("thinkingcap-nvfp4" in rec.message and "gnomon" in rec.message for rec in caplog.records)
+
+    # CLI resolve + bench_ab + probe end-to-end with --profile gnomon
+    for model_key, expected_file in (
+        ("qwen4-mtp", "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"),
+        ("qwen4-fp8", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
+        ("inkling2", "predictor_dspark_k7_token_v17_inkling_base.pt"),
+        ("thinkingcap-nvfp4", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
+    ):
+        rc = cli.main(["resolve", "--model", model_key, "--profile", "gnomon", "--json"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["profile"] == "gnomon"
+        assert payload["predictor_file"] == expected_file
+        assert payload["predictor"].endswith(f"/{expected_file}")
+        assert payload["explicit_override"] is False
+
+    bench_ab = _load_bench_ab()
+    doc_gnomon = recommend_profile(_hw(), preset="qwen4-mtp", profile="gnomon")
+    assert doc_gnomon["settings"]["profile"] == "gnomon"
+    assert doc_gnomon["settings"]["predictor_file"] == "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+    assert doc_gnomon["bench_argv"] is not None
+    assert "--profile" in doc_gnomon["bench_argv"]
+    _, _, env_q4mtp_g = bench_ab.build_preset(_parse_bench_argv(doc_gnomon["bench_argv"]), 16376)
+    assert env_q4mtp_g["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+    )
+    assert env_q4mtp_g["FREETOKEN_PROFILE"] == "gnomon"
+
+    args_fp8_g = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "qwen4-fp8", "--model", "Qwen/Qwen4-35B-A3B-FP8",
+        "--profile", "gnomon",
+    ])
+    _, _, env_fp8_g = bench_ab.build_preset(args_fp8_g, 16376)
+    assert env_fp8_g["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+    )
+
+
+def test_explicit_predictor_overrides_profile_gnomon(monkeypatch, capsys):
+    import huggingface_hub
+    from freetoken import cli
+    from freetoken.moe.model_registry import resolve_checkpoint_path
+    from freetoken.server.args import parse_args
+
+    monkeypatch.delenv("FREETOKEN_PROFILE", raising=False)
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+
+    dl_calls: list[tuple[str, str]] = []
+
+    def _fake_dl(*, repo_id: str, filename: str):
+        dl_calls.append((repo_id, filename))
+        return f"/cache/{repo_id}/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+
+    # Local path overrides --profile gnomon without hitting HF Hub
+    assert resolve_checkpoint_path("/tmp/custom_pred.pt", model_hint="qwen4-mtp", profile="gnomon") == "/tmp/custom_pred.pt"
+    assert dl_calls == []
+
+    # Explicit hf:// URI overrides --profile gnomon
+    out_uri = resolve_checkpoint_path("hf://customorg/customrepo/custom.pt", model_hint="qwen4-mtp", profile="gnomon")
+    assert out_uri == "/cache/customorg/customrepo/custom.pt"
+    assert dl_calls == [("customorg/customrepo", "custom.pt")]
+
+    # CLI resolve: explicit --predictor beats --profile gnomon
+    rc = cli.main(["resolve", "--model", "qwen4-mtp", "--profile", "gnomon", "--predictor", "/tmp/custom_pred.pt", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["profile"] == "gnomon"
+    assert payload["predictor"] == "/tmp/custom_pred.pt"
+    assert payload["explicit_override"] is True
+
+    # Env FREETOKEN_SPEC_PREDICTOR overrides --profile gnomon when --predictor is unset
+    monkeypatch.setenv("FREETOKEN_SPEC_PREDICTOR", "/tmp/env_custom.pt")
+    rc = cli.main(["resolve", "--model", "qwen4-mtp", "--profile", "gnomon", "--json"])
+    assert rc == 0
+    payload_env = json.loads(capsys.readouterr().out)
+    assert payload_env["predictor"] == "/tmp/env_custom.pt"
+    assert payload_env["explicit_override"] is True
+
+    # Explicit CLI --predictor auto overrides FREETOKEN_SPEC_PREDICTOR and uses --profile gnomon
+    rc = cli.main(["resolve", "--model", "qwen4-mtp", "--profile", "gnomon", "--predictor", "auto", "--json"])
+    assert rc == 0
+    payload_auto = json.loads(capsys.readouterr().out)
+    assert payload_auto["predictor_file"] == "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+    assert payload_auto["explicit_override"] is False
+
+    # bench_ab: explicit --predictor overrides --profile gnomon
+    bench_ab = _load_bench_ab()
+    args_ov = _parse_bench_argv([
+        "python", "scripts/bench_ab.py", "--preset", "qwen4-mtp", "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--profile", "gnomon", "--predictor", "/tmp/custom_pred.pt",
+    ])
+    _, _, env_ov = bench_ab.build_preset(args_ov, 16376)
+    assert env_ov["FREETOKEN_SPEC_PREDICTOR"] == "/tmp/custom_pred.pt"
+
+    # server parse_args preserves both --profile gnomon and explicit --predictor
+    server_args, _ = parse_args([
+        "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--dtype", "bfloat16",
+        "--tool-call-parser", "qwen3_coder",
+        "--reasoning-parser", "qwen3",
+        "--profile", "gnomon",
+        "--predictor", "/tmp/custom_pred.pt",
+    ])
+    assert server_args.profile == "gnomon"
+    assert server_args.spec_predictor == "/tmp/custom_pred.pt"
+
+
+def test_profile_env_fallback_and_cli_precedence(monkeypatch, capsys):
+    import huggingface_hub
+    from freetoken import cli
+    from freetoken import probe as probe_mod
+    from freetoken.moe.model_registry import resolve_checkpoint_path, resolve_profile
+    from freetoken.server.args import parse_args
+
+    monkeypatch.setenv("FREETOKEN_PROFILE", "gnomon")
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+    monkeypatch.setattr(probe_mod, "probe_hardware", lambda path_for_disk=None: _hw())
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda *, repo_id, filename: f"/cache/{repo_id}/{filename}",
+    )
+
+    # Env fallback works across resolve_profile, resolve_checkpoint_path, cli resolve, cli probe, server args, bench_ab
+    assert resolve_profile() == "gnomon"
+    assert resolve_checkpoint_path("auto", model_hint="qwen4-mtp").endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+    )
+
+    assert cli.main(["resolve", "--model", "qwen4-mtp", "--json"]) == 0
+    res_env = json.loads(capsys.readouterr().out)
+    assert res_env["profile"] == "gnomon"
+    assert res_env["predictor_file"] == "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+
+    assert cli.main(["probe", "--json"]) == 0
+    probe_env = json.loads(capsys.readouterr().out)
+    assert probe_env["settings"]["profile"] == "gnomon"
+    assert "--profile gnomon" in (probe_env["bench_command"] or "")
+
+    srv_env, _ = parse_args([
+        "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--dtype", "bfloat16",
+        "--tool-call-parser", "qwen3_coder",
+        "--reasoning-parser", "qwen3",
+    ])
+    assert srv_env.profile == "gnomon"
+
+    bench_ab = _load_bench_ab()
+    _, _, bench_env = bench_ab.build_preset(
+        _parse_bench_argv([
+            "python", "scripts/bench_ab.py", "--preset", "qwen4-mtp", "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        ]),
+        16376,
+    )
+    assert bench_env["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"
+    )
+
+    # CLI --profile default takes precedence over FREETOKEN_PROFILE=gnomon everywhere
+    assert resolve_profile("default") == "default"
+    assert resolve_checkpoint_path("auto", model_hint="qwen4-mtp", profile="default").endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+    )
+
+    assert cli.main(["resolve", "--model", "qwen4-mtp", "--profile", "default", "--json"]) == 0
+    res_cli = json.loads(capsys.readouterr().out)
+    assert res_cli["profile"] == "default"
+    assert res_cli["predictor_file"] == "predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+
+    assert cli.main(["probe", "--profile", "default", "--json"]) == 0
+    probe_cli = json.loads(capsys.readouterr().out)
+    assert probe_cli["settings"]["profile"] == "default"
+    # With FREETOKEN_PROFILE=gnomon in env, emitted bench_argv MUST preserve explicit --profile default!
+    assert "--profile default" in (probe_cli["bench_command"] or "")
+    _, _, probe_roundtrip_env = bench_ab.build_preset(_parse_bench_argv(probe_cli["bench_argv"]), 16376)
+    assert probe_roundtrip_env["FREETOKEN_PROFILE"] == "default"
+    assert probe_roundtrip_env["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+    )
+
+    srv_cli, _ = parse_args([
+        "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "--dtype", "bfloat16",
+        "--tool-call-parser", "qwen3_coder",
+        "--reasoning-parser", "qwen3",
+        "--profile", "default",
+    ])
+    assert srv_cli.profile == "default"
+
+    _, _, bench_cli = bench_ab.build_preset(
+        _parse_bench_argv([
+            "python", "scripts/bench_ab.py", "--preset", "qwen4-mtp", "--model", "RadixArk/Qwen4-35B-A3B-NVFP4",
+            "--profile", "default",
+        ]),
+        16376,
+    )
+    assert bench_cli["FREETOKEN_SPEC_PREDICTOR"].endswith(
+        "/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt"
+    )
+    assert bench_cli["FREETOKEN_PROFILE"] == "default"
+
+
+def test_engine_build_decode_hooks_profile_gnomon_enables_auto_predictor(monkeypatch):
+    from types import SimpleNamespace
+    from freetoken.engine.engine import _build_decode_hooks
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    monkeypatch.delenv("FREETOKEN_SPEC_RECORD_DIR", raising=False)
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+    monkeypatch.delenv("FREETOKEN_PROFILE", raising=False)
+
+    fake_model = SimpleNamespace(num_moe_layers=40, num_experts=256, num_experts_per_tok=8)
+
+    # --profile gnomon alone (no --predictor, no FREETOKEN_SPEC_PREDICTOR) must enable SpecRouteHooks(predictor="auto")
+    cfg_gnm = SimpleNamespace(
+        expert_predictor=None,
+        spec_predictor=None,
+        profile="gnomon",
+        moe_demand_copy_stripes=16,
+        decode_rows_per_req=5,
+        model_config=fake_model,
+    )
+    hooks_gnm = _build_decode_hooks(cfg_gnm)
+    assert isinstance(hooks_gnm, SpecRouteHooks)
+    assert hooks_gnm.predictor_path == "auto"
+    assert hooks_gnm._profile == "gnomon"
+
+    # Explicit --predictor "" disables prediction even when --profile gnomon is passed
+    cfg_off = SimpleNamespace(
+        expert_predictor=None,
+        spec_predictor="",
+        profile="gnomon",
+        moe_demand_copy_stripes=0,
+        decode_rows_per_req=5,
+        model_config=fake_model,
+    )
+    assert _build_decode_hooks(cfg_off) is None
+
+    # Explicit empty FREETOKEN_SPEC_PREDICTOR="" in env also disables SpecRouteHooks even when profile=gnomon
+    monkeypatch.setenv("FREETOKEN_SPEC_PREDICTOR", "")
+    assert not isinstance(_build_decode_hooks(cfg_gnm), SpecRouteHooks)
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+
+    # Default profile with no predictor leaves SpecRouteHooks disabled (preserves existing default behavior)
+    cfg_def = SimpleNamespace(
+        expert_predictor=None,
+        spec_predictor=None,
+        profile="default",
+        moe_demand_copy_stripes=0,
+        decode_rows_per_req=5,
+        model_config=fake_model,
+    )
+    assert _build_decode_hooks(cfg_def) is None
+
+
+def test_bench_ab_plain_lru_baseline_isolated_under_inherited_gnomon_profile(monkeypatch):
+    """Arm A (plain_lru) must not load a predictor even when FREETOKEN_PROFILE=gnomon is inherited."""
+    import importlib.util
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from freetoken.engine.engine import _build_decode_hooks
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    bench_path = Path(__file__).resolve().parent.parent / "scripts" / "bench_ab.py"
+    spec = importlib.util.spec_from_file_location("bench_ab_test_mod_iso", bench_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("FREETOKEN_PROFILE", "gnomon")
+    monkeypatch.delenv("FREETOKEN_SPEC_PREDICTOR", raising=False)
+    monkeypatch.delenv("FREETOKEN_SPEC_RECORD_DIR", raising=False)
+
+    def _make_args(profile: str | None) -> SimpleNamespace:
+        return SimpleNamespace(
+            preset="qwen4-mtp",
+            model="RadixArk/Qwen4-35B-A3B-NVFP4",
+            draft="",
+            predictor="",
+            accept_head="",
+            profile=profile,
+            slots=3800,
+            auto_slots_b=False,
+            memory_ratio=None,
+            num_pages=None,
+            max_seq_len=None,
+            pin_budget_gb=44.0,
+            ple_backend="pinned",
+            ple_cache_mb=0,
+        )
+
+    def _build_hooks_in_child_env(child_env: dict[str, str]):
+        with monkeypatch.context() as mp:
+            for k in ("FREETOKEN_PROFILE", "FREETOKEN_SPEC_PREDICTOR", "FREETOKEN_SPEC_RECORD_DIR"):
+                if k in child_env:
+                    mp.setenv(k, child_env[k])
+                else:
+                    mp.delenv(k, raising=False)
+            cfg = SimpleNamespace(
+                expert_predictor=None,
+                spec_predictor=None,
+                profile=None,
+                moe_demand_copy_stripes=16,
+                decode_rows_per_req=5,
+                model_config=SimpleNamespace(num_moe_layers=40, num_experts=256, num_experts_per_tok=8),
+            )
+            return _build_decode_hooks(cfg)
+
+    # Case 1: inherited FREETOKEN_PROFILE=gnomon, --profile omitted
+    _, common_env, augur_env = mod.build_preset(_make_args(None), 16376)
+    arm_a_env = {**os.environ, **common_env, **mod.OFF_TRACK1_ENV}
+    arm_b_env = {**os.environ, **common_env, **augur_env}
+    assert arm_a_env["FREETOKEN_PROFILE"] == "default"
+    assert arm_a_env["FREETOKEN_SPEC_PREDICTOR"] == ""
+    assert not isinstance(_build_hooks_in_child_env(arm_a_env), SpecRouteHooks)
+    hooks_b = _build_hooks_in_child_env(arm_b_env)
+    assert isinstance(hooks_b, SpecRouteHooks)
+    assert hooks_b.predictor_path.endswith("/predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt")
+
+    # Case 2: inherited FREETOKEN_PROFILE=gnomon, explicit --profile default -> Arm B gets v9_C
+    _, common_def, augur_def = mod.build_preset(_make_args("default"), 16376)
+    arm_a_def_env = {**os.environ, **common_def, **mod.OFF_TRACK1_ENV}
+    arm_b_def_env = {**os.environ, **common_def, **augur_def}
+    assert not isinstance(_build_hooks_in_child_env(arm_a_def_env), SpecRouteHooks)
+    hooks_b_def = _build_hooks_in_child_env(arm_b_def_env)
+    assert isinstance(hooks_b_def, SpecRouteHooks)
+    assert hooks_b_def.predictor_path.endswith("/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt")

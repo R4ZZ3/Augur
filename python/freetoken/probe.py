@@ -413,8 +413,17 @@ def select_best_preset(hw: HardwareInfo) -> tuple[str, list[str]]:
     return "inkling2", notes
 
 
-def recommend_profile(hw: HardwareInfo, preset: str | None = None, *, draft: str | None = None) -> dict[str, Any]:
+def recommend_profile(
+    hw: HardwareInfo,
+    preset: str | None = None,
+    *,
+    draft: str | None = None,
+    profile: str | None = None,
+) -> dict[str, Any]:
     """Compute a complete, hardware-adaptive configuration dictionary for ``hw``."""
+    from freetoken.moe.model_registry import resolve_model_spec, resolve_profile
+
+    effective_profile = resolve_profile(profile)
     vram_gib = hw.vram_total_mib / 1024.0
     vram_free_gib = hw.vram_free_mib / 1024.0
     cc = (hw.compute_major, hw.compute_minor)
@@ -555,7 +564,12 @@ def recommend_profile(hw: HardwareInfo, preset: str | None = None, *, draft: str
                 bench_argv += ["--pin-budget-gb", str(pin_gb)]
             if draft:
                 bench_argv += ["--draft", draft]
+            env_profile = (os.environ.get("FREETOKEN_PROFILE") or "").strip().lower()
+            if effective_profile != "default" or (profile is not None and env_profile not in ("", "default")):
+                bench_argv += ["--profile", effective_profile]
 
+    reg_spec = resolve_model_spec(spec.preset)
+    predictor_file = reg_spec.predictor_file_for_profile(effective_profile)
     default_pin_cap, override_pin_cap = _host_pin_caps_gib(hw)
     return {
         "status": status,
@@ -564,6 +578,8 @@ def recommend_profile(hw: HardwareInfo, preset: str | None = None, *, draft: str
         "model_repo": spec.repo_id,
         "model_display": spec.display_name,
         "settings": {
+            "profile": effective_profile,
+            "predictor_file": predictor_file,
             "memory_ratio": mem_ratio,
             "ple_backend_flag": "auto" if spec.is_qwen4 else None,
             "ple_backend_expected": ple_est,
@@ -605,6 +621,8 @@ def _format_human(doc: dict[str, Any]) -> str:
         f"  --memory-ratio {s['memory_ratio']}  --moe-cache-auto  --embed-weights host",
         f"  Context:      --num-pages {s['num_pages']} --max-seq-len-override {s['max_seq_len']}  (k={s['speculative_num_steps']})",
     ]
+    if s.get("profile") and s["profile"] != "default":
+        lines.append(f"  Profile:      {s['profile']} (predictor={s.get('predictor_file', '')})")
     if s["ple_backend_flag"]:
         pin_label = s["pin_budget_gb"] if s["pin_budget_gb"] is not None else ("uncapped" if not hw["is_wddm"] else "insufficient")
         lines.append(
@@ -628,14 +646,22 @@ def _format_human(doc: dict[str, Any]) -> str:
 
 
 def main(argv: Sequence[str] | None = None, *, prog: str = "ft probe") -> int:
+    from freetoken.moe.model_registry import SUPPORTED_PROFILES
+
     ap = argparse.ArgumentParser(prog=prog, description="Probe local GPU/CPU/RAM and print recommended Augur settings.")
     ap.add_argument("--preset", choices=sorted(MODEL_CATALOG.keys()), default=None, help="Evaluate a specific model preset instead of auto-selecting")
     ap.add_argument("--draft", default=None, help="Optional draft model path/repo (required to emit bench_command for qwen36)")
+    ap.add_argument(
+        "--profile",
+        choices=list(SUPPORTED_PROFILES),
+        default=None,
+        help="Opt-in workload profile ('default' or 'gnomon'; falls back to FREETOKEN_PROFILE, default 'default')",
+    )
     ap.add_argument("--disk-path", default=None, help="Directory to check free disk space (default: HF_HUB_CACHE or cwd)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON for coding agents")
     args = ap.parse_args(list(argv) if argv is not None else None)
     hw = probe_hardware(path_for_disk=args.disk_path)
-    doc = recommend_profile(hw, preset=args.preset, draft=args.draft)
+    doc = recommend_profile(hw, preset=args.preset, draft=args.draft, profile=args.profile)
     if args.as_json:
         print(json.dumps(doc, indent=2))
     else:

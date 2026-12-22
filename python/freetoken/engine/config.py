@@ -77,6 +77,10 @@ class EngineConfig:
     moe_demand_copy_stripes: int = 0
     # --expert-predictor: local folder or Hugging Face repo of a commitmoe-prefetch predictor
     expert_predictor: str | None = None
+    # --predictor: speculative MoE route predictor path, HF URI, or 'auto' (overrides FREETOKEN_SPEC_PREDICTOR)
+    spec_predictor: str | None = None
+    # --profile: opt-in workload profile ('default' | 'gnomon'); None falls back to FREETOKEN_PROFILE -> 'default'
+    profile: str | None = None
     # CPU MoE backend (--moe-strategy cpu): number of CPU worker threads computing
     # the decode experts. 0 = auto (physical cores). Ignored by other backends.
     moe_cpu_threads: int = 0

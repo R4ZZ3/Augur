@@ -162,6 +162,7 @@ class SpecRouteHooks(StripedDemandHooks):
         self._spec_algo = getattr(engine.config, "speculative_algorithm", None)
         self._expert_quant = getattr(engine.config.model_config, "expert_quant", None)
         self._model_type = getattr(engine.config.model_config, "model_type", None)
+        self._profile = getattr(engine.config, "profile", None)
         if self.predictor_path:
             from freetoken.moe.model_registry import resolve_checkpoint_path
 
@@ -172,6 +173,7 @@ class SpecRouteHooks(StripedDemandHooks):
                 spec_algo=self._spec_algo,
                 expert_quant=self._expert_quant,
                 model_type=self._model_type,
+                profile=self._profile,
             )
             if resolved != self.predictor_path:
                 logger.info("spec routes: resolved predictor %s -> %s", self.predictor_path, resolved)
@@ -320,6 +322,7 @@ class SpecRouteHooks(StripedDemandHooks):
                     spec_algo=getattr(self, "_spec_algo", None),
                     expert_quant=getattr(self, "_expert_quant", None),
                     model_type=getattr(self, "_model_type", None),
+                    profile=getattr(self, "_profile", None),
                 )
                 if self.token_share is None:
                     raise ValueError("FREETOKEN_SPEC_EARLY needs a predictor with the token input")
