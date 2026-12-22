@@ -536,6 +536,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         predictor_hf_repo="RASMUS/qwen4-35b-a3b-nvfp4-spec-predictor",
         default_predictor_file="predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt",
         default_accept_head_file="",
+        profile_predictors={
+            "gnomon": "predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt",
+        },
     ),
     "qwen4-swift-fp8": ModelSpec(
         key="qwen4-swift-fp8",
