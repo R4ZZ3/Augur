@@ -14,6 +14,7 @@ Once installed (Section 2), the fastest hardware-agnostic way for any agent to i
 python -m freetoken.cli probe          # human-readable summary + recommended command
 python -m freetoken.cli probe --json   # machine-readable JSON for coding agents
 python -m freetoken.cli probe --preset qwen4-fp8 --json
+python -m freetoken.cli probe --preset qwen4-mtp --profile gnomon --json  # opt-in Gnomon specialist predictor
 ```
 
 Before installing (or if `freetoken` is not installed yet), run these read-only checks:
@@ -99,6 +100,7 @@ Run the built-in cross-platform A/B harness [`scripts/bench_ab.py`](scripts/benc
 
 ```bash
 # Qwen4-35B-A3B-NVFP4 single-repo winner (bundled 1207 MTP k=4 + on-the-fly FP8 MTP, zero extra draft download!)
+# Add --profile gnomon (or FREETOKEN_PROFILE=gnomon) to use the opt-in Gnomon specialist predictor (nvfp4_gnomon_v14_C_h8_d97_w512)
 python scripts/bench_ab.py \
   --preset qwen4-mtp \
   --model RadixArk/Qwen4-35B-A3B-NVFP4
@@ -140,7 +142,7 @@ Add `--auto-slots-b` to also measure the extra slots freed by Track 1's pruned F
 
 ### Qwen4-35B-A3B-NVFP4 (Bundled `1207` MTP `k=4`, Single-Repo Default Winner)
 
-`FREETOKEN_SPEC_PREDICTOR=auto` automatically inspects `--model`, `--speculative-algorithm`, and the checkpoint's expert quantization to download the matching predictor (`nvfp4_v9_C_ft_pair_g085_w512` for stock NVFP4 MTP, `v1_scratch` for ThinkingCap NVFP4, `v3_mtp_scratch_h8_w512` for FP8 MTP, `swift_v8c_ft_v3_w512` for Swift FP8, or `v3_h8_w512_base` for DFlash2):
+`FREETOKEN_SPEC_PREDICTOR=auto` automatically inspects `--model`, `--speculative-algorithm`, `--profile` (default `default`; pass `--profile gnomon` or `FREETOKEN_PROFILE=gnomon` for `nvfp4_gnomon_v14_C_h8_d97_w512` on stock NVFP4 MTP), and the checkpoint's expert quantization to download the matching predictor (`nvfp4_v9_C_ft_pair_g085_w512` for stock NVFP4 MTP, `v1_scratch` for ThinkingCap NVFP4, `v3_mtp_scratch_h8_w512` for FP8 MTP, `swift_v8c_ft_v3_w512` for Swift FP8, or `v3_h8_w512_base` for DFlash2):
 
 ```bash
 export FREETOKEN_PIN_BUDGET_GB=44   # 44 for pinned PLE (64 GB+ RAM) or 24 for disk PLE (32 GB RAM)
