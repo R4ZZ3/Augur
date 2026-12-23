@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from freetoken.utils import is_sm90_supported
+
+
+@cache
+def pdl_enabled() -> bool:
+    """Programmatic Dependent Launch (sm_90+ only; mirrors upstream bf16_linear.pdl_enabled)."""
+    return is_sm90_supported()
 
 
 @triton.jit

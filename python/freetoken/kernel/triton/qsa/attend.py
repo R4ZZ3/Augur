@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from .plan import pdl_enabled
 from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
 from freetoken.kvcache.format import NONE, KVFormat
 

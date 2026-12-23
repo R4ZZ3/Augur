@@ -23,7 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from .plan import pdl_enabled
 
 # Shared with kernel/triton/dsv41/topk.py.
 _RADIX = 5

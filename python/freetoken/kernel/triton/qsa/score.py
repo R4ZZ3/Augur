@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from .plan import pdl_enabled
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 
 
