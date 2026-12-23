@@ -1,9 +1,6 @@
 """The modified and original QSA Triton kernels against pure-torch references.
 
-Only kernels FreeToken changed or wrote get unit tests: the compression kernel (re-addressed
-pending ring, its own torch check) and the block top-k (original radix select, checked against
-torch.topk and, through the expansion chain, against the vLLM reference semantics). score.py
-and attend.py are vendored from vLLM and are covered by the backend and e2e tests.
+Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the compression kernel (re-addressed pending ring, its own torch check), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
 ``_qsa_mqa_paged_reference`` / ``_qsa_relative_topk_reference`` / ``_expand_qsa_indices_reference``
 are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 """
@@ -130,42 +127,73 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
     )
 
 
+def assert_near_tie_selection(blocks, expected_blocks, reference_logits, tolerance):
+    """Check a selection made from inexact scores: it may differ from the exact top-k only by swaps of near-tied blocks."""
+    live = blocks >= 0
+    assert torch.equal(live.sum(1), (expected_blocks >= 0).sum(1))
+    ordered = blocks.sort(-1).values
+    assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any(), "a block was selected twice"
+    chosen, best = (
+        reference_logits.gather(1, b.clamp_min(0).long()).masked_fill(b < 0, -math.inf).sort(-1, descending=True).values
+        for b in (blocks, expected_blocks)
+    )
+    # The kernel takes block b over a only if r_a - r_b <= t_a + t_b, so the sorted reference scores differ by at most 2 max(t).
+    band = 2 * tolerance.amax(1, keepdim=True)
+    assert ((chosen - best).abs() <= band)[live.sort(-1, descending=True).values].all(), "a block outside the tie band was selected"
+    kth = best.gather(1, (live.sum(1, keepdim=True) - 1).clamp_min(0))
+    assert (chosen < kth).sum(1).max() <= 0.02 * (BUDGET // RATIO), "too many near-tie swaps"
+
 @requires_cuda
 @pytest.mark.parametrize("length", [20000])
-@pytest.mark.parametrize("bs", [1])
+@pytest.mark.parametrize("bs", [1, 3])
 @pytest.mark.parametrize("torch_topk", [False, True])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool):
+@pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
+# verify rows: scored one program per row, or one program per request
+@pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True), (8, True), (16, True)], ids=["per-row", "grouped-4", "grouped-3", "grouped-8", "grouped-16"])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
+    from freetoken.kernel.triton.qsa import score
+
+    if programs_per_sm is not None:
+        # fewer programs than column chunks, so each program strides over several
+        monkeypatch.setattr(score, "DECODE_PROGRAMS_PER_SM", programs_per_sm)
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
-    case = _paged_case(length, bs, rows_per_req=4, seed=7 * length + bs)
+    case = _paged_case(length, bs, rows_per_req=rows_per_req, seed=7 * length + bs)
     cache = torch.randn(
         case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
         dtype=torch.bfloat16, generator=case.generator,
     )
     rows, columns = case.q.shape[0], case.pages_per_req * CMP_PAGE
-    logits = torch.empty(rows, columns, dtype=torch.float32, device=case.device)
+    # NaN, not empty: a freed block from an earlier case can hold the right scores for a column the kernel skipped
+    logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=case.device)
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
         case.q, cache, case.block_table, case.token_to_req, case.query_positions,
-        case.seq_lens, RATIO, logits, visible,
+        case.seq_lens, RATIO, logits, visible, rows_per_request=rows_per_req if grouped else 1,
     )
+    expected_visible = torch.minimum((case.query_positions + 1) // RATIO, case.seq_lens.index_select(0, case.token_to_req.long()) // RATIO)
+    assert torch.equal(visible, expected_visible)
+    written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
+    assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)
     reference_logits = _qsa_mqa_paged_reference(
         case.q, cache, case.block_table, case.token_to_req, visible
     )
-    if torch_topk:
-        fixture.backend._block_topk_kernel = None
-    fixture.backend._top_blocks(logits, visible, blocks)
-
     expected_blocks = _qsa_relative_topk_reference(
         reference_logits, torch.zeros_like(visible), visible, BUDGET // RATIO
     )
-    # Ties between equal scores may land on either index; the SET is what selection means.
-    torch.testing.assert_close(blocks.sort(-1).values, expected_blocks.sort(-1).values)
-
     row_seq_lens = case.seq_lens.index_select(0, case.token_to_req.long())
+    # Ties between equal scores may land on either index; the SET is what selection means.
+    if torch_topk:
+        fixture.backend._top_blocks(logits, visible, blocks)
+        torch.testing.assert_close(blocks.sort(-1).values, expected_blocks.sort(-1).values)
+    else:
+        selected = run_select(logits, case.block_table, case.token_to_req, case.query_positions, case.seq_lens, case.total_pages)
+        expected_tokens = _expand_qsa_indices_reference(expected_blocks, case.query_positions, row_seq_lens, RATIO, BUDGET)
+        torch.testing.assert_close(selected.sort(-1).values, expected_tokens.sort(-1).values)
+
     indices = torch.empty(rows, BUDGET + RATIO - 1, dtype=torch.int32, device=case.device)
     expand_qsa_block_indices(
         expected_blocks, case.query_positions, case.seq_lens, case.token_to_req,
@@ -233,243 +261,279 @@ def test_compression_reads_both_sources(ring_capacity: int):
 
 
 # --------------------------------------------------------------------------------------
-# Block top-k (kernel/triton/qsa/topk.py)
+# Index-write plan (kernel/triton/qsa/plan.py)
 # --------------------------------------------------------------------------------------
 
-TOPK_SHAPES = [(512, 512), (4096, 512)]
+
+def _plan_reference(out_loc, positions, token_to_req, ring_slots, cu_seqlens, ring_capacity, scratch_base, rope_positions, slot_positions, cos_sin, section_table):
+    """The torch plan the kernels replaced: slab rows, ring rows and, with mrope, the q / k rope rows."""
+    from freetoken.layers.rotary import mrope_cos_sin_rows
+
+    out_loc, positions = out_loc.long(), positions.long()
+    rope = None
+    if rope_positions is not None:
+        if rope_positions.dim() == 1:
+            rope_positions = rope_positions.unsqueeze(0).expand(3, -1)
+        rope_positions = rope_positions.to(torch.int32)
+        slot_positions.index_copy_(0, out_loc, rope_positions.t().contiguous())
+        first = slot_positions.index_select(0, out_loc - out_loc % RATIO).t()
+        rope = mrope_cos_sin_rows(cos_sin, rope_positions, section_table), mrope_cos_sin_rows(cos_sin, first, section_table)
+    rows = torch.arange(out_loc.numel(), device=out_loc.device)
+    req = token_to_req.long()
+    slots = ring_slots.long().index_select(0, req)
+    cmp_rows = torch.where(out_loc % RATIO == RATIO - 1, out_loc // RATIO, scratch_base + slots)
+    ends = cu_seqlens.long().index_select(0, req + 1)
+    ring_rows = torch.where(rows >= ends - ring_capacity, slots * ring_capacity + positions % ring_capacity, -1)
+    return cmp_rows.to(torch.int32), ring_rows.to(torch.int32), rope
 
 
-def _torch_topk_blocks(logits, visible, width):
-    """The torch.topk fallback of ``qsa_sparse._top_blocks``, kept here as the reference."""
-    columns = logits.shape[1]
-    out = torch.full((logits.shape[0], width), -1, dtype=torch.int32, device=logits.device)
+@requires_cuda
+@pytest.mark.parametrize(
+    "lens,starts",
+    [([1] * 16, [100 + 7 * i for i in range(16)]), ([4] * 16, [201 + 5 * i for i in range(16)]), ([300], [0]), ([1, 37, 4, 100], [513, 0, 62, 1000])],
+    ids=["decode", "verify", "prefill", "mixed"],
+)
+@pytest.mark.parametrize("rope", ["none", "1d", "3d"])
+def test_index_write_plan_matches_torch(lens, starts, rope):
+    """Verify and prefill rows often start their group inside the same batch, so k-rope reads slot positions this forward wrote."""
+    from freetoken.kernel.triton.qsa import qsa_plan_index_writes
+    from freetoken.layers.rotary import build_section_table
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    ring_capacity, scratch_base, slots, max_pos = 8, 5000, 64 * 1024, 9000
+    pages = torch.randperm(slots // PAGE_SIZE)
+    out_loc, positions, token_to_req = [], [], []
+    for request, (length, start) in enumerate(zip(lens, starts)):
+        p = torch.arange(start, start + length)
+        out_loc.append(pages[request * 32 : request * 32 + 32][p // PAGE_SIZE] * PAGE_SIZE + p % PAGE_SIZE)
+        positions.append(p)
+        token_to_req.append(torch.full((length,), request))
+    out_loc = torch.cat(out_loc).to(device)
+    positions = torch.cat(positions).to(device, torch.int32)
+    token_to_req = torch.cat(token_to_req).to(device, torch.int32)
+    ring_slots = torch.randperm(32)[: len(lens)].to(device, torch.int32)
+    cu_seqlens = torch.tensor([0, *lens]).cumsum(0).to(device, torch.int32)
+    args = (out_loc, positions, token_to_req, ring_slots, cu_seqlens)
+    n = out_loc.numel()
+    mrope = {}
+    if rope != "none":
+        other_axes = torch.randint(0, max_pos, (2, n), dtype=torch.int32, device=device)
+        mrope = dict(
+            rope_positions=positions if rope == "1d" else torch.cat([positions[None], other_axes]),
+            cos_sin=torch.randn(max_pos, 64, device=device),
+            section_table=build_section_table((11, 11, 10), "interleaved").to(device),
+        )
+    slot_ref = torch.randint(0, max_pos, (slots, 3), dtype=torch.int32, device=device)
+    slot_new = slot_ref.clone()
+    cmp_ref, ring_ref, rope_ref = _plan_reference(*args, ring_capacity, scratch_base, mrope.get("rope_positions"), slot_ref, mrope.get("cos_sin"), mrope.get("section_table"))
+    cmp_rows, ring_rows, rope_rows, q_rope, k_rope = qsa_plan_index_writes(*args, RATIO, ring_capacity, scratch_base, slot_positions=slot_new if mrope else None, **mrope)
+
+    assert torch.equal(cmp_rows, cmp_ref) and torch.equal(ring_rows, ring_ref)
+    if mrope:
+        assert torch.equal(rope_rows, torch.arange(n, dtype=torch.int32, device=device))
+        assert torch.equal(q_rope, rope_ref[0]) and torch.equal(k_rope, rope_ref[1])
+        assert torch.equal(slot_new, slot_ref)
+    else:
+        assert rope_rows is None and q_rope is None and k_rope is None
+
+
+# --------------------------------------------------------------------------------------
+# Block selection (kernel/triton/qsa/topk.py) against the torch fallback path
+# --------------------------------------------------------------------------------------
+
+TOPK = BUDGET // RATIO
+SELECT_WIDTH = BUDGET + RATIO - 1
+
+
+def fallback_selection(logits, block_table, token_to_req, positions, seq_lens, num_pages):
+    """Torch reference of the selection with the fallback path's tie rule: highest score first, lowest block among equal scores.
+
+    A row with at most TOPK visible blocks keeps every block on a valid page, whatever its logits hold.
+    """
+    from freetoken.kernel.triton.qsa import expand_qsa_block_indices
+
+    rows, columns = logits.shape
+    visible = torch.minimum((positions + 1) // RATIO, seq_lens[token_to_req.long()] // RATIO).clamp(0, columns)
     column = torch.arange(columns, device=logits.device)
-    masked = logits.masked_fill(column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf"))
-    take = min(width, columns)
-    values, chosen = torch.topk(masked, take, dim=-1)
-    out[:, :take] = torch.where(values > -float("inf"), chosen.to(torch.int32), -1)
+    page = block_table[token_to_req.long()].gather(1, (column // CMP_PAGE).clamp(max=block_table.shape[1] - 1).expand(rows, -1))
+    alive = (column < visible.unsqueeze(1)) & (page >= 0) & (page < num_pages)
+    short = (visible <= TOPK).unsqueeze(1)
+    masked = torch.where(alive, torch.where(short, 0.0, logits), -float("inf"))
+    take = min(TOPK, columns)
+    order = masked.argsort(dim=-1, descending=True, stable=True)[:, :take]
+    blocks = torch.where(masked.gather(1, order) > -float("inf"), order, columns + 1)
+    blocks = blocks.sort(-1).values
+    blocks = torch.where(blocks > columns, -1, blocks).to(torch.int32)
+    if take < TOPK:
+        blocks = torch.cat([blocks, blocks.new_full((rows, TOPK - take), -1)], 1)
+    out = torch.empty(rows, SELECT_WIDTH, dtype=torch.int32, device=logits.device)
+    expand_qsa_block_indices(blocks, positions, seq_lens, token_to_req, RATIO, BUDGET, out)
     return out
 
 
-def _topk_case(n_blocks: int, bs: int, mode: str, seed: int):
+def run_select(logits, block_table, token_to_req, positions, seq_lens, num_pages):
+    from freetoken.kernel.triton.qsa import qsa_select, qsa_select_scratch_width
+
+    rows, columns = logits.shape
+    out = torch.full((rows, SELECT_WIDTH), -7, dtype=torch.int32, device=logits.device)
+    width = qsa_select_scratch_width(columns, TOPK)
+    scratch = torch.zeros(rows, width, dtype=torch.int32, device=logits.device) if width else None
+    qsa_select(logits, block_table, token_to_req, positions, seq_lens, num_pages, CMP_PAGE, RATIO, BUDGET, out, scratch)
+    if width:
+        assert not scratch[:, -1].any(), "the split counters must be back at zero"
+    return out
+
+
+def synthetic_select_case(lengths, rows_per_req, columns, mode, seed):
+    """Random block scores over ``columns``; rows at most TOPK blocks wide hold NaN, since nothing may read them."""
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(seed)
-    logits = torch.randn(bs, n_blocks, device=device, generator=generator)
-    visible = torch.full((bs,), n_blocks, dtype=torch.int32, device=device)
-    if mode == "ties":
-        # Three distinct scores over every column: almost every selection sits on a tie.
-        logits = torch.randint(0, 3, (bs, n_blocks), device=device, generator=generator).float()
-    if mode == "ragged":
-        visible = torch.randint(
-            0, n_blocks + 1, (bs,), dtype=torch.int32, device=device, generator=generator
-        )
+    bs = len(lengths)
+    pages = -(-columns // CMP_PAGE)
+    num_pages = bs * pages
+    block_table = torch.randperm(num_pages, device=device, generator=generator).view(bs, pages).to(torch.int32)
     if mode == "dead":
-        logits[:, ::5] = -float("inf")
-    return logits, visible
+        block_table[:, 1] = -1
+        block_table[:, pages // 2] = num_pages
+    token_to_req = torch.arange(bs, dtype=torch.int32, device=device).repeat_interleave(rows_per_req)
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    positions = torch.cat([torch.arange(n - rows_per_req, n, dtype=torch.int32, device=device) for n in lengths])
+    rows = bs * rows_per_req
+    if mode == "ties":
+        logits = torch.randint(0, 3, (rows, columns), device=device, generator=generator).float()
+    elif mode == "boundary":
+        # every winner past the first TOPK - 212 is a tie that starts 100 blocks before a chunk boundary
+        from freetoken.kernel.triton.qsa.topk import SELECT_CHUNK
+
+        logits = torch.zeros(rows, columns, device=device)
+        logits[:, : TOPK - 212] = 2.0
+        logits[:, SELECT_CHUNK - 100 :] = 1.0
+    else:
+        logits = torch.randn(rows, columns, device=device, generator=generator)
+    page = block_table[token_to_req.long()].gather(1, (torch.arange(columns, device=device) // CMP_PAGE).expand(rows, -1))
+    logits = logits.masked_fill((page < 0) | (page >= num_pages), -float("inf"))
+    visible = torch.minimum((positions + 1) // RATIO, seq_lens[token_to_req.long()] // RATIO)
+    logits[visible <= TOPK] = float("nan")
+    return logits, block_table, token_to_req, positions, seq_lens, num_pages
+
+
+# Lengths in tokens: below, at and just past the 512-block budget, one 8192-block tile, two chunks.
+SELECT_LENGTHS = {
+    "below": [5, 1000, 2047],
+    "at-budget": [2048, 2051],
+    "past-budget": [2052, 2200, 9000],
+    "one-tile": [32768, 32771],
+    "two-chunks": [32772, 40000],
+}
 
 
 @requires_cuda
-@pytest.mark.parametrize("n_blocks,width", TOPK_SHAPES)
-@pytest.mark.parametrize("bs", [4])
-@pytest.mark.parametrize("mode", ["random", "ties", "ragged", "dead"])
-def test_block_topk_matches_torch_topk(n_blocks: int, width: int, bs: int, mode: str):
-    from freetoken.kernel.triton.qsa import qsa_block_topk
-
-    logits, visible = _topk_case(n_blocks, bs, mode, seed=31 * n_blocks + 7 * width + bs)
-    blocks = torch.empty(bs, width, dtype=torch.int32, device=logits.device)
-    qsa_block_topk(logits, visible, blocks)
-    expected = _torch_topk_blocks(logits, visible, width)
-
-    # Selection is a set: torch.topk orders by descending score, the kernel by column id.
-    torch.testing.assert_close(blocks.sort(-1).values, expected.sort(-1).values)
-    live = (blocks >= 0).sum(-1)
-    torch.testing.assert_close(live, (expected >= 0).sum(-1))
-    # expand.py reads ranks [0, complete_blocks), so a -1 may only sit in the tail.
-    ranks = torch.arange(width, device=blocks.device)
-    assert torch.equal(blocks >= 0, ranks.unsqueeze(0) < live.unsqueeze(1))
-    assert bool(((blocks[:, 1:] > blocks[:, :-1]) | (blocks[:, 1:] < 0)).all())
+@pytest.mark.parametrize("lengths", list(SELECT_LENGTHS.values()), ids=list(SELECT_LENGTHS))
+@pytest.mark.parametrize("rows_per_req", [1, 4])
+@pytest.mark.parametrize("mode", ["random", "ties", "dead"])
+def test_select_matches_the_fallback_path(lengths, rows_per_req: int, mode: str):
+    columns = 65552 if max(lengths) > 32768 else 8192 + 16
+    case = synthetic_select_case(lengths, rows_per_req, columns, mode, seed=sum(lengths) + rows_per_req + len(mode))
+    assert torch.equal(run_select(*case), fallback_selection(*case))
 
 
 @requires_cuda
-def test_block_topk_replays_in_a_cuda_graph():
-    """Fixed grid, no host read: one capture serves every later sequence length."""
-    from freetoken.kernel.triton.qsa import qsa_block_topk
+@pytest.mark.parametrize("columns,lengths", [(65552, [200001, 70000]), (262160, [600001, 300001, 1000])], ids=["9-splits", "33-splits"])
+@pytest.mark.parametrize("mode", ["random", "boundary", "ties"])
+def test_select_split_path_matches_the_fallback_path(columns: int, lengths, mode: str):
+    # 33 splits leave more candidates than the merge holds in registers, so it streams them; the 300001-token row has 10 live chunks and merges in registers
+    case = synthetic_select_case(lengths, 1, columns, mode, seed=columns + len(mode))
+    assert torch.equal(run_select(*case), fallback_selection(*case))
 
-    rows, columns, width = 4, 4096, 512
-    device = torch.device("cuda")
-    logits = torch.randn(rows, columns, device=device)
-    visible = torch.full((rows,), columns, dtype=torch.int32, device=device)
-    blocks = torch.empty(rows, width, dtype=torch.int32, device=device)
+
+@requires_cuda
+@pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
+@pytest.mark.parametrize("rows_per_req", [1, 4])
+def test_scored_selection_matches_the_fallback_path(index_fp8: bool, rows_per_req: int):
+    """Score with the short-row skip and select, against the fallback path over every row's scores."""
+    from freetoken.kernel.triton.qsa import qsa_mqa_paged
+
+    lengths = [700, 2049, 2052, 9000, 40000]
+    case = _paged_case(max(lengths), len(lengths), rows_per_req=rows_per_req, seed=11 + rows_per_req)
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device=case.device)
+    positions = torch.cat([torch.arange(n - rows_per_req, n, dtype=torch.int32, device=case.device) for n in lengths])
+    cache = torch.randn(case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device, dtype=torch.bfloat16, generator=case.generator)
+    q = case.q
+    if index_fp8:
+        q, cache = q.to(torch.float8_e4m3fn).view(torch.uint8), cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    rows, columns = q.shape[0], case.pages_per_req * CMP_PAGE
+    visible = torch.empty(rows, dtype=torch.int32, device=case.device)
+    scored = torch.empty(rows, columns, device=case.device)
+    full = torch.empty(rows, columns, device=case.device)
+    args = (q, cache, case.block_table, case.token_to_req, positions, seq_lens, RATIO)
+    qsa_mqa_paged(*args, scored, visible, rows_per_request=rows_per_req, min_scored=TOPK)
+    qsa_mqa_paged(*args, full, visible, rows_per_request=rows_per_req)
+    table_args = (case.block_table, case.token_to_req, positions, seq_lens, case.total_pages)
+    assert torch.equal(run_select(scored, *table_args), fallback_selection(full, *table_args))
+
+
+@requires_cuda
+def test_select_replays_in_a_cuda_graph():
+    """One capture serves every later length, short and split rows alike, and leaves the counters at zero."""
+    from freetoken.kernel.triton.qsa import qsa_select, qsa_select_scratch_width
+
+    lengths = [40000, 1000, 9000, 2048]
+    logits, block_table, token_to_req, positions, seq_lens, num_pages = synthetic_select_case(lengths, 1, 65552, "random", seed=5)
+    out = torch.empty(len(lengths), SELECT_WIDTH, dtype=torch.int32, device=logits.device)
+    scratch = torch.zeros(len(lengths), qsa_select_scratch_width(65552, TOPK), dtype=torch.int32, device=logits.device)
+    args = (logits, block_table, token_to_req, positions, seq_lens, num_pages)
+
+    def run():
+        qsa_select(*args, CMP_PAGE, RATIO, BUDGET, out, scratch)
 
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        qsa_block_topk(logits, visible, blocks)
+        run()
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        qsa_block_topk(logits, visible, blocks)
+        run()
 
-    for lengths in ([columns] * rows, [columns // 2, 900, 37, 0], [4095, 512, 511, 4096]):
+    for new_lengths in ([2052, 200000, 33000, 5], [1, 2, 3, 4], [262000, 262000, 2100, 32768]):
+        seq_lens.copy_(torch.tensor(new_lengths, dtype=torch.int32))
+        positions.copy_(seq_lens - 1)
         logits.normal_()
-        visible.copy_(torch.tensor(lengths, dtype=torch.int32, device=device))
-        blocks.fill_(0)
+        out.fill_(-7)
         graph.replay()
-        expected = _torch_topk_blocks(logits, visible, width)
-        torch.testing.assert_close(blocks.sort(-1).values, expected.sort(-1).values)
-
-
-def test_torch_topk_env_picks_the_fallback(monkeypatch):
-    from freetoken.attention.qsa_sparse import TORCH_TOPK_ENV, _resolve_block_topk
-
-    assert _resolve_block_topk() is not None
-    monkeypatch.setenv(TORCH_TOPK_ENV, "1")
-    assert _resolve_block_topk() is None
-
-
-# --------------------------------------------------------------------------------------
-# Block top-k, split + merge path (wide buffers)
-# --------------------------------------------------------------------------------------
-
-# (columns, _split_plan's chunk). A 1M-token window scores 262,144 compressed rows, and its 32
-# splits leave more candidates than one program holds, so a reduction level runs before the merge.
-SPLIT_SHAPES = [(65536, 4096), (262144, 8192)]
-
-
-def _split_chunk(columns: int, width: int) -> int:
-    from freetoken.kernel.triton.qsa.topk import _split_plan
-
-    plan = _split_plan(columns, width)
-    assert plan is not None, f"{columns} columns must take the split path"
-    return plan.chunk
-
-
-def _policy_topk_blocks(logits, visible, width):
-    """The kernel's documented order: highest score wins, lowest column breaks a tie."""
-    columns = logits.shape[1]
-    column = torch.arange(columns, device=logits.device)
-    masked = logits.masked_fill(column.unsqueeze(0) >= visible.unsqueeze(1), -float("inf"))
-    take = min(width, columns)
-    order = masked.argsort(dim=-1, descending=True, stable=True)[:, :take]
-    out = torch.full((logits.shape[0], width), -1, dtype=torch.int32, device=logits.device)
-    out[:, :take] = torch.where(
-        masked.gather(1, order) > -float("inf"), order.to(torch.int32), -1
-    )
-    return out
-
-
-def _split_topk_case(n_blocks: int, chunk: int, width: int, bs: int, mode: str, seed: int):
-    if mode != "boundary":
-        return _topk_case(n_blocks, bs, mode, seed)
-    # width - 212 columns beat the tie, so the 212 remaining winners start 100 columns below
-    # a chunk boundary and run past it into a chunk that is all tie. The last row cuts at the
-    # middle split boundary, which is where a reduction level divides the candidates.
-    logits = torch.zeros(bs, n_blocks, device="cuda")
-    splits = n_blocks // chunk
-    for row in range(bs):
-        cut = chunk * (splits // 2 if row == bs - 1 else 1 + row % (splits - 1))
-        logits[row, : width - 212] = 2.0
-        logits[row, cut - 100 :] = 1.0
-    return logits, torch.full((bs,), n_blocks, dtype=torch.int32, device="cuda")
+        assert torch.equal(out, fallback_selection(*args))
+        assert not scratch[:, -1].any()
 
 
 @requires_cuda
-@pytest.mark.parametrize("n_blocks,chunk", SPLIT_SHAPES)
-@pytest.mark.parametrize("bs", [4])
-@pytest.mark.parametrize("mode", ["random", "boundary", "ragged", "dead"])
-def test_block_topk_split_path_matches_torch_topk(n_blocks: int, chunk: int, bs: int, mode: str):
-    from freetoken.kernel.triton.qsa import qsa_block_topk, qsa_block_topk_scratch_width
+def test_select_split_cost_tracks_live_blocks():
+    """A wide buffer with a short row must not pay for the chunks past its visible tail."""
+    from freetoken.kernel.triton.qsa import qsa_select, qsa_select_scratch_width
+    from freetoken.kernel.triton.qsa.topk import SELECT_CHUNK
 
-    width = 512
-    assert qsa_block_topk_scratch_width(n_blocks, width) > 0, "case must take the split path"
-    assert _split_chunk(n_blocks, width) == chunk
-    logits, visible = _split_topk_case(
-        n_blocks, chunk, width, bs, mode, seed=n_blocks + bs + len(mode)
-    )
-    blocks = torch.empty(bs, width, dtype=torch.int32, device=logits.device)
-    qsa_block_topk(logits, visible, blocks)
+    # enough rows that the live chunks fill the card, so their work outweighs the launch floor
+    rows, columns = 8, 262160
+    logits, block_table, token_to_req, positions, seq_lens, num_pages = synthetic_select_case([columns * RATIO] * rows, 1, columns, "random", seed=3)
+    out = torch.empty(rows, SELECT_WIDTH, dtype=torch.int32, device=logits.device)
+    scratch = torch.zeros(rows, qsa_select_scratch_width(columns, TOPK), dtype=torch.int32, device=logits.device)
 
-    torch.testing.assert_close(
-        blocks.sort(-1).values, _torch_topk_blocks(logits, visible, width).sort(-1).values
-    )
-    # Tie determinism: the winners are the exact set the lowest-column-first policy names,
-    # including the ties that straddle a chunk boundary.
-    torch.testing.assert_close(
-        blocks.sort(-1).values, _policy_topk_blocks(logits, visible, width).sort(-1).values
-    )
-    live = (blocks >= 0).sum(-1)
-    ranks = torch.arange(width, device=blocks.device)
-    assert torch.equal(blocks >= 0, ranks.unsqueeze(0) < live.unsqueeze(1))
-    assert bool(((blocks[:, 1:] > blocks[:, :-1]) | (blocks[:, 1:] < 0)).all())
-
-
-@requires_cuda
-@pytest.mark.parametrize("preallocated", [False, True])
-def test_block_topk_split_path_replays_in_a_cuda_graph(preallocated: bool):
-    """The split geometry comes from the buffer width, so one capture serves every length."""
-    from freetoken.kernel.triton.qsa import qsa_block_topk, qsa_block_topk_scratch_width
-
-    rows, columns, width = 4, 65536, 512
-    device = torch.device("cuda")
-    scratch_width = qsa_block_topk_scratch_width(columns, width)
-    assert scratch_width > 0
-    logits = torch.randn(rows, columns, device=device)
-    visible = torch.full((rows,), columns, dtype=torch.int32, device=device)
-    blocks = torch.empty(rows, width, dtype=torch.int32, device=device)
-    # The scratch never needs clearing: every split rewrites its own slots on every replay.
-    scratch = (
-        torch.empty(rows, scratch_width, dtype=torch.int32, device=device)
-        if preallocated
-        else None
-    )
+    def run():
+        qsa_select(logits, block_table, token_to_req, positions, seq_lens, num_pages, CMP_PAGE, RATIO, BUDGET, out, scratch)
 
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        qsa_block_topk(logits, visible, blocks, scratch)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        qsa_block_topk(logits, visible, blocks, scratch)
-
-    for lengths in ([columns] * rows, [4096, 40000, 0, 65535], [1, 4097, 8192, columns]):
-        logits.normal_()
-        visible.copy_(torch.tensor(lengths, dtype=torch.int32, device=device))
-        blocks.fill_(0)
-        graph.replay()
-        expected = _torch_topk_blocks(logits, visible, width)
-        torch.testing.assert_close(blocks.sort(-1).values, expected.sort(-1).values)
-
-
-@requires_cuda
-def test_block_topk_split_path_cost_tracks_live_blocks():
-    """A wide buffer with a short row must not pay for the splits past its visible tail."""
-    from freetoken.kernel.triton.qsa import qsa_block_topk, qsa_block_topk_scratch_width
-
-    # enough rows that the live splits fill the card, so their work outweighs the launch floor
-    rows, columns, width = 8, 262144, 512
-    assert qsa_block_topk_scratch_width(columns, width) > 0, "case must take the split path"
-    chunk = _split_chunk(columns, width)
-    device = torch.device("cuda")
-    logits = torch.randn(rows, columns, device=device)
-    visible = torch.full((rows,), columns, dtype=torch.int32, device=device)
-    blocks = torch.empty(rows, width, dtype=torch.int32, device=device)
-    scratch = torch.empty(
-        rows, qsa_block_topk_scratch_width(columns, width), dtype=torch.int32, device=device
-    )
-
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        qsa_block_topk(logits, visible, blocks, scratch)
+        run()
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for _ in range(20):
-            qsa_block_topk(logits, visible, blocks, scratch)
+            run()
 
-    def replay_us(live: int) -> float:
-        visible.fill_(live)
+    def replay_us(blocks: int) -> float:
+        seq_lens.fill_(blocks * RATIO)
+        positions.fill_(blocks * RATIO - 1)
         best = float("inf")
         for _ in range(5):
             start, stop = torch.cuda.Event(True), torch.cuda.Event(True)
@@ -480,27 +544,33 @@ def test_block_topk_split_path_cost_tracks_live_blocks():
             best = min(best, start.elapsed_time(stop) * 1000.0 / 20)
         return best
 
-    full, short = replay_us(columns), replay_us(chunk)
-    assert full > 2.0 * short, f"{columns} live {full:.1f}us vs {chunk} live {short:.1f}us"
+    full, short = replay_us(columns), replay_us(2 * SELECT_CHUNK)
+    assert full > 2.0 * short, f"{columns} live {full:.1f}us vs {2 * SELECT_CHUNK} live {short:.1f}us"
+
+
+def test_torch_topk_env_picks_the_fallback(monkeypatch):
+    from freetoken.attention.qsa_sparse import TORCH_TOPK_ENV, _resolve_block_topk
+
+    assert _resolve_block_topk() is not None
+    monkeypatch.setenv(TORCH_TOPK_ENV, "1")
+    assert _resolve_block_topk() is None
 
 
 @requires_cuda
-def test_capture_graph_provisions_the_block_topk_scratch():
-    from freetoken.kernel.triton.qsa import qsa_block_topk_scratch_width
+def test_capture_graph_provisions_the_select_scratch():
+    from freetoken.kernel.triton.qsa import qsa_select_scratch_width
 
-    fixture = Fixture(parsed_config(), num_pages=320, max_running_req=2)
+    fixture = Fixture(parsed_config(), num_pages=640, max_running_req=2)
     backend = fixture.backend
     table_width = fixture.page_table.shape[1]
     columns = table_width // PAGE_SIZE * CMP_PAGE
-    width = qsa_block_topk_scratch_width(columns, backend.block_topk)
+    width = qsa_select_scratch_width(columns, backend.block_topk)
     assert width > 0, "the fixture must be wide enough to reach the split path"
 
     backend.init_capture_graph(table_width, [2])
-    static = backend._graph["topk_scratch"]
-    assert static.shape[1] == width
-    assert backend._scratch("topk_scratch", 2, width, dtype=torch.int32).data_ptr() == (
-        static.data_ptr()
-    )
+    static = backend._graph["select_scratch"]
+    assert static.shape[1] == width and not static.any()
+    assert backend.select_scratch_rows(2, columns).data_ptr() == static.data_ptr()
 
 
 @requires_cuda
