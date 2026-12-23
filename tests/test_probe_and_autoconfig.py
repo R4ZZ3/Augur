@@ -525,7 +525,7 @@ def test_profile_gnomon_resolves_specialized_and_falls_back_with_info_log(monkey
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
 
-    # Specialized Gnomon models (NVFP4 verified; FP8 falls back to v3_w512 default)
+    # Specialized Gnomon models (both stock NVFP4 v14_C and FP8 v15_C verified)
     out_nvfp4 = resolve_checkpoint_path(
         "auto",
         model_hint="RadixArk/Qwen4-35B-A3B-NVFP4",
@@ -544,7 +544,7 @@ def test_profile_gnomon_resolves_specialized_and_falls_back_with_info_log(monkey
         model_type="qwen4_exp",
         profile="gnomon",
     )
-    assert out_fp8.endswith("/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt")
+    assert out_fp8.endswith("/predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt")
 
     # Fallback models without a Gnomon entry must fall back cleanly with an info log
     caplog.clear()
@@ -572,7 +572,7 @@ def test_profile_gnomon_resolves_specialized_and_falls_back_with_info_log(monkey
     # CLI resolve + bench_ab + probe end-to-end with --profile gnomon
     for model_key, expected_file in (
         ("qwen4-mtp", "predictor_mtp1207_nvfp4_k4_nvfp4_gnomon_v14_C_h8_d97_w512.pt"),
-        ("qwen4-fp8", "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"),
+        ("qwen4-fp8", "predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt"),
         ("inkling2", "predictor_dspark_k7_token_v17_inkling_base.pt"),
         ("thinkingcap-nvfp4", "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt"),
     ):
@@ -596,14 +596,21 @@ def test_profile_gnomon_resolves_specialized_and_falls_back_with_info_log(monkey
     )
     assert env_q4mtp_g["FREETOKEN_PROFILE"] == "gnomon"
 
+    doc_fp8_gnomon = recommend_profile(_hw(), preset="qwen4-fp8", profile="gnomon")
+    assert doc_fp8_gnomon["settings"]["profile"] == "gnomon"
+    assert doc_fp8_gnomon["settings"]["predictor_file"] == "predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt"
+    assert doc_fp8_gnomon["bench_argv"] is not None
+    assert "--profile" in doc_fp8_gnomon["bench_argv"]
+
     args_fp8_g = _parse_bench_argv([
         "python", "scripts/bench_ab.py", "--preset", "qwen4-fp8", "--model", "Qwen/Qwen4-35B-A3B-FP8",
         "--profile", "gnomon",
     ])
     _, _, env_fp8_g = bench_ab.build_preset(args_fp8_g, 16376)
     assert env_fp8_g["FREETOKEN_SPEC_PREDICTOR"].endswith(
-        "/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt"
+        "/predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt"
     )
+    assert env_fp8_g["FREETOKEN_PROFILE"] == "gnomon"
 
 
 def test_explicit_predictor_overrides_profile_gnomon(monkeypatch, capsys):
@@ -898,3 +905,40 @@ def test_bench_ab_plain_lru_baseline_isolated_under_inherited_gnomon_profile(mon
     hooks_b_def = _build_hooks_in_child_env(arm_b_def_env)
     assert isinstance(hooks_b_def, SpecRouteHooks)
     assert hooks_b_def.predictor_path.endswith("/predictor_mtp1207_nvfp4_k4_nvfp4_v9_C_ft_pair_g085_w512.pt")
+
+    # Case 3: qwen4-fp8 under inherited FREETOKEN_PROFILE=gnomon (Arm A isolated, Arm B gets v15_C or v3_w512 on default)
+    def _make_fp8_args(profile: str | None) -> SimpleNamespace:
+        return SimpleNamespace(
+            preset="qwen4-fp8",
+            model="Qwen/Qwen4-35B-A3B-FP8",
+            draft="",
+            predictor="",
+            accept_head="",
+            profile=profile,
+            slots=2150,
+            auto_slots_b=False,
+            memory_ratio=None,
+            num_pages=None,
+            max_seq_len=None,
+            pin_budget_gb=35.0,
+            ple_backend="auto",
+            ple_cache_mb=0,
+        )
+
+    _, fp8_common, fp8_augur = mod.build_preset(_make_fp8_args(None), 16376)
+    fp8_arm_a = {**os.environ, **fp8_common, **mod.OFF_TRACK1_ENV}
+    fp8_arm_b = {**os.environ, **fp8_common, **fp8_augur}
+    assert fp8_arm_a["FREETOKEN_PROFILE"] == "default"
+    assert fp8_arm_a["FREETOKEN_SPEC_PREDICTOR"] == ""
+    assert not isinstance(_build_hooks_in_child_env(fp8_arm_a), SpecRouteHooks)
+    hooks_fp8_b = _build_hooks_in_child_env(fp8_arm_b)
+    assert isinstance(hooks_fp8_b, SpecRouteHooks)
+    assert hooks_fp8_b.predictor_path.endswith("/predictor_mtp1207_fp8_k3_fp8_gnomon_v15_C_h8_d97_w512.pt")
+
+    _, fp8_common_def, fp8_augur_def = mod.build_preset(_make_fp8_args("default"), 16376)
+    fp8_arm_a_def = {**os.environ, **fp8_common_def, **mod.OFF_TRACK1_ENV}
+    fp8_arm_b_def = {**os.environ, **fp8_common_def, **fp8_augur_def}
+    assert not isinstance(_build_hooks_in_child_env(fp8_arm_a_def), SpecRouteHooks)
+    hooks_fp8_b_def = _build_hooks_in_child_env(fp8_arm_b_def)
+    assert isinstance(hooks_fp8_b_def, SpecRouteHooks)
+    assert hooks_fp8_b_def.predictor_path.endswith("/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt")
