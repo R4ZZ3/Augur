@@ -126,6 +126,8 @@ class SpecRouteHooks(StripedDemandHooks):
         self._session_ema: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._session_ema_max = max(1, int(os.environ.get("FREETOKEN_SPEC_SESSION_CACHE", "16") or "16"))
         self._active_session_id: str | None = None
+        self._active_ephemeral: bool = False
+        self._active_phase: str | None = None
 
     # -- setup -----------------------------------------------------------------------
 
@@ -557,27 +559,38 @@ class SpecRouteHooks(StripedDemandHooks):
             self._active_session_id = None
         return removed or was_active
 
-    def begin_request(self, uid: int, session_id: str | None = None) -> None:
+    def begin_request(
+        self,
+        uid: int,
+        session_id: str | None = None,
+        *,
+        ephemeral: bool = False,
+        phase: str | None = None,
+    ) -> None:
         self._join_early()
         if uid != self.uid:
             if self.rounds:
-                self._save_session_ema()
+                if not self._active_ephemeral:
+                    self._save_session_ema()
                 self._finish_request()
             self.rounds = self.tokens = 0
-            cached = self._session_ema.get(session_id) if session_id else None
+            effective_sid = None if ephemeral else session_id
+            cached = self._session_ema.get(effective_sid) if effective_sid else None
             if cached is not None:
                 c_ema, c_last, c_anchor = cached
                 self.ema.copy_(c_ema)
                 self.last.copy_(c_last)
                 self.anchor.copy_(c_anchor)
                 # Touch LRU order
-                del self._session_ema[session_id]
-                self._session_ema[session_id] = cached
+                del self._session_ema[effective_sid]
+                self._session_ema[effective_sid] = cached
             else:
                 self.ema.zero_()
                 self.last.zero_()
                 self.anchor.zero_()
-            self._active_session_id = session_id
+            self._active_session_id = effective_sid
+            self._active_ephemeral = bool(ephemeral)
+            self._active_phase = phase
             self.target_hidden.zero_()
             self.stats.zero_()
             self.early_issued = False
