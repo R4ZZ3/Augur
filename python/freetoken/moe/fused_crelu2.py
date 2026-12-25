@@ -24,6 +24,18 @@ def routed_experts_crelu2(
     limit: float,
 ) -> torch.Tensor:
     """Route [T, top_k] ids into the [S, ...] banks and return [T, hidden]."""
+    T = x.shape[0]
+    # Sub-chunk large prefills so [chunk, top_k, I] stays <= ~84 MiB on 16 GB WDDM GPUs
+    # (avoids spiking past 16 GiB into Windows shared-RAM paging on 4k-8k extends).
+    if T > 1024:
+        out_full = torch.empty_like(x)
+        for s in range(0, T, 1024):
+            e = min(T, s + 1024)
+            out_full[s:e] = routed_experts_crelu2(
+                x[s:e], topk_ids[s:e], topk_weights[s:e],
+                gate_up, gate_up_scale, down, down_scale, limit,
+            )
+        return out_full
     gate_up_out = _grouped_decode(
         x, gate_up, gate_up_scale, topk_ids, None,
         a_row_is_route=False, mul_routed_weight=False,
