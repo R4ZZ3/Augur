@@ -29,7 +29,12 @@ def _linear_local_dims(
     source of the sharding math shared by the pool allocation and the byte estimate."""
     local_k_heads = div_even(group.num_key_heads, tp_size, allow_replicate=True)
     local_v_heads = div_even(group.num_value_heads, tp_size, allow_replicate=True)
-    local_conv_dim = 2 * local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim
+    # conv input = q (one row per k-head) + k and v with one row per Householder step
+    nh = group.num_householder
+    local_conv_dim = (
+        local_k_heads * group.key_head_dim
+        + nh * (local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim)
+    )
     return len(group.layer_ids), local_conv_dim, local_v_heads, local_k_heads
 
 
@@ -71,10 +76,11 @@ class LinearStatePool:
             dtype=dtype,
             device=device,
         )
-        # SSM recurrent state. fp32 by default (matches HF mamba_ssm_dtype); the dtype is
-        # overridable via FREETOKEN_MAMBA_SSM_DTYPE (see ssm_state_dtype).
+        # SSM recurrent state, one [value_head_dim, key_head_dim] matrix per value head in the
+        # fla (V, K) layout the chunk/recurrent kernels read and write. fp32 by default
+        # (matches HF mamba_ssm_dtype); the dtype is overridable via FREETOKEN_MAMBA_SSM_DTYPE.
         self.recurrent_states = torch.zeros(
-            (n_layers, num_slots, local_v_heads, group.key_head_dim, group.value_head_dim),
+            (n_layers, num_slots, local_v_heads, group.value_head_dim, group.key_head_dim),
             dtype=ssm_state_dtype(),
             device=device,
         )
@@ -274,17 +280,20 @@ class LinearVerifyScratch:
     """
 
     def __init__(self, pool: LinearStatePool, max_bs: int, rows_per_req: int) -> None:
-        num_layers, _, hv, k_dim, v_dim = pool.recurrent_states.shape
+        num_layers, _, hv, v_dim, k_dim = pool.recurrent_states.shape
         _, _, conv_dim, km1 = pool.conv_states.shape
         hk = pool._local_k_heads
+        nh = pool._group.num_householder
+        self.nh = nh
         device = pool.recurrent_states.device
         rows = (num_layers, max_bs, rows_per_req)
+        step_rows = (num_layers, max_bs, rows_per_req * nh)
         f32 = dict(dtype=torch.float32, device=device)
         self.stash = (
-            torch.zeros(*rows, hk, k_dim, **f32),
-            torch.zeros(*rows, hv, v_dim, **f32),
-            torch.zeros(*rows, hv, **f32),
-            torch.zeros(*rows, hv, **f32),
+            torch.zeros(*step_rows, hk, k_dim, **f32),
+            torch.zeros(*step_rows, hv, v_dim, **f32),
+            torch.zeros(*step_rows, hv, **f32),
+            torch.zeros(*step_rows, hv, **f32),
         )
         self.conv_window = torch.zeros((*rows, conv_dim, km1), dtype=pool.conv_states.dtype, device=device)
 
@@ -298,11 +307,15 @@ class LinearVerifyScratch:
         if not slots:
             return
         rows = list(range(len(slots)))
-        meta = torch.tensor([rows, slots, counts], dtype=torch.int32, pin_memory=pool.recurrent_states.is_cuda)
+        step_counts = [c * self.nh for c in counts] if self.nh > 1 else counts
+        meta = torch.tensor([rows, slots, step_counts], dtype=torch.int32, pin_memory=pool.recurrent_states.is_cuda)
         meta = meta.to(pool.recurrent_states.device, non_blocking=True)
         gdn_state_replay(pool.recurrent_states, self.stash, meta)
-        row_idx, slot_idx, count = meta.long()
-        pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, count - 1]
+        row_idx, slot_idx, _ = meta.long()
+        tok_count = torch.tensor(counts, dtype=torch.int64, pin_memory=pool.conv_states.is_cuda).to(
+            pool.conv_states.device, non_blocking=True
+        )
+        pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, tok_count - 1]
 
 
 def linear_state_bytes_per_req(
@@ -354,7 +367,8 @@ def verify_scratch_bytes(config, rows_per_req: int) -> int:
         return 0
     n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.tp_info.size)
     rows = n_layers * config.max_running_req * rows_per_req
-    stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
+    step_rows = rows * group.num_householder
+    stash = step_rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
     window = rows * conv_dim * (group.conv_kernel_dim - 1) * config.dtype.itemsize
     handlers = sum(
         spec.verify.nbytes(spec, config.max_running_req, rows_per_req, spec.dtype if spec.dtype is not None else config.dtype)

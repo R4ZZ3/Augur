@@ -116,6 +116,7 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -213,6 +214,7 @@ class OffloadMoELayer(MoELayer):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -228,7 +230,7 @@ class OffloadMoELayer(MoELayer):
         if ctx.batch.is_prefill:
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
-            out = self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits)
+            out = self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits, observe_hidden)
         return self._maybe_all_reduce(out)
 
     def decode_forward(
@@ -271,6 +273,7 @@ class OffloadMoELayer(MoELayer):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """On-demand load: ``ensure_experts`` rewrites ``topk_ids`` into cache slot
         ids in place (loading missing experts), then the GEMM reads the full slot
@@ -290,7 +293,7 @@ class OffloadMoELayer(MoELayer):
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         hooks = cache.decode_hooks
         if hooks is not None:
-            hooks.observe(self.layer_id, hidden_states, router_logits, topk_ids)
+            hooks.observe(self.layer_id, observe_hidden if observe_hidden is not None else hidden_states, router_logits, topk_ids)
         if cache.decode_target == "hybrid":
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         if _OVERLAP_RESIDENT:
