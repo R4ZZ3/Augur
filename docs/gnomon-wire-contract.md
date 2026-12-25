@@ -20,7 +20,9 @@ Long multi-turn agentic prompts (16k-32k context) can spend several seconds in p
 
 | Header / Field | Direction | Behavior |
 |---|---|---|
-| `x-session-id` (fallback: `x-opencode-session`) | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
+| `x-session-id` (fallbacks: `x-engine-session-id`, `x-augur-session-id`, `x-opencode-session`) | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
+| `x-gnomon-cache-priority` | Client -> Augur | Optional hint validated strictly against `pin` or `ephemeral` (unknown values ignored). When supplied and valid, echoed as `x-augur-cache-priority` and `augur_telemetry.cache_priority` (omitted otherwise). |
+| `x-gnomon-phase` | Client -> Augur | Optional agent phase hint validated strictly against `explore`, `plan`, `edit`, or `verify` (unknown values ignored). When supplied and valid, echoed as `x-augur-agent-phase` and `augur_telemetry.agent_phase` (omitted otherwise). |
 | `reasoning_effort` | Client -> Augur | Standard OpenAI effort field (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`). Maps cleanly onto the model's `enable_thinking` chat-template toggle. |
 | `stream_options.include_usage` | Client -> Augur | Recommended `true` on streaming calls so token usage and `augur_telemetry` ride cleanly on the dedicated final summary chunk before `data: [DONE]`. |
 
@@ -147,3 +149,8 @@ For multi-turn coding agents (such as `gnomonharness`) relying on warm radix KV 
 - **Token-9 Prefix Invalidation:** On the tested Qwen4 chat template and prompts, switching `reasoning_effort` between distinct classes changes the rendered system prompt at **token index 9**, invalidating the downstream radix KV prefix cache.
 - **Measured Warm-Prefix Cost (Fixed-Trajectory Diagnostic, `Qwen4-FP8`, `2,150` slots):** On ~15.9k warm contexts (`n=2` per condition per Block 2 arm), steady `high -> high` averaged `15,829.5` shared prefix tokens with `15,776` cached (`99.38%`), whereas switching `high -> low/off` dropped to `9` shared tokens and `0` cached (`0.0%`), increasing median prefill duration by **`4,845.2` to `5,027.5 ms`** (`+4.85 to +5.03 s` rounded).
 - **Client Recommendation:** Keep `reasoning_effort` constant for the lifetime of a warm multi-turn session. Only change effort at natural cold-prefix boundaries (new session or immediately after context compaction).
+
+## 5. Co-Design Scope Note (HTTP Header Plumbing vs. Engine Transport)
+
+- **Wired now:** HTTP validation/echo for `x-gnomon-cache-priority` (`pin` | `ephemeral`), `x-gnomon-phase` (`explore` | `plan` | `edit` | `verify`), `x-engine-session-id` / `x-augur-session-id` session fallbacks, and `SpecRouteHooks.begin_request(..., ephemeral=..., phase=...)` keeping `_session_ema[session_id]` isolated from ephemeral side-ops.
+- **Deferred (follow-up ZMQ PR):** Propagating `ephemeral`/`phase` flags across `FrontendManager -> Scheduler -> Engine` over ZMQ alongside `DELETE /v1/sessions/{session_id}` (matching PR #17's scope boundary).

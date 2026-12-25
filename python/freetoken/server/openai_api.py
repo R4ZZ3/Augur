@@ -96,6 +96,10 @@ def _kv_status(kv_used_pct: float) -> str:
     return "ok"
 
 
+_VALID_CACHE_PRIORITIES = frozenset(("pin", "ephemeral"))
+_VALID_AGENT_PHASES = frozenset(("explore", "plan", "edit", "verify"))
+
+
 def _extract_session_id(request: Request | None) -> str | None:
     if request is None:
         return None
@@ -104,8 +108,36 @@ def _extract_session_id(request: Request | None) -> str | None:
         return None
     return (
         _sanitize_session_id(headers.get("x-session-id"))
+        or _sanitize_session_id(headers.get("x-engine-session-id"))
+        or _sanitize_session_id(headers.get("x-augur-session-id"))
         or _sanitize_session_id(headers.get("x-opencode-session"))
     )
+
+
+def _extract_cache_priority(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("x-gnomon-cache-priority")
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    return val if val in _VALID_CACHE_PRIORITIES else None
+
+
+def _extract_agent_phase(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("x-gnomon-phase")
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    return val if val in _VALID_AGENT_PHASES else None
 
 
 def _state_moe_slots(state: Any) -> int:
@@ -163,6 +195,12 @@ def _augur_start_headers(state: Any, request: Request | None) -> dict[str, str]:
     session_id = _extract_session_id(request)
     if session_id is not None:
         headers["x-augur-session-id"] = session_id
+    cache_priority = _extract_cache_priority(request)
+    if cache_priority is not None:
+        headers["x-augur-cache-priority"] = cache_priority
+    agent_phase = _extract_agent_phase(request)
+    if agent_phase is not None:
+        headers["x-augur-agent-phase"] = agent_phase
     return headers
 
 
@@ -172,6 +210,9 @@ def _build_augur_telemetry(
     prompt_tokens: int,
     cached_tokens: int,
     session_id: str | None = None,
+    *,
+    cache_priority: str | None = None,
+    agent_phase: str | None = None,
 ) -> dict[str, Any]:
     config = getattr(state, "config", None) if state is not None else None
     cache_report = bool(getattr(config, "enable_cache_report", False))
@@ -238,6 +279,10 @@ def _build_augur_telemetry(
         telemetry["mean_entropy"] = mean_entropy
     if session_id is not None:
         telemetry["session_id"] = session_id
+    if cache_priority in _VALID_CACHE_PRIORITIES:
+        telemetry["cache_priority"] = cache_priority
+    if agent_phase in _VALID_AGENT_PHASES:
+        telemetry["agent_phase"] = agent_phase
     return telemetry
 
 
@@ -264,6 +309,10 @@ def _augur_response_headers(
         headers["x-augur-queue-depth"] = str(int(telemetry["queue_depth"]))
     if telemetry.get("queue_ms") is not None:
         headers["x-augur-queue-ms"] = f"{float(telemetry['queue_ms']):.2f}"
+    if telemetry.get("cache_priority") in _VALID_CACHE_PRIORITIES:
+        headers["x-augur-cache-priority"] = str(telemetry["cache_priority"])
+    if telemetry.get("agent_phase") in _VALID_AGENT_PHASES:
+        headers["x-augur-agent-phase"] = str(telemetry["agent_phase"])
     return headers
 
 
@@ -449,10 +498,20 @@ async def handle_chat_completion(
         return create_error_response(str(exc), code=exc.code)
 
     session_id = _extract_session_id(request)
+    cache_priority = _extract_cache_priority(request)
+    agent_phase = _extract_agent_phase(request)
     start_headers = _augur_start_headers(state, request)
 
     if req.stream:
-        chunks = stream_chat_completion_chunks(uid, req, state, spec, session_id=session_id)
+        chunks = stream_chat_completion_chunks(
+            uid,
+            req,
+            state,
+            spec,
+            session_id=session_id,
+            cache_priority=cache_priority,
+            agent_phase=agent_phase,
+        )
         if request is not None:
             chunks = state.stream_with_cancellation(chunks, request, uid)
         stream_headers = {
@@ -478,6 +537,8 @@ async def handle_chat_completion(
         result.prompt_tokens,
         result.cached_tokens,
         session_id=session_id,
+        cache_priority=cache_priority,
+        agent_phase=agent_phase,
     )
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
@@ -515,6 +576,8 @@ async def stream_chat_completion_chunks(
     spec: GenSpec | None = None,
     *,
     session_id: str | None = None,
+    cache_priority: str | None = None,
+    agent_phase: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Format generate_events() into the OpenAI chat.completion.chunk SSE stream."""
     if spec is None:
@@ -676,6 +739,8 @@ async def stream_chat_completion_chunks(
                         ev.prompt_tokens,
                         ev.cached_tokens,
                         session_id=session_id,
+                        cache_priority=cache_priority,
+                        agent_phase=agent_phase,
                     )
                 yield emit(done)
     finally:
@@ -700,6 +765,8 @@ async def stream_chat_completion_chunks(
                 usage.prompt_tokens,
                 usage.cached_tokens,
                 session_id=session_id,
+                cache_priority=cache_priority,
+                agent_phase=agent_phase,
             ),
         }
         if (t := timings_block(state, timings)) is not None:

@@ -863,3 +863,109 @@ def test_ready_route_parity_with_health_auth_and_logging():
 
 
 
+
+
+def test_session_id_fallback_precedence_and_hint_validation():
+    from starlette.requests import Request
+    from freetoken.server.openai_api import (
+        _extract_agent_phase,
+        _extract_cache_priority,
+        _extract_session_id,
+    )
+
+    def _req(hdrs: dict[str, str]) -> Request:
+        return Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in hdrs.items()]})
+
+    assert _extract_session_id(_req({"x-session-id": "a", "x-engine-session-id": "b"})) == "a"
+    assert _extract_session_id(_req({"x-engine-session-id": "b", "x-augur-session-id": "c"})) == "b"
+    assert _extract_session_id(_req({"x-augur-session-id": "c", "x-opencode-session": "d"})) == "c"
+    assert _extract_session_id(_req({"x-opencode-session": "d"})) == "d"
+
+    assert _extract_cache_priority(_req({"x-gnomon-cache-priority": "pin"})) == "pin"
+    assert _extract_cache_priority(_req({"x-gnomon-cache-priority": " EPHEMERAL "})) == "ephemeral"
+    assert _extract_cache_priority(_req({"x-gnomon-cache-priority": "drop-all"})) is None
+    assert _extract_cache_priority(_req({})) is None
+
+    assert _extract_agent_phase(_req({"x-gnomon-phase": "edit"})) == "edit"
+    assert _extract_agent_phase(_req({"x-gnomon-phase": "VERIFY"})) == "verify"
+    assert _extract_agent_phase(_req({"x-gnomon-phase": "unknown"})) is None
+    assert _extract_agent_phase(_req({})) is None
+
+
+def test_cache_priority_and_phase_echo_and_strict_omission():
+    from freetoken.server.openai_api import _augur_response_headers, _augur_start_headers, _build_augur_telemetry
+    from starlette.requests import Request
+
+    state = SimpleNamespace(
+        config=SimpleNamespace(enable_cache_report=False, enable_timings_report=False, moe_cache_size=0),
+        stats=SimpleNamespace(kv_used_pages=40, kv_total_pages=100, waiting_requests=0),
+    )
+    req_absent = Request({"type": "http", "headers": []})
+    start_absent = _augur_start_headers(state, req_absent)
+    assert "x-augur-cache-priority" not in start_absent
+    assert "x-augur-agent-phase" not in start_absent
+    tele_absent = _build_augur_telemetry(state, None, 100, 0, session_id=None)
+    assert "cache_priority" not in tele_absent
+    assert "agent_phase" not in tele_absent
+    hdrs_absent = _augur_response_headers(start_absent, tele_absent)
+    assert "x-augur-cache-priority" not in hdrs_absent
+    assert "x-augur-agent-phase" not in hdrs_absent
+
+    req_present = Request({
+        "type": "http",
+        "headers": [
+            (b"x-engine-session-id", b"sess-gnm-1"),
+            (b"x-gnomon-cache-priority", b"ephemeral"),
+            (b"x-gnomon-phase", b"verify"),
+        ],
+    })
+    start_present = _augur_start_headers(state, req_present)
+    assert start_present["x-augur-session-id"] == "sess-gnm-1"
+    assert start_present["x-augur-cache-priority"] == "ephemeral"
+    assert start_present["x-augur-agent-phase"] == "verify"
+    tele_present = _build_augur_telemetry(
+        state, None, 100, 50, session_id="sess-gnm-1", cache_priority="ephemeral", agent_phase="verify"
+    )
+    assert tele_present["cache_priority"] == "ephemeral"
+    assert tele_present["agent_phase"] == "verify"
+    hdrs_present = _augur_response_headers({}, tele_present)
+    assert hdrs_present["x-augur-cache-priority"] == "ephemeral"
+    assert hdrs_present["x-augur-agent-phase"] == "verify"
+
+
+def test_spec_route_hooks_ephemeral_preserves_session_ema():
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    hooks = SpecRouteHooks(num_layers=1, num_experts=4, stripes=1, top_k=1, rows=1, record_dir=None, predictor_path=None)
+    hooks.ema = torch.zeros(4)
+    hooks.last = torch.zeros(4)
+    hooks.anchor = torch.zeros(4)
+    hooks.target_hidden = torch.zeros(1)
+    hooks.stats = torch.zeros(1)
+    hooks.uid = -1
+    hooks.stage = False
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(1, 2, dtype=torch.int64))
+    hooks.positions = None
+    hooks.log_misses = False
+    hooks.miss_base = 0
+    hooks._finish_request = lambda: None
+
+    hooks.begin_request(1, session_id="sess-primary", phase="edit")
+    hooks.ema.fill_(3.25)
+    hooks.rounds = 2
+
+    # Ephemeral side-op saves primary EMA first, then does NOT restore or overwrite it
+    hooks.begin_request(2, session_id="sess-primary", ephemeral=True, phase="verify")
+    assert hooks._active_session_id is None
+    assert hooks._active_ephemeral is True
+    assert hooks._active_phase == "verify"
+    assert torch.allclose(hooks._session_ema["sess-primary"][0], torch.full((4,), 3.25))
+    hooks.ema.fill_(99.0)
+    hooks.rounds = 1
+
+    # Resuming primary session restores exact 3.25 EMA (99.0 side-op discarded)
+    hooks.begin_request(3, session_id="sess-primary", phase="edit")
+    assert hooks._active_session_id == "sess-primary"
+    assert hooks._active_ephemeral is False
+    assert torch.allclose(hooks.ema, torch.full((4,), 3.25))
+    assert torch.allclose(hooks._session_ema["sess-primary"][0], torch.full((4,), 3.25))
