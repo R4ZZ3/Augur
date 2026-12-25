@@ -73,11 +73,17 @@ class MistralLarge5MTPDraft(BaseOP):
             num_layers=1,
         )
         self.config = draft_config(config)
+        mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
+        layer_cfg = (
+            dataclasses.replace(self.config, moe_strategy="offload")
+            if mtp_offload_slots > 0
+            else self.config
+        )
         hidden = args.hidden_size
         self.mtp_linear = LinearReplicated(2 * hidden, hidden, has_bias=False)
         self.mtp_norm_e = RMSNorm(hidden, eps=args.norm_eps)
         self.mtp_norm_h = RMSNorm(hidden, eps=args.norm_eps)
-        self.layers = OPList([DecoderLayer(draft_args, 0, self.config, 0, None)])
+        self.layers = OPList([DecoderLayer(draft_args, 0, layer_cfg, 0, None)])
         layer = self.layers.op_list[0]
         # the block's wide-residual members have no MTP tensors and the single-stream
         # draft path never reads them: drop them so the state dict stays strict
@@ -105,10 +111,39 @@ class MistralLarge5MTPDraft(BaseOP):
                 finalize()
         from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
 
-        # packed by the layer's own expert method, as the target's resident layers are
+        # packed by the layer's own expert method; opt-in FREETOKEN_MTP_OFFLOAD_SLOTS>0 keeps
+        # MTP's 512 routed experts (1.59 GiB) in pinned host RAM with a dedicated small GPU cache.
         moe = layer_moe = draft.layers.op_list[0].experts
-        banks = build_expert_banks(moe.quant_method, 1, iter_mtp_expert_pieces(model_path), device=device, resident=True)
-        attach_resident_banks([layer_moe], banks)
+        mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
+        if mtp_offload_slots > 0:
+            from freetoken.moe.offload_cache import OffloadMoeCache
+            from freetoken.utils import init_logger
+
+            banks = build_expert_banks(
+                moe.quant_method, 1, iter_mtp_expert_pieces(model_path), device=device, resident=False
+            )
+            mtp_cache = OffloadMoeCache(
+                num_layers=1,
+                num_experts=moe.num_experts,
+                cache_size=mtp_offload_slots,
+                device=device,
+                quant_format=banks.quant_format,
+                layout=banks.layout,
+                prefill_overlap=False,
+                allow_sublayer=True,
+            )
+            mtp_cache.set_bank_sources(banks.sources)
+            layer_moe.offload_cache = mtp_cache
+            draft._mtp_offload_cache = mtp_cache
+            init_logger(__name__).info(
+                "mistral_large5 MTP draft experts offloaded to pinned host RAM (dedicated GPU cache=%d slots)",
+                mtp_offload_slots,
+            )
+        else:
+            banks = build_expert_banks(
+                moe.quant_method, 1, iter_mtp_expert_pieces(model_path), device=device, resident=True
+            )
+            attach_resident_banks([layer_moe], banks)
         # not the root: it reaches the target's embedding, which the target finalized already
         finalize_quant(draft.mtp_linear)
         finalize_quant(draft.layers)

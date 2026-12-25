@@ -181,6 +181,35 @@ class SpecRouteHooks(StripedDemandHooks):
                 logger.info("spec routes: resolved predictor %s -> %s", self.predictor_path, resolved)
                 self.predictor_path = resolved
             self._load_predictor(dev)
+        elif os.environ.get("FREETOKEN_SPEC_EMA_ONLY", "0") == "1":
+            self.evict = True
+            self.prefetch = False
+            decay = float(os.environ.get("FREETOKEN_SPEC_EMA_DECAY", "0.96"))
+            if not (math.isfinite(decay) and 0.0 <= decay < 1.0):
+                raise ValueError(f"FREETOKEN_SPEC_EMA_DECAY must be finite in [0, 1), got {decay}")
+            self.decay = decay
+            self.graph_after = os.environ.get("FREETOKEN_SPEC_AFTER_GRAPH", "1") == "1"
+            self.hybrid_3way = os.environ.get("FREETOKEN_SPEC_HYBRID_3WAY", "0") == "1"
+            self.hybrid_cpu_cap = int(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_CAP", "1"))
+            self.hybrid_cpu_thresh = float(os.environ.get("FREETOKEN_SPEC_HYBRID_CPU_THRESH", "0.30"))
+            self.auto_split = os.environ.get("FREETOKEN_SPEC_AUTO_SPLIT", "0") == "1"
+            self.learned = LearnedEvict(
+                keep=z(L, E, dtype=torch.float32),
+                valid=z(1, dtype=torch.int32),
+                target_of_layer=torch.arange(L, dtype=torch.int32, device=dev),
+                start_layer=0,
+                counters=z(3, dtype=torch.int64),
+                global_rule=os.environ.get("FREETOKEN_SPEC_EVICT_GLOBAL", "1") == "1",
+                admit_gate=os.environ.get("FREETOKEN_SPEC_ADMIT_GATE", "1") == "1",
+                admit_margin=float(os.environ.get("FREETOKEN_SPEC_ADMIT_MARGIN", "0.0")),
+                use_victim_queue=os.environ.get("FREETOKEN_SPEC_VICTIM_QUEUE", "1") == "1",
+            )
+            logger.info(
+                "spec routes: pure committed EMA eviction enabled (decay=%.3f, global_rule=%s, graph_after=%s)",
+                self.decay,
+                self.learned.global_rule,
+                self.graph_after,
+            )
 
     def _load_predictor(self, dev: torch.device) -> None:
         saved = torch.load(self.predictor_path, map_location="cpu", weights_only=True)
@@ -490,21 +519,21 @@ class SpecRouteHooks(StripedDemandHooks):
                 for i in range(self.num_layers)
             ]
             self._prefetch_layer_mask = torch.tensor(lmask, device=cache.device, dtype=torch.bool).view(self.num_layers, 1)
+        if self.learned is not None:
             cache.learned_evict = self.learned
-            if self.learned is not None:
-                self.learned.hybrid_3way = self.hybrid_3way
-                self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
-                self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
-                self.learned.active_rows = self.active_rows if self.conf_stop > 0.0 else None
-                self.learned.verify_rows = self.rows
-                self.learned.hybrid_cli_auto = getattr(engine.config, "moe_hybrid_max_fetch", 0) < 0
-                self.learned.bind_cache(cache)
-                if self.auto_split and self.hybrid_3way:
-                    from freetoken.moe.auto_split import calibrate_auto_split
+            self.learned.hybrid_3way = self.hybrid_3way
+            self.learned.hybrid_cpu_cap = self.hybrid_cpu_cap
+            self.learned.hybrid_cpu_thresh = self.hybrid_cpu_thresh
+            self.learned.active_rows = self.active_rows if self.conf_stop > 0.0 else None
+            self.learned.verify_rows = self.rows
+            self.learned.hybrid_cli_auto = getattr(engine.config, "moe_hybrid_max_fetch", 0) < 0
+            self.learned.bind_cache(cache)
+            if self.auto_split and self.hybrid_3way:
+                from freetoken.moe.auto_split import calibrate_auto_split
 
-                    self.learned.auto_split_tables = calibrate_auto_split(engine, cache, self)
-                else:
-                    self.learned.auto_split_tables = None
+                self.learned.auto_split_tables = calibrate_auto_split(engine, cache, self)
+            else:
+                self.learned.auto_split_tables = None
         if self.stage:
             self._bind_stage(cache)
         if self.record_dir is not None and self.rec is None:
@@ -599,9 +628,9 @@ class SpecRouteHooks(StripedDemandHooks):
                 self._reset_stage()
             if self.model is not None:
                 self.pdemand.reset()
-                if self.learned is not None:
-                    self.learned.valid.zero_()
-                    self.learned.counters.zero_()
+            if self.learned is not None:
+                self.learned.valid.zero_()
+                self.learned.counters.zero_()
         super().begin_request(uid)
 
     def before_verify(self, batch, proposer) -> None:
@@ -659,6 +688,14 @@ class SpecRouteHooks(StripedDemandHooks):
                 self._predict_in_graph(hidden, q, batch.input_ids[: self.rows])
             else:
                 self._predict(hidden, q, batch.input_ids[: self.rows])
+        elif self.learned is not None:
+            # Pure committed EMA eviction mode (zero model weights, monotonic [0, 1) keep score).
+            keep = self.ema / (1.0 + self.ema)
+            self.learned.keep.copy_(keep)
+            self.learned.valid.fill_(1)
+            if self.cache is not None and getattr(self.cache, "decode_target", None) == "hybrid":
+                self.learned.refresh_victims(self.cache)
+                self.cache.expert_recency.copy_((keep * 1_000_000.0).to(torch.int64))
 
     def _predict_in_graph(self, hidden: torch.Tensor, q: torch.Tensor, tokens: torch.Tensor) -> None:
         """``_predict`` as one graph launch. The graph reads fixed buffers, so the inputs are copied into them first."""

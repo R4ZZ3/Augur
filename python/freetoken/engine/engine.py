@@ -1925,14 +1925,18 @@ def _build_decode_hooks(config: EngineConfig) -> DecodeHooks | None:
             predictor = None
             if effective_profile != "default" and getattr(config, "decode_rows_per_req", 1) >= 2:
                 predictor = "auto"
-        if not config.moe_demand_copy_stripes and not record and not predictor:
+        ema_only = os.environ.get("FREETOKEN_SPEC_EMA_ONLY", "0") == "1"
+        log_stats = os.environ.get("FREETOKEN_SPEC_LOG_STATS", "0") == "1"
+        if predictor and ema_only:
+            raise ValueError("FREETOKEN_SPEC_EMA_ONLY=1 cannot be combined with an explicit spec predictor")
+        if not config.moe_demand_copy_stripes and not record and not predictor and not ema_only and not log_stats:
             return None
         from freetoken.moe.striped_demand import StripedDemandHooks
 
         model = config.model_config
         from freetoken.moe.position_counters import folder_from_env
 
-        if record or predictor:
+        if record or predictor or ema_only or log_stats:
             if config.decode_rows_per_req < 2:
                 raise ValueError("FREETOKEN_SPEC_RECORD_DIR and FREETOKEN_SPEC_PREDICTOR need speculative decoding")
             from freetoken.moe.spec_routes import SpecRouteHooks
@@ -1993,7 +1997,7 @@ def _decode_target(config: EngineConfig) -> str:
 # expert activations the CPU MoE executor supports (csrc ActKind)
 _CPU_MOE_ACTS = (
     "silu", "swish", "gelu", "gelu_tanh", "gelu_pytorch_tanh", "swigluoai",
-    "swiglu_clamp", "softcap_swiglu",
+    "swiglu_clamp", "softcap_swiglu", "clamped_relu2", "clamped_relu2_no_mul",
 )
 
 

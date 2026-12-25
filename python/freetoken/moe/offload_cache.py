@@ -180,6 +180,9 @@ class OffloadMoeCache:
     # The MoE layer of each prefill MoE call of one forward, when that is not 0..num_layers-1 once each (a looped
     # model runs some layers several times). The overlap prefill stages the next call's layer. None = ascending.
     layer_order: tuple[int, ...] | None = None
+    # Opt-in for sub-layer offloaded caches (e.g. dedicated MTP draft cache) that use chunked sparse prefill
+    # rather than whole-layer materialize_layer, so cache_size < num_experts is permitted.
+    allow_sublayer: bool = False
 
     def __post_init__(self) -> None:
         if self.layer_order is not None:
@@ -572,7 +575,7 @@ class OffloadMoeCache:
             for k in range(len(self.bank_schema))
         ]
         self._alloc_banks()
-        if not self._stage_fits(1):
+        if not self.allow_sublayer and not self._stage_fits(1):
             raise ValueError(f"MoE cache of {self.cache_size} slots cannot stage one whole layer of experts")
         if self.prefill_overlap and not self._stage_fits(2):
             logger.warning("Disabling MoE prefill overlap: the slot cache cannot hold two whole layers of experts")
@@ -685,7 +688,7 @@ class OffloadMoeCache:
         pre-teardown check, so an invalid target rejects with the old cache intact
         (no destructive free first).
         """
-        if cache_size < self.num_experts:
+        if not self.allow_sublayer and cache_size < self.num_experts:
             raise ValueError(f"cache_size {cache_size} < num_experts {self.num_experts}")
         # decode kernels see one pool's slots, so the cap applies per pool
         largest = cache_size if pool_sizes is None else max(pool_sizes)

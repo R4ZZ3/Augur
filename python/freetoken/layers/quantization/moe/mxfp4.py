@@ -120,14 +120,15 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
     """Mistral Large 5 latent experts: the ds_fp4 banks (e2m1 pairs + e8m0 scales, no bias)
     under the clamped relu^2 activation, so neither gated kernel can run them."""
     name = "crelu2"
-    cpu_format = None
+    cpu_format = "mxfp4_crelu2"
+    supports_inactive_slots = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         if cfg.activation != "clamped_relu2_no_mul":
             return f"crelu2 kernel only runs the clamped relu^2 experts (got {cfg.activation!r})"
         if cfg.interleaved or (cfg.alpha, cfg.beta) != (1.0, 0.0):
             return "crelu2 kernel has no gate, alpha or beta"
-        return self._common_reject(cfg, tp_ok=False, cpu_ok=False, plain_silu_only=False)
+        return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h = cfg.intermediate, cfg.hidden
