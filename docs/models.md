@@ -135,7 +135,7 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
 ## Notes
 
 - NemoChonk-Nano-95B-A7B-Preview is a Mistral native release: `params.json` (no HF
-  `config.json`), `consolidated.safetensors*` shards, and a `tekken.json` tokenizer — serving it
+  `config.json`), `consolidated.safetensors*` shards, and a `tekken.json` tokenizer; serving it
   needs `pip install 'mistral_common>=1.13'`. It ships MTP speculative decoding
   (`--speculative-algorithm mtp` reads the `mtp_*` weights) and MXFP4 experts; at 95 B the expert banks need
   host RAM, so serve it with `--moe-strategy offload --moe-cache-auto` (or leave `auto`).
