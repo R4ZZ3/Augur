@@ -1196,3 +1196,19 @@ def test_sep_v10_fut_only_checkpoint_forces_prefetch_and_stage_off(tmp_path, mon
         torch.zeros(4, dtype=torch.long),
     )
     assert int(hooks.learned.valid.item()) == 1
+
+
+def test_spec_route_hooks_begin_copy_returns_none_for_multi_pool_with_prefetch_events():
+    """Verify SpecRouteHooks.begin_copy returns None cleanly (not a broken closure) when
+    prefetch events are active and the cache has multiple pools."""
+    from types import SimpleNamespace
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    hooks = object.__new__(SpecRouteHooks)
+    hooks.stage = False
+    hooks.events = [object(), object()]
+    hooks.defer = False
+    hooks.lead = 1
+
+    multi_pool_cache = SimpleNamespace(pool_sizes=[256, 256])
+    assert hooks.begin_copy(multi_pool_cache, 0) is None

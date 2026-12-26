@@ -1180,10 +1180,14 @@ class SpecRouteHooks(StripedDemandHooks):
             return finish
         if self.events is None:
             return super().begin_copy(cache, layer_id)
+        if len(cache.pool_sizes) > 1:
+            return None
         main = torch.cuda.current_stream()
         if not self.defer:
             main.wait_event(self.events[layer_id])
         finish = super().begin_copy(cache, layer_id)
+        if finish is None:
+            return None
 
         def joined() -> None:
             finish()
