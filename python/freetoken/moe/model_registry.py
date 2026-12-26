@@ -712,6 +712,85 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         default_predictor_file="predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
         default_accept_head_file="",
     ),
+    "nemochonk-nano-95b": ModelSpec(
+        key="nemochonk-nano-95b",
+        hf_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        arch="mistral_large5 (95B / 7B active, 28 MoE layers x 512 experts = 14,336 experts, top_k=10, MXFP4 routed experts, GDP linear attention + DSA sparse MQA, bundled depth=3 MTP)",
+        weight_gb=58.9,
+        drafter="mtp (bundled 1.59 GiB depth=3 MXFP4 MTP head, k=3)",
+        tool_call_parser="mistral_large5",
+        default_env={
+            "FREETOKEN_PIN_BUDGET_GB": "47",
+            "FREETOKEN_SPARSE_PREFILL": "1",
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_HYBRID_3WAY": "0",
+            "FREETOKEN_HYBRID_FETCH": "recency",
+        },
+        default_cli_flags=(
+            "--text-model-only",
+            "--cache-type", "radix",
+            "--embed-weights", "host",
+            "--expert-load", "bounded",
+            "--pretouch-host-banks",
+            "--moe-strategy", "hybrid",
+            "--moe-hybrid-max-fetch", "3",
+            "--moe-demand-copy-stripes", "16",
+            "--max-prefill-length", "1024",
+            "--moe-cache-scope", "unified",
+            "--moe-cache-auto",
+            "--speculative-algorithm", "mtp",
+            "--speculative-num-steps", "3",
+            "--max-running-requests", "1",
+            "--cuda-graph-max-bs", "1",
+            "--tool-call-parser", "mistral_large5",
+            "--reasoning-parser", "mistral",
+        ),
+        policy_summary={
+            "eviction": "on (default_v2_d96_w512 native R=4 MTP global eviction; +51.52% vs LRU and +5.42% vs EMA(0.96) in GPU offload with 24/24 exact parity; zero-download FREETOKEN_SPEC_EMA_ONLY=1 EMA(0.96) also available for hybrid)",
+            "prefetch": "off",
+            "hybrid_cpu_moe": "on (AVX-512 mxfp4_crelu2 CPU MoE with max_fetch=3; ~22.9-23.0 tok/s on RTX 4080 16 GB)",
+            "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 + 1024-tok prefill chunking to avoid 16 GB WDDM paging)",
+        },
+        vram_tiers={
+            16: VramTierSpec(
+                16, 16384, 16384, 0.86,
+                extra_cli_flags=("--max-prefill-length", "1024", "--kv-reserve-tokens", "16384", "--mm-disable", "vision"),
+                note="RTX 4080 16 GB + 64 GB RAM (512 slots, ~14.6 GiB loaded / ~15.4 GiB peak): 22.9-23.0 tok/s AVX-512 hybrid (max_fetch=3); 11.06 tok/s GPU offload (+51.52% vs LRU, +5.42% vs EMA(0.96), 24/24 exact parity).",
+            ),
+            24: VramTierSpec(
+                24, 32768, 32768, 0.88,
+                extra_cli_flags=("--max-prefill-length", "1024", "--kv-reserve-tokens", "32768", "--mm-disable", "vision"),
+                note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM with ~2,500+ MXFP4 expert slots.",
+            ),
+            32: VramTierSpec(
+                32, 65536, 65536, 0.88,
+                extra_cli_flags=("--max-prefill-length", "1024", "--kv-reserve-tokens", "65536", "--mm-disable", "vision"),
+                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; 58.9 GiB MXFP4 weights still offload cleanly.",
+            ),
+        },
+        traces=(
+            TraceSpec(
+                name="routing",
+                status="ready",
+                env_flag="FREETOKEN_SPEC_RECORD_DIR=<dir>",
+                disk_cost="~3-6 MB / request (native R=4 MTP routing trace across 28 MoE layers x 512 experts)",
+                trains="Native R=4 FutureNet w=512 global eviction predictor (sep_v10)",
+                notes="Requires mistral_common>=1.13 for Tekken tokenizer.",
+            ),
+        ),
+        notes="Official Mistral NemoChonk-Nano-95B-A7B-Preview (MXFP4 routed experts + bundled depth=3 MTP). No separate --profile gnomon override (default_v2_d96 tied gnomon_v2_d97 at -0.13% on held-out Gnomon v0.6.22).",
+        predictor_hf_repo="RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor",
+        default_predictor_file="predictor_nemochonk_mxfp4_default_v2_d96_w512.pt",
+        default_accept_head_file="",
+        profile_predictors={},
+    ),
 }
 
 
@@ -761,6 +840,8 @@ def resolve_model_spec(
         return MODEL_SPECS["qwen36"]
     if mtype == "qwen4_exp":
         return _resolve_qwen4()
+    if mtype == "mistral_large5":
+        return MODEL_SPECS["nemochonk-nano-95b"]
 
     # 3. Path/ID heuristics strictly scoped to basename or HF cache models--* component.
     if "inkling" in name_part:
@@ -769,6 +850,8 @@ def resolve_model_spec(
         return MODEL_SPECS["qwen36"]
     if "qwen4" in name_part or name_part == "thinkingcap-nvfp4":
         return _resolve_qwen4()
+    if "nemochonk" in name_part or "mistral_large5" in name_part or "mistral-large-5" in name_part or "mistral-large5" in name_part:
+        return MODEL_SPECS["nemochonk-nano-95b"]
 
     valid = ", ".join(sorted(MODEL_SPECS))
     raise KeyError(f"Unknown model {model_key_or_id!r}. Supported models: {valid}")

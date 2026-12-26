@@ -160,6 +160,22 @@ MODEL_CATALOG: dict[str, ModelTierSpec] = {
         requires_draft=True,
         default_k=7,
     ),
+    "nemochonk-nano-95b": ModelTierSpec(
+        preset="nemochonk-nano-95b",
+        repo_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        display_name="NemoChonk-Nano-95B-A7B-Preview (MXFP4 + MTP)",
+        disk_gb=62.0,
+        min_vram_gib=15.0,
+        min_free_vram_gib=13.5,
+        fits_in_vram_gib=64.0,
+        min_compute=(8, 9),
+        est_banks_gib=44.6,
+        est_ple_gib=0.0,
+        is_qwen4=False,
+        is_fp8_qwen4=False,
+        requires_draft=False,
+        default_k=3,
+    ),
 }
 
 
@@ -327,6 +343,26 @@ def _mode_fits(hw: HardwareInfo, spec: ModelTierSpec, *, ple_backend: str) -> tu
     """
     if hw.ram_total_gib <= 0 or hw.ram_avail_gib <= 0:
         return False, None, "Host RAM could not be detected."
+    if spec.preset == "nemochonk-nano-95b":
+        # 44.6 GiB MXFP4 expert banks + host embed/buffers; requires >= 64 GB class host (>= 48 GiB live avail).
+        # Under WDDM, engine.py pins up to FREETOKEN_PIN_BUDGET_GB and OS-locks any remaining layers cleanly.
+        ram_need = 48.0
+        if hw.ram_avail_gib < ram_need:
+            return (
+                False,
+                None,
+                f"Available host RAM ({hw.ram_avail_gib:.1f} GiB) is below estimated {ram_need:.1f} GiB needed "
+                f"for {spec.display_name} (~{spec.est_banks_gib:.1f} GiB MXFP4 expert banks + host buffers).",
+            )
+        if not hw.is_wddm:
+            return True, None, None
+        if hw.platform_name == "Windows Native":
+            pin_gb = min(47, max(32, int(math.floor(min(hw.ram_total_gib * 0.74, hw.ram_avail_gib - 5.0)))))
+            return True, pin_gb, None
+        default_cap, override_cap = _host_pin_caps_gib(hw)
+        assert override_cap is not None
+        pin_gb = min(47, max(24, int(math.floor(override_cap))))
+        return True, pin_gb, None
     pin_need, ram_need = _mode_requirements_gib(spec, ple_backend=ple_backend)
     if hw.ram_avail_gib < ram_need:
         return (
@@ -522,6 +558,8 @@ def recommend_profile(
             recommended_env["FREETOKEN_PIN_BUDGET_GB"] = str(pin_gb)
         if ple_cache_mb > 0:
             recommended_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache_mb)
+        if spec.preset == "nemochonk-nano-95b":
+            recommended_env["FREETOKEN_SPARSE_PREFILL"] = "1"
 
     # Context sizing by VRAM tier
     if spec.is_qwen4:
@@ -532,6 +570,13 @@ def recommend_profile(
     elif spec.preset == "inkling2":
         if vram_gib >= 11.0:
             num_pages, max_seq_len = 65536, 65536
+        else:
+            num_pages, max_seq_len = 16384, 16384
+    elif spec.preset == "nemochonk-nano-95b":
+        if vram_gib >= 30.0:
+            num_pages, max_seq_len = 65536, 65536
+        elif vram_gib >= 22.0:
+            num_pages, max_seq_len = 32768, 32768
         else:
             num_pages, max_seq_len = 16384, 16384
     else:
@@ -594,6 +639,16 @@ def recommend_profile(
             "moe_cache_auto": True,
             "embed_weights": "host",
             "moe_demand_copy_stripes": 16,
+            **(
+                {
+                    "moe_strategy": "hybrid",
+                    "moe_hybrid_max_fetch": 3,
+                    "max_prefill_length": 1024,
+                    "mm_disable": "vision",
+                }
+                if spec.preset == "nemochonk-nano-95b"
+                else {}
+            ),
             "opt_in_auto_split_env": {
                 "FREETOKEN_SPEC_AUTO_SPLIT": "1",
                 "FREETOKEN_SPEC_MAX_FETCH": "16",

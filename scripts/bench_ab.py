@@ -53,6 +53,7 @@ OFF_TRACK1_ENV = {
     "FREETOKEN_SPEC_ACCEPT_HEAD": "",
     "FREETOKEN_SPEC_PREFETCH": "0",
     "FREETOKEN_SPEC_EVICT": "0",
+    "FREETOKEN_SPEC_EMA_ONLY": "0",
     "FREETOKEN_NVFP4_SKIP_INACTIVE": "0",
     "FREETOKEN_OVERLAP_RESIDENT": "0",
     "FREETOKEN_SPEC_ROW_WEIGHT": "0",
@@ -378,6 +379,46 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_FETCH_FRAC": "0.30",
             "FREETOKEN_DSPARK_PRUNE_VOCAB": "1",
             "FREETOKEN_DSPARK_MLP_FP8": "1",
+        }
+    elif args.preset == "nemochonk-nano-95b":
+        if args.pin_budget_gb is None:
+            common_env["FREETOKEN_PIN_BUDGET_GB"] = "47"
+        common_env["FREETOKEN_SPARSE_PREFILL"] = "1"
+        pages = args.num_pages or (65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22000 else 16384))
+        base_cmd = [
+            sys.executable, "-m", "freetoken.cli", "serve",
+            "--model", args.model,
+            "--host", "127.0.0.1", "--port", "{port}",
+            "--text-model-only", "--cache-type", "radix",
+            "--memory-ratio", f"{ratio:.2f}",
+            "--kv-reserve-tokens", str(pages),
+            "--max-prefill-length", "1024",
+            "--embed-weights", "host",
+            "--expert-load", "bounded", "--pretouch-host-banks",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "3",
+            "--moe-demand-copy-stripes", "16",
+            "--moe-cache-scope", "unified",
+            "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
+            "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
+            "--tool-call-parser", "mistral_large5", "--reasoning-parser", "mistral",
+        ]
+        default_nc_pred = reg.resolve_predictor_uri(
+            args.predictor,
+            model_hint=args.preset,
+            profile=effective_profile,
+        )
+        augur_env = {
+            "FREETOKEN_SPEC_PREDICTOR": default_nc_pred,
+            "FREETOKEN_SPEC_PREFETCH": "0",
+            "FREETOKEN_SPEC_EVICT": "1",
+            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
+            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
+            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
+            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
+            "FREETOKEN_SPEC_CONF_STOP": "0.0",
+            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
+            "FREETOKEN_HYBRID_3WAY": "0",
+            "FREETOKEN_HYBRID_FETCH": "recency",
         }
     else:  # qwen36
         if not args.draft:
@@ -746,7 +787,7 @@ def _redact_model_label(model_arg: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="One-command Augur lossless A/B benchmark (Plain LRU vs. Augur).")
-    ap.add_argument("--preset", choices=("qwen4", "qwen4-mtp", "qwen4-fp8", "qwen4-swift-fp8", "thinkingcap-nvfp4", "inkling2", "qwen36"), required=True)
+    ap.add_argument("--preset", choices=("qwen4", "qwen4-mtp", "qwen4-fp8", "qwen4-swift-fp8", "thinkingcap-nvfp4", "inkling2", "qwen36", "nemochonk-nano-95b"), required=True)
     ap.add_argument("--model", required=True, help="Local checkpoint path or Hugging Face repo ID")
     ap.add_argument("--draft", default=None, help="DFlash2 draft path/repo (required for qwen4 and qwen36)")
     ap.add_argument("--predictor", default="auto", help="Predictor checkpoint path or 'auto' (default: auto)")
