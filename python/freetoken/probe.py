@@ -659,10 +659,14 @@ def recommend_profile(
                 if spec.preset == "nemochonk-nano-95b"
                 else {}
             ),
-            "opt_in_auto_split_env": {
-                "FREETOKEN_SPEC_AUTO_SPLIT": "1",
-                "FREETOKEN_SPEC_MAX_FETCH": "16",
-            },
+            "opt_in_auto_split_env": (
+                None
+                if spec.preset == "nemochonk-nano-95b"
+                else {
+                    "FREETOKEN_SPEC_AUTO_SPLIT": "1",
+                    "FREETOKEN_SPEC_MAX_FETCH": "16",
+                }
+            ),
         },
         "bench_argv": bench_argv,
         "bench_command": (shlex.join(bench_argv) if bench_argv else None),
@@ -673,6 +677,8 @@ def recommend_profile(
 def _format_human(doc: dict[str, Any]) -> str:
     hw = doc["hardware"]
     s = doc["settings"]
+    cache_flag = "--moe-cache-auto" if s["moe_cache_auto"] else f"--moe-cache-size {s['moe_cache_size']}"
+    extra_flag = "  --disable-moe-prefill-overlap" if s.get("disable_moe_prefill_overlap") else ""
     lines = [
         f"Augur Hardware Probe & Auto-Configuration [status={doc['status']}]",
         f"  Platform:     {hw['platform_name']} (WDDM={hw['is_wddm']})",
@@ -683,7 +689,7 @@ def _format_human(doc: dict[str, Any]) -> str:
         f"  Free Disk:    {hw['disk_free_gib']:.1f} GiB",
         "",
         f"Selected Offload Tier: {doc['model_display']} (--preset {doc['recommended_preset']})",
-        f"  --memory-ratio {s['memory_ratio']}  --moe-cache-auto  --embed-weights host",
+        f"  --memory-ratio {s['memory_ratio']}  {cache_flag}  --embed-weights host{extra_flag}",
         f"  Context:      --num-pages {s['num_pages']} --max-seq-len-override {s['max_seq_len']}  (k={s['speculative_num_steps']})",
     ]
     if s.get("profile") and s["profile"] != "default":
@@ -699,7 +705,9 @@ def _format_human(doc: dict[str, Any]) -> str:
         lines.append(f"  Env:          {env_str}")
     if doc["bench_command"]:
         lines.append(f"  Benchmark:    {doc['bench_command']}")
-        lines.append("  Opt-in Adaptive PCIe/CPU Split: FREETOKEN_SPEC_AUTO_SPLIT=1 FREETOKEN_SPEC_MAX_FETCH=16")
+        if s.get("opt_in_auto_split_env"):
+            split_str = " ".join(f"{k}={v}" for k, v in s["opt_in_auto_split_env"].items())
+            lines.append(f"  Opt-in Adaptive PCIe/CPU Split: {split_str}")
     else:
         lines.append("  Benchmark:    (withheld; resolve warnings/requirements below first)")
     if doc["warnings"]:

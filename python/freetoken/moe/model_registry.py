@@ -746,7 +746,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--disable-moe-prefill-overlap",
             "--moe-strategy", "hybrid",
             "--moe-hybrid-max-fetch", "3",
-            "--moe-demand-copy-stripes", "16",
             "--max-prefill-length", "1024",
             "--moe-cache-scope", "unified",
             "--speculative-algorithm", "mtp",
@@ -765,17 +764,17 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         vram_tiers={
             16: VramTierSpec(
                 16, 16384, 16384, 0.86,
-                extra_cli_flags=("--moe-cache-size", "512", "--max-prefill-length", "1024", "--kv-reserve-tokens", "16384", "--max-seq-len-override", "16384"),
+                extra_cli_flags=("--moe-cache-size", "512", "--max-prefill-length", "1024", "--num-pages", "16384", "--max-seq-len-override", "16384"),
                 note="RTX 4080 16 GB + 64 GB RAM (fixed 512 slots with --disable-moe-prefill-overlap; 14,662 MiB loaded / 15,468 MiB 1 Hz peak in B1 hybrid): 22.9-23.0 tok/s AVX-512 hybrid (max_fetch=3); 11.06 tok/s GPU offload (+51.52% vs LRU, +5.42% vs EMA(0.96), 24/24 normalized parity).",
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,
-                extra_cli_flags=("--moe-cache-auto", "--max-prefill-length", "1024", "--kv-reserve-tokens", "32768", "--max-seq-len-override", "32768"),
+                extra_cli_flags=("--moe-cache-auto", "--max-prefill-length", "1024", "--num-pages", "32768", "--max-seq-len-override", "32768"),
                 note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM using --moe-cache-auto.",
             ),
             32: VramTierSpec(
                 32, 65536, 65536, 0.88,
-                extra_cli_flags=("--moe-cache-auto", "--max-prefill-length", "1024", "--kv-reserve-tokens", "65536", "--max-seq-len-override", "65536"),
+                extra_cli_flags=("--moe-cache-auto", "--max-prefill-length", "1024", "--num-pages", "65536", "--max-seq-len-override", "65536"),
                 note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; 58.9 GiB MXFP4 weights still offload cleanly with --moe-cache-auto.",
             ),
         },
