@@ -466,6 +466,7 @@ def test_profile_default_leaves_every_model_predictor_unchanged(monkeypatch):
         "qwen4-fp8": "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt",
         "qwen4-swift-fp8": "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt",
         "thinkingcap-nvfp4": "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
+        "nemochonk-nano-95b": "predictor_nemochonk_mxfp4_default_v2_d96_w512.pt",
     }
     assert set(MODEL_SPECS) == set(expected_defaults)
 
@@ -942,3 +943,242 @@ def test_bench_ab_plain_lru_baseline_isolated_under_inherited_gnomon_profile(mon
     hooks_fp8_b_def = _build_hooks_in_child_env(fp8_arm_b_def)
     assert isinstance(hooks_fp8_b_def, SpecRouteHooks)
     assert hooks_fp8_b_def.predictor_path.endswith("/predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt")
+
+
+def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
+    from types import SimpleNamespace
+    from freetoken.moe.model_registry import resolve_model_spec, resolve_predictor_uri
+
+    # Model registry resolution by key, HF ID, local dir basename, and runtime model_type
+    spec = resolve_model_spec("nemochonk-nano-95b")
+    assert spec.key == "nemochonk-nano-95b"
+    assert spec.hf_id == "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    assert spec.predictor_hf_repo == "RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor"
+    assert spec.default_predictor_file == "predictor_nemochonk_mxfp4_default_v2_d96_w512.pt"
+    assert resolve_model_spec("mistralai/NemoChonk-Nano-95B-A7B-Preview").key == "nemochonk-nano-95b"
+    assert resolve_model_spec(r"E:\nemochonk_nano_mxfp4").key == "nemochonk-nano-95b"
+    assert resolve_model_spec("custom_local_dir", model_type="mistral_large5").key == "nemochonk-nano-95b"
+
+    # --profile gnomon falls back cleanly to default_v2_d96 (no separate specialist override wired)
+    uri_def = resolve_predictor_uri("auto", model_hint="nemochonk-nano-95b", profile="default")
+    uri_gnm = resolve_predictor_uri("auto", model_hint="nemochonk-nano-95b", profile="gnomon")
+    assert uri_def == "hf://RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor/predictor_nemochonk_mxfp4_default_v2_d96_w512.pt"
+    assert uri_gnm == uri_def
+
+    # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 512 slots + --disable-moe-prefill-overlap
+    doc16 = recommend_profile(
+        _hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc16["status"] == "ok"
+    assert doc16["recommended_preset"] == "nemochonk-nano-95b"
+    assert doc16["settings"]["max_seq_len"] == 16384
+    assert doc16["settings"]["speculative_num_steps"] == 3
+    assert doc16["settings"]["moe_cache_auto"] is False
+    assert doc16["settings"]["moe_cache_size"] == 512
+    assert doc16["settings"]["disable_moe_prefill_overlap"] is True
+    assert doc16["settings"]["moe_strategy"] == "hybrid"
+    assert doc16["settings"]["moe_hybrid_max_fetch"] == 3
+    assert doc16["settings"]["max_prefill_length"] == 1024
+    assert doc16["settings"]["mm_disable"] == "vision"
+    assert doc16["settings"]["pin_budget_gb"] == 47
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPARSE_PREFILL"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_PREFETCH"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_STAGE"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_HYBRID_FETCH"] == "recency"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+    assert "--slots 512" in (doc16["bench_command"] or "")
+
+    # Hardware probe: 32 GB / 64 GB Linux -> 64k context, uncapped pin budget, auto MoE cache
+    doc32 = recommend_profile(
+        _hw(
+            platform_name="Linux",
+            is_wddm=False,
+            gpu_name="RTX 5090",
+            vram_gib=32.0,
+            compute_major=12,
+            compute_minor=0,
+            ram_total_gib=64.0,
+            ram_avail_gib=54.0,
+        ),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc32["status"] == "ok"
+    assert doc32["settings"]["max_seq_len"] == 65536
+    assert doc32["settings"]["pin_budget_gb"] is None
+    assert doc32["settings"]["moe_cache_auto"] is True
+    assert doc32["settings"]["moe_cache_size"] is None
+    assert "--slots" not in (doc32["bench_command"] or "")
+
+    # Hardware probe: 32 GB RAM rejected cleanly as insufficient
+    doc_low_ram = recommend_profile(
+        _hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=32.0, ram_avail_gib=28.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_low_ram["status"] == "insufficient"
+    assert doc_low_ram["bench_command"] is None
+
+    # Full probe -> bench_ab roundtrip and child-env isolation under hostile inherited overrides
+    import os
+    from freetoken.engine.engine import _build_decode_hooks
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    for k, v in {
+        "FREETOKEN_SPEC_EMA_ONLY": "1",
+        "FREETOKEN_SPEC_PREFETCH": "1",
+        "FREETOKEN_SPEC_STAGE": "1",
+        "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+        "FREETOKEN_SPEC_AUTO_SPLIT": "1",
+        "FREETOKEN_MTP_OFFLOAD_SLOTS": "64",
+        "FREETOKEN_HYBRID_FETCH": "freq",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    bench_ab = _load_bench_ab()
+    parsed16 = _parse_bench_argv(doc16["bench_argv"])
+    assert parsed16.slots == 512
+    base_cmd, common_env, augur_env = bench_ab.build_preset(parsed16, 16376)
+    assert "--disable-moe-prefill-overlap" in base_cmd
+    assert "--moe-hybrid-max-fetch" in base_cmd and "3" in base_cmd
+    assert "--max-prefill-length" in base_cmd and "1024" in base_cmd
+    assert "--kv-reserve-tokens" in base_cmd and "16384" in base_cmd
+    assert "--max-seq-len-override" in base_cmd and "16384" in base_cmd
+    assert "--tool-call-parser" in base_cmd and "mistral_large5" in base_cmd
+
+    # Verify explicit --num-pages / --max-seq-len / --slots overrides and tier slot defaults
+    custom_args = SimpleNamespace(
+        preset="nemochonk-nano-95b",
+        model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        draft=None,
+        predictor="auto",
+        profile=None,
+        slots=768,
+        auto_slots_b=False,
+        memory_ratio=None,
+        num_pages=20480,
+        max_seq_len=24576,
+        pin_budget_gb=None,
+        ple_backend=None,
+        ple_cache_mb=None,
+    )
+    custom_cmd, _, _ = bench_ab.build_preset(custom_args, 16376)
+    assert custom_cmd[custom_cmd.index("--kv-reserve-tokens") + 1] == "20480"
+    assert custom_cmd[custom_cmd.index("--max-seq-len-override") + 1] == "24576"
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 512
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 768, 16376) == 768
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 32768) == 0
+
+    # Verify actual child environments neutralize every hostile inherited env var on BOTH arms
+    arm_a_env = {**os.environ, **common_env, **bench_ab.OFF_TRACK1_ENV}
+    arm_b_env = {**os.environ, **common_env, **augur_env}
+    for env_dict in (arm_a_env, arm_b_env):
+        assert env_dict["FREETOKEN_SPEC_EMA_ONLY"] == "0"
+        assert env_dict["FREETOKEN_SPEC_PREFETCH"] == "0"
+        assert env_dict["FREETOKEN_SPEC_STAGE"] == "0"
+        assert env_dict["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
+        assert env_dict["FREETOKEN_HYBRID_FETCH"] == "recency"
+        assert env_dict["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
+        assert env_dict["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+    assert arm_b_env["FREETOKEN_SPEC_PREDICTOR"] == uri_def
+
+    def _build_nc_hooks(child_env: dict[str, str]):
+        with monkeypatch.context() as mp:
+            for k in (
+                "FREETOKEN_PROFILE",
+                "FREETOKEN_SPEC_PREDICTOR",
+                "FREETOKEN_SPEC_RECORD_DIR",
+                "FREETOKEN_SPEC_EMA_ONLY",
+            ):
+                if k in child_env:
+                    mp.setenv(k, child_env[k])
+                else:
+                    mp.delenv(k, raising=False)
+            cfg = SimpleNamespace(
+                expert_predictor=None,
+                spec_predictor=None,
+                profile=None,
+                moe_demand_copy_stripes=16,
+                decode_rows_per_req=4,
+                model_config=SimpleNamespace(num_moe_layers=28, num_experts=512, num_experts_per_tok=10),
+            )
+            return _build_decode_hooks(cfg)
+
+    assert not isinstance(_build_nc_hooks(arm_a_env), SpecRouteHooks)
+    hooks_b = _build_nc_hooks(arm_b_env)
+    assert isinstance(hooks_b, SpecRouteHooks)
+    assert hooks_b.predictor_path == uri_def
+
+
+def test_sep_v10_fut_only_checkpoint_forces_prefetch_and_stage_off(tmp_path, monkeypatch):
+    import torch
+    import freetoken.moe.spec_routes as sr_mod
+    from freetoken.moe.spec_routes import PER_STEP_INPUTS, SpecRouteHooks
+
+    monkeypatch.setattr(sr_mod, "StripedDemand", lambda *a, **kw: None)
+
+    # Build a minimal fut.*-only sep_v10 checkpoint (no now.* weights)
+    L, E, D, W = 2, 8, 16, 8
+    ckpt = {
+        "config": {
+            "arch": "sep_v10",
+            "layers": L,
+            "experts": E,
+            "top_k": 2,
+            "rows": 4,
+            "hidden_size": D,
+            "inputs": list(PER_STEP_INPUTS),
+            "ema_decay": 0.96,
+            "threshold": 0.5,
+            "max_per_layer": 2,
+        },
+        "state": {
+            "fut.norm.weight": torch.ones(D),
+            "fut.norm.bias": torch.zeros(D),
+            "fut.inp.weight": torch.zeros(W, D + 4),
+            "fut.inp.bias": torch.zeros(W),
+            "fut.mid.weight": torch.zeros(W, W),
+            "fut.mid.bias": torch.zeros(W),
+            "fut.pool.weight": torch.zeros(1, W + 4),
+            "fut.pool.bias": torch.zeros(1),
+            "fut.scale": torch.zeros(4, L, 1),
+            "fut.gate.weight": torch.zeros(4 * L, W),
+            "fut.gate.bias": torch.zeros(4 * L),
+            "fut.head.weight": torch.zeros(L * E, W),
+            "fut.head.bias": torch.zeros(L * E),
+        },
+    }
+    ckpt_path = tmp_path / "fut_only_sep_v10.pt"
+    torch.save(ckpt, ckpt_path)
+
+    # Bare launch: FREETOKEN_SPEC_PREFETCH unset (defaults to "1") and STAGE="1" must NOT crash!
+    monkeypatch.delenv("FREETOKEN_SPEC_PREFETCH", raising=False)
+    monkeypatch.setenv("FREETOKEN_SPEC_STAGE", "1")
+    monkeypatch.setenv("FREETOKEN_SPEC_EVICT", "1")
+    monkeypatch.setenv("FREETOKEN_SPEC_PREDICT_GRAPH", "0")
+    monkeypatch.setenv("FREETOKEN_SPEC_AFTER_GRAPH", "0")
+
+    hooks = SpecRouteHooks(
+        num_layers=L,
+        num_experts=E,
+        top_k=2,
+        rows=4,
+        stripes=0,
+        record_dir=None,
+        predictor_path=str(ckpt_path),
+    )
+    hooks._load_predictor(torch.device("cpu"))
+    assert hooks.prefetch is False
+    assert hooks.stage is False
+    assert hooks.learned is not None
+    # Verify _predict executes cleanly with now=None (no TypeError at prefetch/stage lines)
+    hooks.ema = torch.zeros(L, E)
+    hooks.last = torch.zeros(L, E)
+    hooks.anchor = torch.zeros(L, E)
+    hooks._predict(
+        torch.zeros(4, D),
+        torch.full((3, 2), 0.5),
+        torch.zeros(4, dtype=torch.long),
+    )
+    assert int(hooks.learned.valid.item()) == 1

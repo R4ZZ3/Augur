@@ -492,7 +492,7 @@ def gdn_state_replay(
     slot (-1 skips), token count. BV and num_warps match the verify launch so the state equals the verify's bit for bit.
     """
     stash_k, stash_v, stash_g, stash_beta = input_stash
-    L, slots, HV, K, V = state.shape
+    L, slots, HV, V, K = state.shape
     _, rows, steps, H, _ = stash_k.shape
     R = meta.shape[1]
     assert state.is_contiguous() and meta.dtype == torch.int32 and meta.is_contiguous()

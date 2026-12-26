@@ -87,7 +87,10 @@ def build_fla_metadata(batch: "Batch", device: torch.device, pool: LinearStatePo
     fresh = [gdn_slot(r) for r in reqs if r.cached_len == 0]
     fresh_host = torch.tensor(fresh, dtype=torch.int64, **pin) if fresh else None
 
-    track = _build_track_metadata(reqs, cu_host, device, pin, pool.conv_states.shape[-1])
+    nh = getattr(getattr(pool, "_group", None), "num_householder", 1)
+    track = _build_track_metadata(
+        reqs, cu_host, device, pin, pool.conv_states.shape[-1], num_householder=nh
+    )
 
     return FLAMetadata(
         cu_seqlens=cu_host.to(device, non_blocking=True),
@@ -100,7 +103,7 @@ def build_fla_metadata(batch: "Batch", device: torch.device, pool: LinearStatePo
     )
 
 
-def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
+def _build_track_metadata(reqs, cu_host, device, pin, km1: int, num_householder: int = 1):
     """Hybrid-radix (extra_buffer): for each request that crosses a ×CHUNK boundary this
     prefill forward, snapshot its GDN state at the deepest mid-chunk boundary into its current
     ping-pong slot. Returns the ``FLAMetadata`` track kwargs, all None when no request
@@ -115,7 +118,11 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
         f"conv history {km1} exceeds CHUNK_SIZE {CHUNK_SIZE}: the snapshot window "
         "would reach before this forward's first token"
     )
-    boh = prepare_chunk_offsets(cu_host, CHUNK_SIZE).tolist()
+    nh = int(num_householder)
+    assert nh >= 1
+    # chunk_gated_delta_rule runs on step-expanded cu_seqlens (cu_host * nh), so each
+    # CHUNK_SIZE-token boundary corresponds to `nh` FLA chunks (CHUNK_SIZE * nh steps).
+    boh_steps = prepare_chunk_offsets(cu_host * nh, CHUNK_SIZE).tolist()
     dst, src, h_row, conv_src, boundary_rows = [], [], [], [], []
     for i, r in enumerate(reqs):
         if r.mamba_ping_pong is None:
@@ -129,7 +136,7 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
         boundary = r.cached_len + c * CHUNK_SIZE
         dst.append(r.mamba_ping_pong[r.mamba_next_track_idx])
         src.append(gdn_slot(r))
-        h_row.append(boh[i] + c)
+        h_row.append(boh_steps[i] + c * nh)
         conv_src.append([off + c * CHUNK_SIZE - km1 + j for j in range(km1)])
         boundary_rows.append(off + c * CHUNK_SIZE)
         r.mamba_last_track_seqlen = boundary

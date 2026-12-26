@@ -259,6 +259,8 @@ def parse_args(
             return "deepseekv32"
         if "glm" in marker:
             return "glm47"
+        if "nemochonk" in marker or "mistral_large5" in marker or "mistral-large5" in marker or "mistrallarge5" in marker:
+            return "mistral_large5"
         if "mistral" in marker:
             return "mistral"
         return "llama3"
@@ -308,6 +310,10 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
+        # nemochonk only: plain "mistral" would flip M2/M3 users who currently
+        # get raw [THINK] tags onto tag-splitting without asking for it.
+        if "nemochonk" in marker or "mistral_large5" in marker or "mistral-large5" in marker or "mistrallarge5" in marker:
+            return "mistral"
         return None
 
     parser = argparse.ArgumentParser(prog=prog, description="FreeToken Server Arguments")
@@ -684,6 +690,7 @@ def parse_args(
             "qwen3_coder",
             "ricursive",
             "mistral",
+            "mistral_large5",
             "deepseekv32",
             "deepseekv41",
             "gemma4",
@@ -704,7 +711,7 @@ def parse_args(
         default="auto",
         choices=[
             "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
-            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
+            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2", "mistral",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "

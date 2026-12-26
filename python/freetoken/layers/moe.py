@@ -116,6 +116,7 @@ class MoELayer(BaseOP):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -213,6 +214,7 @@ class OffloadMoELayer(MoELayer):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
@@ -228,7 +230,7 @@ class OffloadMoELayer(MoELayer):
         if ctx.batch.is_prefill:
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
-            out = self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits)
+            out = self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits, observe_hidden)
         return self._maybe_all_reduce(out)
 
     def decode_forward(
@@ -271,6 +273,7 @@ class OffloadMoELayer(MoELayer):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """On-demand load: ``ensure_experts`` rewrites ``topk_ids`` into cache slot
         ids in place (loading missing experts), then the GEMM reads the full slot
@@ -290,7 +293,7 @@ class OffloadMoELayer(MoELayer):
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         hooks = cache.decode_hooks
         if hooks is not None:
-            hooks.observe(self.layer_id, hidden_states, router_logits, topk_ids)
+            hooks.observe(self.layer_id, observe_hidden if observe_hidden is not None else hidden_states, router_logits, topk_ids)
         if cache.decode_target == "hybrid":
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
         if _OVERLAP_RESIDENT:
@@ -334,7 +337,13 @@ class OffloadMoELayer(MoELayer):
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
         hooks = cache.decode_hooks
-        if hooks is not None and _OVERLAP_RESIDENT and _HYBRID_OVERLAP:
+        kernel = self.quant_method.kernel
+        _has_split = hasattr(kernel, "apply_split") or (
+            type(self.quant_method).__name__ == "Fp8BlockMoEMethod"
+            and type(kernel).__name__ == "TritonFp8BlockMoEKernel"
+            and not self.apply_router_weight_on_input
+        )
+        if hooks is not None and _OVERLAP_RESIDENT and _HYBRID_OVERLAP and _has_split:
             resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
             pending_pf = hooks.prefetch_pending(self.layer_id, topk_ids) if hasattr(hooks, "prefetch_pending") else None
             if pending_pf is not None:
@@ -427,6 +436,20 @@ class OffloadMoELayer(MoELayer):
             )
             cache.release_prefill_layer(self.layer_id, step)
             return out
+        # Token-sparse demand-copy prefill: when prefill_overlap is off, avoid copying all
+        # num_experts on short/medium prompts (or sub-layer offloaded caches like MTP).
+        sparse_env = os.environ.get("FREETOKEN_SPARSE_PREFILL", "1") != "0"
+        if cache.cache_size < self.num_experts:
+            return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
+        if (
+            sparse_env
+            and self.quant_method.kernel.name == "crelu2"
+            and self.layer_id not in cache._unpinned_layers
+            and hidden_states.shape[0] <= 256
+        ):
+            uniq_n = int(torch.unique(topk_ids).numel())
+            if uniq_n <= cache.cache_size and uniq_n <= int(self.num_experts * 0.85):
+                return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()
         out = self._expert_gemm(
@@ -441,6 +464,63 @@ class OffloadMoELayer(MoELayer):
         )
         cache.release_prefill_layer(self.layer_id, step)
         return out
+
+    def _prefill_sparse(
+        self,
+        cache: OffloadMoeCache,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Demand-copy only active unique experts during prefill (lossless for crelu2; also
+        supports sub-layer caches where cache_size < num_experts by chunking tokens safely).
+        Deduplicating via torch.unique keeps ensure_experts query length <= 512 (well under
+        Triton's 1M numel limit for the BLOCK_K x BLOCK_K dedup matrix)."""
+        T = hidden_states.shape[0]
+        prev_learned = cache.learned_evict
+        cache.learned_evict = None
+        max_q = min(cache.cache_size, 512)
+        try:
+            uniq, inv = torch.unique(topk_ids, return_inverse=True)
+            if int(uniq.numel()) <= max_q:
+                uniq_slots = uniq.to(torch.int32).unsqueeze(0).contiguous()
+                cache.ensure_experts(self.layer_id, uniq_slots)
+                cache.copy_missing()
+                ids_slot = uniq_slots[0][inv].contiguous()
+                return self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    ids_slot,
+                    views=cache.pool_bank_views(self.layer_id),
+                    n=None,
+                    alphas=cache.alphas_for_slots(self.layer_id),
+                    is_prefill=False,
+                )
+            chunk_t = max(1, max_q // self.top_k)
+            outs = []
+            for s in range(0, T, chunk_t):
+                e = min(T, s + chunk_t)
+                u_c, inv_c = torch.unique(topk_ids[s:e], return_inverse=True)
+                u_slots = u_c.to(torch.int32).unsqueeze(0).contiguous()
+                cache.ensure_experts(self.layer_id, u_slots)
+                cache.copy_missing()
+                ids_slot = u_slots[0][inv_c].contiguous()
+                outs.append(
+                    self._expert_gemm(
+                        cache,
+                        hidden_states[s:e],
+                        topk_weights[s:e],
+                        ids_slot,
+                        views=cache.pool_bank_views(self.layer_id),
+                        n=None,
+                        alphas=cache.alphas_for_slots(self.layer_id),
+                        is_prefill=False,
+                    )
+                )
+            return torch.cat(outs, dim=0)
+        finally:
+            cache.learned_evict = prev_learned
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache, step: int) -> tuple[torch.Tensor, ...]:
         """Double-buffer choreography for this layer's overlap prefill: kick off the

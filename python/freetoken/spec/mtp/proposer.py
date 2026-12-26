@@ -190,9 +190,24 @@ class MTPProposer(Proposer):
         draft_cls = self._draft_class(config)
         self.draft = draft_cls.load(with_resident_moe(config.model_config), target_model, path, self.device, config.dtype)
         # an offloaded or shared MoE layer here would read the target's experts as its own, silently
+        # (an opt-in self-contained draft offload cache with its own dedicated OffloadMoeCache is allowed)
         target_moe = {id(m) for m in iter_moe_layers(target_model)}
-        if any(isinstance(m, OffloadMoELayer) or id(m) in target_moe for m in iter_moe_layers(self.draft)):
-            raise RuntimeError(f"{draft_cls.__name__} must build its own MoE layers, resident on the GPU")
+        target_caches = {id(getattr(m, "offload_cache", None)) for m in iter_moe_layers(target_model) if getattr(m, "offload_cache", None) is not None}
+        for m in iter_moe_layers(self.draft):
+            if id(m) in target_moe:
+                raise RuntimeError(f"{draft_cls.__name__} must not share MoE layers with the target model")
+            if isinstance(m, OffloadMoELayer):
+                oc = getattr(m, "offload_cache", None)
+                if oc is None or id(oc) in target_caches:
+                    raise RuntimeError(f"{draft_cls.__name__} OffloadMoELayer must own a dedicated OffloadMoeCache")
+                max_bs = max(1, int(getattr(config, "max_running_req", 1)))
+                step_rows = max(1, int(getattr(config, "speculative_num_steps", 3)) + 1)
+                min_slots = max_bs * step_rows * int(m.top_k)
+                if oc.cache_size < min_slots:
+                    raise ValueError(
+                        f"{draft_cls.__name__} dedicated offload cache ({oc.cache_size} slots) is smaller than "
+                        f"max_running_req({max_bs}) * rows({step_rows}) * top_k({m.top_k}) = {min_slots}"
+                    )
         # hot_ids[i] is the target's token id of the draft head's row i
         self.lm_head, self.hot_ids = target_model.lm_head.kept_rows or (target_model.lm_head, None)
         self.mrope = config.model_config.model_is_mrope

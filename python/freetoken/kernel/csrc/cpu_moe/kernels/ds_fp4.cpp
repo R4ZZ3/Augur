@@ -260,10 +260,90 @@ class DsFp4Format final : public MoeFormat {
   AlignedVector<float> xe_, xo_, ge_, go_;
 };
 
+class Mxfp4Crelu2Format final : public MoeFormat {
+ public:
+  Mxfp4Crelu2Format(const MoeParams& p, const FormatArgs& a) : MoeFormat(p), dot_(select_dsdot()) {
+    gate_up_ = a.bank("gate_up");
+    gu_scale_ = a.bank("gate_up_scale");
+    down_ = a.bank("down");
+    dn_scale_ = a.bank("down_scale");
+    const size_t tokens = p.max_tokens, routes = (size_t)p.max_tokens * p.top_k;
+    xe_.resize(tokens * (p.H / 2));
+    xo_.resize(tokens * (p.H / 2));
+    ge_.resize(routes * (p.I / 2));
+    go_.resize(routes * (p.I / 2));
+    for (int i = 0; i < 16; ++i) e2m1_lut_[i] = kE2M1[i];
+    for (int i = 0; i < 256; ++i) e8m0_lut_[i] = std::ldexp(1.0f, std::min(i, 254) - 127);
+  }
+
+  std::string isa_name() const override { return tier_name(pick_isa()); }
+
+  void prep_input(int tok, const bf16_t* x) override {
+    deinterleave_bf16_f32(x, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H);
+  }
+
+  bool preps_inter() const override { return true; }
+
+  void prep_inter(int64_t r, bf16_t* g) override {
+    deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
+  }
+
+  void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float /*w_in*/,
+               bf16_t* g) const override {
+    const int H = p.H, I = p.I;
+    const uint8_t* gu_packed_l = static_cast<const uint8_t*>(tbl_at(gate_up_, layer));
+    const uint8_t* gu_scale_l = static_cast<const uint8_t*>(tbl_at(gu_scale_, layer));
+    const int Hh = H / 2, Hs = H / 32;
+    const float* xe = xe_.data() + (size_t)tok * (H / 2);
+    const float* xo = xo_.data() + (size_t)tok * (H / 2);
+    const uint8_t* gp = gu_packed_l + (size_t)e * I * Hh;
+    const uint8_t* gs = gu_scale_l + (size_t)e * I * Hs;
+    const float lim = p.swiglu_limit;
+    for (int i = i0; i < i1; ++i) {
+      // Match GPU _grouped_decode BF16 output followed by in-place clamp_(0, lim).square_()
+      float v = bf16_to_f32(f32_to_bf16(
+          dot_(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe, xo, H, e2m1_lut_, e8m0_lut_)));
+      if (v < 0.0f) v = 0.0f;
+      else if (lim > 0.0f && v > lim) v = lim;
+      g[i] = f32_to_bf16(v * v);
+    }
+  }
+
+  void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
+    const int H = p.H, I = p.I, Ih = I / 2, Is = I / 32;
+    const uint8_t* dn_packed_l = static_cast<const uint8_t*>(tbl_at(down_, layer));
+    const uint8_t* dn_scale_l = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
+    for (int h = h0; h < h1; ++h) {
+      for (int j = 0; j < n; ++j) {
+        const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
+        const uint8_t* dp = dn_packed_l + e * (size_t)H * Ih + (size_t)h * Ih;
+        const uint8_t* ds = dn_scale_l + e * (size_t)H * Is + (size_t)h * Is;
+        out[j * kRowBlock + h - h0] = dot_(dp, ds, ge_.data() + r * Ih, go_.data() + r * Ih, I, e2m1_lut_, e8m0_lut_);
+      }
+    }
+  }
+
+  bool rounds_routes() const override { return true; }
+
+ private:
+  dsdot_fn dot_;
+  const uint64_t* gate_up_ = nullptr;
+  const uint64_t* gu_scale_ = nullptr;
+  const uint64_t* down_ = nullptr;
+  const uint64_t* dn_scale_ = nullptr;
+  float e2m1_lut_[16];
+  float e8m0_lut_[256];
+  AlignedVector<float> xe_, xo_, ge_, go_;
+};
+
 }  // namespace
 
 std::unique_ptr<MoeFormat> make_ds_fp4_format(const MoeParams& p, const FormatArgs& a) {
   return std::make_unique<DsFp4Format>(p, a);
+}
+
+std::unique_ptr<MoeFormat> make_mxfp4_crelu2_format(const MoeParams& p, const FormatArgs& a) {
+  return std::make_unique<Mxfp4Crelu2Format>(p, a);
 }
 
 }  // namespace freetoken::cpu_moe

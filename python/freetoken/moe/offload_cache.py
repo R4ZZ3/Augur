@@ -84,6 +84,8 @@ _BANK_SCHEMAS: dict[str, tuple[str, ...]] = {
     # DeepSeek-V4 FP4: packed e2m1 codes + e8m0 per-32 block scales, no global scale
     # (4 banks). Read by DeepSeek-V4's own DS-FP4 grouped GEMV kernels via pool_bank_views().
     "ds_fp4": ("gate_up_packed", "gate_up_scale", "down_packed", "down_scale"),
+    # clamped-relu-squared latent experts (mistral_large5): the ds_fp4 banks, its own activation kernel
+    "mxfp4_crelu2": ("gate_up_packed", "gate_up_scale", "down_packed", "down_scale"),
     # OCP MXFP8: fp8-e4m3 weights gate_up [L*E, 2I, H] and down [L*E, H, I], e8m0 codes per 32 inputs of a row
     "mxfp8": ("gate_up", "gate_up_scale", "down", "down_scale"),
 }
@@ -103,6 +105,7 @@ _BANK_BYTES_PER_EXPERT = {
     "nvfp4": lambda H, I: 2 * I * (H // 2 + H // 16 + 4) + H * (I // 2 + I // 16 + 4),
     "mxfp4": lambda H, I: 2 * I * (H // 2 + H // 32 + 2) + H * (I // 2 + I // 32 + 2),
     "ds_fp4": lambda H, I: 2 * I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
+    "mxfp4_crelu2": lambda H, I: I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
     "mxfp8": lambda H, I: 2 * I * (H + H // 32) + H * (I + I // 32),
 }
 
@@ -177,6 +180,9 @@ class OffloadMoeCache:
     # The MoE layer of each prefill MoE call of one forward, when that is not 0..num_layers-1 once each (a looped
     # model runs some layers several times). The overlap prefill stages the next call's layer. None = ascending.
     layer_order: tuple[int, ...] | None = None
+    # Opt-in for sub-layer offloaded caches (e.g. dedicated MTP draft cache) that use chunked sparse prefill
+    # rather than whole-layer materialize_layer, so cache_size < num_experts is permitted.
+    allow_sublayer: bool = False
 
     def __post_init__(self) -> None:
         if self.layer_order is not None:
@@ -569,7 +575,7 @@ class OffloadMoeCache:
             for k in range(len(self.bank_schema))
         ]
         self._alloc_banks()
-        if not self._stage_fits(1):
+        if not self.allow_sublayer and not self._stage_fits(1):
             raise ValueError(f"MoE cache of {self.cache_size} slots cannot stage one whole layer of experts")
         if self.prefill_overlap and not self._stage_fits(2):
             logger.warning("Disabling MoE prefill overlap: the slot cache cannot hold two whole layers of experts")
@@ -682,7 +688,7 @@ class OffloadMoeCache:
         pre-teardown check, so an invalid target rejects with the old cache intact
         (no destructive free first).
         """
-        if cache_size < self.num_experts:
+        if not self.allow_sublayer and cache_size < self.num_experts:
             raise ValueError(f"cache_size {cache_size} < num_experts {self.num_experts}")
         # decode kernels see one pool's slots, so the cap applies per pool
         largest = cache_size if pool_sizes is None else max(pool_sizes)

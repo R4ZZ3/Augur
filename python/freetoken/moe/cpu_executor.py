@@ -74,6 +74,8 @@ _ACT_IDS = {
     "swigluoai": 3,
     "swiglu_clamp": 4,
     "softcap_swiglu": 5,
+    "clamped_relu2": 6,
+    "clamped_relu2_no_mul": 6,
 }
 
 
@@ -165,7 +167,7 @@ class CpuMoeExecutor:
                 _cpu_moe.set_ggml_cpu(variant.api)
         if activation not in _ACT_IDS:
             raise NotImplementedError(f"CPU MoE backend: unsupported activation {activation!r}")
-        if apply_router_weight_on_input and (output_only := {"mxfp4_triton", "ds_fp4"} & set(names)):
+        if apply_router_weight_on_input and (output_only := {"mxfp4_triton", "ds_fp4", "mxfp4_crelu2"} & set(names)):
             raise NotImplementedError(f"CPU MoE backend: {sorted(output_only)} experts apply the router weight on the output only")
         # ABI probe: a stale prebuilt _cpu_moe.so accepts newer act ids without
         # error and silently computes the wrong activation in the generic
@@ -260,6 +262,18 @@ class CpuMoeExecutor:
             "w": alloc_io(self.max_tokens, self.top_k, dtype=torch.float32),
             "y": alloc_io(self.max_tokens, self.H, dtype=torch.bfloat16),
         }
+        if activation not in _ACT_IDS:
+            raise ValueError(f"Unsupported CPU MoE activation {activation!r}")
+        if activation in ("clamped_relu2", "clamped_relu2_no_mul"):
+            bad = [n for n in names if n != "mxfp4_crelu2"]
+            if bad:
+                raise ValueError(
+                    f"CPU MoE activation {activation!r} is only supported with format 'mxfp4_crelu2' (got {bad})"
+                )
+        elif "mxfp4_crelu2" in names:
+            raise ValueError(
+                f"CPU MoE format 'mxfp4_crelu2' requires activation 'clamped_relu2_no_mul' (got {activation!r})"
+            )
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
@@ -468,6 +482,20 @@ class CpuMoeExecutor:
         options = dict(gu_scale_stride=int(gus[rep].stride(1)), dn_scale_stride=int(dns[rep].stride(1)))
         return banks, options, (H, I)
 
+    def _resolve_mxfp4_crelu2_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
+        """Mistral Large 5 latent clamped-relu^2 MXFP4 schema: [E, I, H//2] uint8 + [E, I, H//32] e8m0 (no gate branch)."""
+        gup, gus = banks["gate_up"], banks["gate_up_scale"]
+        dnp, dns = banks["down"], banks["down_scale"]
+        assert gup[rep].dtype == torch.uint8 and dnp[rep].dtype == torch.uint8, (gup[rep].dtype, dnp[rep].dtype)
+        assert gus[rep].element_size() == 1 and dns[rep].element_size() == 1, "block scales must be 1 byte"
+        I = int(gup[rep].shape[1])
+        H = int(gup[rep].shape[2] * 2)
+        assert H % 32 == 0 and I % 32 == 0, (H, I)
+        assert tuple(dnp[rep].shape[1:]) == (H, I // 2), (dnp[rep].shape, H, I)
+        assert tuple(gus[rep].shape[1:]) == (I, H // 32), (gus[rep].shape, I, H)
+        assert tuple(dns[rep].shape[1:]) == (H, I // 32), (dns[rep].shape, H, I)
+        return self._tables(gate_up=gup, down=dnp, gate_up_scale=gus, down_scale=dns), {}, (H, I)
+
     def _resolve_mxfp8_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
         """MXFP8 schema: row-major e4m3 + one e8m0 code per 32 elements of a row."""
         gu, gus = banks["gate_up"], banks["gate_up_scale"]
@@ -515,6 +543,9 @@ class CpuMoeExecutor:
 
         if fmt == "ds_fp4":
             return self._resolve_dsfp4_banks(banks, rep)
+
+        if fmt == "mxfp4_crelu2":
+            return self._resolve_mxfp4_crelu2_banks(banks, rep)
 
         if fmt == "fp8_block":
             return self._resolve_fp8_block_banks(banks, rep)
