@@ -140,9 +140,13 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   (`--speculative-algorithm mtp --speculative-num-steps 3` reads the `mtp_*` weights) and MXFP4
   experts (`58.9 GiB` total, `44.6 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
   experts, `top_k=10`). On 16 GB VRAM + 64 GB RAM consumer hosts (e.g. RTX 4080), serve with
-  `--text-model-only --embed-weights host --max-prefill-length 1024 --kv-reserve-tokens 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 3 --moe-demand-copy-stripes 16 --moe-cache-auto --speculative-algorithm mtp --speculative-num-steps 3`
-  plus `FREETOKEN_SPARSE_PREFILL=1` and `FREETOKEN_SPEC_PREDICTOR=auto` (or zero-download
-  `FREETOKEN_SPEC_EMA_ONLY=1 FREETOKEN_SPEC_EMA_DECAY=0.96` in hybrid mode).
+  `--text-model-only --embed-weights host --disable-moe-prefill-overlap --max-prefill-length 1024 --kv-reserve-tokens 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 3 --moe-demand-copy-stripes 16 --moe-cache-size 512 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
+  (use `--moe-cache-auto` on 24 GB+ VRAM tiers) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
+  Windows host), `FREETOKEN_SPARSE_PREFILL=1`, `FREETOKEN_SPEC_PREFETCH=0`,
+  `FREETOKEN_SPEC_STAGE=0`, `FREETOKEN_SPEC_HYBRID_3WAY=0`, `FREETOKEN_HYBRID_FETCH=recency`,
+  `FREETOKEN_SPEC_AUTO_SPLIT=0`, `FREETOKEN_MTP_OFFLOAD_SLOTS=0`, and
+  `FREETOKEN_SPEC_PREDICTOR=auto` (or zero-download `FREETOKEN_SPEC_EMA_ONLY=1 FREETOKEN_SPEC_EMA_DECAY=0.96`
+  in hybrid mode with `FREETOKEN_SPEC_PREDICTOR` unset).
   Official sampling: `temperature` 1.0 with `min_p` 0.005 (greedy `temperature` 0 also works).
 
 - A checkpoint that fails to load: from a source checkout, run `PYTHONPATH=python python scripts/checkpoint_diagnose/diagnose.py <checkpoint dir or HF repo id>`. It reads the headers, not the weights, says whether FreeToken or the checkpoint is at fault, and for a local checkpoint gives the commands that fix a non-standard one; see [its README](../scripts/checkpoint_diagnose/README.md). GGUF files are checked with [scripts/gguf_check](../scripts/gguf_check/README.md).

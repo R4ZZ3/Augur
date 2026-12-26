@@ -274,7 +274,15 @@ class SpecRouteHooks(StripedDemandHooks):
         self.decay = float(config["ema_decay"])
         self.threshold = float(os.environ.get("FREETOKEN_SPEC_PREFETCH_THRESHOLD", config["threshold"]))
         self.max_per_layer = int(os.environ.get("FREETOKEN_SPEC_PREFETCH_PER_LAYER", config["max_per_layer"]))
-        self.prefetch = os.environ.get("FREETOKEN_SPEC_PREFETCH", "1") == "1"
+        has_now_head = (self.model_arch != "sep_v10") or ("now.inp.weight" in self.model)
+        want_prefetch = os.environ.get("FREETOKEN_SPEC_PREFETCH", "1") == "1"
+        want_stage = os.environ.get("FREETOKEN_SPEC_STAGE", "0") == "1"
+        if not has_now_head and (want_prefetch or want_stage):
+            logger.info(
+                "spec routes: eviction-only sep_v10 checkpoint %s has no now.* head; forcing prefetch=False and stage=False",
+                self.predictor_path,
+            )
+        self.prefetch = want_prefetch and has_now_head
         self.evict = os.environ.get("FREETOKEN_SPEC_EVICT", "1") == "1"
         # Diagnosis switches. PROTECT=0: the victim rule may take a slot whose prefetch copy is in
         # flight (the defect of the first version). WAIT_ALL=1: a layer waits for all prefetch copies.
@@ -368,7 +376,7 @@ class SpecRouteHooks(StripedDemandHooks):
             self.early_num = z(L, 1, dtype=torch.int64)
             logger.info("spec routes: early prefetch %s (p >= %.2f, at most %d per step and %d per layer)",
                         early, self.early_threshold, self.early_budget, P)
-        if os.environ.get("FREETOKEN_SPEC_STAGE", "0") == "1":
+        if want_stage and has_now_head:
             self._reserve_stage(dev)
         # PREDICT_GRAPH=1 (default when not using oracle): the predictor of a verify step is one CUDA graph.
         # The token lines are read before the launch. The oracle reads host state per step.
@@ -900,13 +908,13 @@ class SpecRouteHooks(StripedDemandHooks):
                 self.learned.keep.copy_(keep)
                 # the victim kernel needs finite scores
                 self.learned.valid.copy_(torch.isfinite(keep).all().to(torch.int32).view(1))
-        if self.stage:
+        if self.stage and now is not None:
             if self.oracle_mode == "step":
                 known = self.finished < len(self.oracle) and self.rounds < self.oracle[self.finished].shape[0]
                 self.probs.copy_(self.oracle[self.finished][self.rounds].float() if known else torch.zeros_like(now))
             else:
                 self.probs.copy_(torch.sigmoid(now))
-        if not self.prefetch:
+        if not self.prefetch or now is None:
             return
         resident = self.cache.slot_for_id >= 0
         floor = math.log(self.threshold / (1 - self.threshold))

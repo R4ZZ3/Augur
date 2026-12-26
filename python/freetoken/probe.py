@@ -560,6 +560,12 @@ def recommend_profile(
             recommended_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache_mb)
         if spec.preset == "nemochonk-nano-95b":
             recommended_env["FREETOKEN_SPARSE_PREFILL"] = "1"
+            recommended_env["FREETOKEN_SPEC_PREFETCH"] = "0"
+            recommended_env["FREETOKEN_SPEC_STAGE"] = "0"
+            recommended_env["FREETOKEN_SPEC_HYBRID_3WAY"] = "0"
+            recommended_env["FREETOKEN_HYBRID_FETCH"] = "recency"
+            recommended_env["FREETOKEN_SPEC_AUTO_SPLIT"] = "0"
+            recommended_env["FREETOKEN_MTP_OFFLOAD_SLOTS"] = "0"
 
     # Context sizing by VRAM tier
     if spec.is_qwen4:
@@ -607,6 +613,8 @@ def recommend_profile(
                 bench_argv += ["--ple-backend", ple_est, "--ple-cache-mb", str(ple_cache_mb)]
             if pin_gb is not None:
                 bench_argv += ["--pin-budget-gb", str(pin_gb)]
+            if spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0:
+                bench_argv += ["--slots", "512"]
             if draft:
                 bench_argv += ["--draft", draft]
             env_profile = (os.environ.get("FREETOKEN_PROFILE") or "").strip().lower()
@@ -636,11 +644,13 @@ def recommend_profile(
             "num_pages": num_pages,
             "max_seq_len": max_seq_len,
             "speculative_num_steps": spec.default_k,
-            "moe_cache_auto": True,
+            "moe_cache_auto": not (spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0),
             "embed_weights": "host",
             "moe_demand_copy_stripes": 16,
             **(
                 {
+                    "moe_cache_size": (512 if vram_gib < 22.0 else None),
+                    "disable_moe_prefill_overlap": True,
                     "moe_strategy": "hybrid",
                     "moe_hybrid_max_fetch": 3,
                     "max_prefill_length": 1024,
