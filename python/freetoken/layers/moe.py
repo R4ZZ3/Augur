@@ -450,20 +450,43 @@ class OffloadMoELayer(MoELayer):
             uniq_n = int(torch.unique(topk_ids).numel())
             if uniq_n <= cache.cache_size and uniq_n <= int(self.num_experts * 0.85):
                 return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
-        cache.materialize_layer(self.layer_id)
-        cache.copy_missing()
-        out = self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.stage_views(self.layer_id, 0),
-            n=self.num_experts,
-            alphas=cache.alphas_for_layer(self.layer_id),
-            is_prefill=True,
-        )
-        cache.release_prefill_layer(self.layer_id, step)
-        return out
+        try:
+            cache.materialize_layer(self.layer_id)
+            cache.copy_missing()
+            out = self._expert_gemm(
+                cache,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                views=cache.stage_views(self.layer_id, 0),
+                n=self.num_experts,
+                alphas=cache.alphas_for_layer(self.layer_id),
+                is_prefill=True,
+            )
+            cache.release_prefill_layer(self.layer_id, step)
+            return out
+        finally:
+            self._invalidate_decode_scratch_slots(cache, cache.learned_evict)
+
+    def _invalidate_decode_scratch_slots(self, cache: OffloadMoeCache, learned) -> None:
+        """Clear any experts registered in non-evicting decode scratch slots [usable:]
+        so decode Pass 1 never reads a scratch slot while begin_copy overwrites it."""
+        if learned is None:
+            return
+        id_of_slot, usage = cache.pool_state(self.layer_id)
+        total_slots = int(id_of_slot.numel())
+        if learned._usable_slots is not None and learned._pool_of_layer is not None:
+            usable = int(learned._usable_slots[learned._pool_of_layer[self.layer_id]])
+        else:
+            sc = min(max(0, int(getattr(learned, "scratch_slots", 0))), max(0, total_slots - 16))
+            usable = total_slots - sc
+        if usable < total_slots:
+            scratch_owners = id_of_slot[usable:]
+            valid_m = scratch_owners >= 0
+            if bool(valid_m.any()):
+                cache.slot_for_id.view(-1).index_fill_(0, scratch_owners[valid_m].long(), -1)
+            scratch_owners.fill_(-1)
+            usage[usable:].zero_()
 
     def _prefill_sparse(
         self,
@@ -520,7 +543,10 @@ class OffloadMoELayer(MoELayer):
                 )
             return torch.cat(outs, dim=0)
         finally:
-            cache.learned_evict = prev_learned
+            try:
+                self._invalidate_decode_scratch_slots(cache, prev_learned)
+            finally:
+                cache.learned_evict = prev_learned
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache, step: int) -> tuple[torch.Tensor, ...]:
         """Double-buffer choreography for this layer's overlap prefill: kick off the
@@ -548,11 +574,18 @@ class OffloadMoELayer(MoELayer):
         never writes a slot that pass 1 reads.
         """
         method = self.quant_method
-        if hooks is None or type(method).__name__ != "Fp8BlockMoEMethod" \
-                or type(method.kernel).__name__ != "TritonFp8BlockMoEKernel" or self.apply_router_weight_on_input:
+        has_split = hasattr(method.kernel, "apply_split")
+        if hooks is None or (
+            not has_split
+            and (
+                type(method).__name__ != "Fp8BlockMoEMethod"
+                or type(method.kernel).__name__ != "TritonFp8BlockMoEKernel"
+                or self.apply_router_weight_on_input
+            )
+        ):
             # the one-pass FP8 decode (fused_experts_decode_fp8_block) also rejects router weights on the input
-            raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs FP8 block experts on the Triton kernel, router "
-                               "weights on the output and --moe-demand-copy-stripes")
+            raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs a split-capable MoE kernel (apply_split or FP8 block Triton) "
+                               "and --moe-demand-copy-stripes")
         resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
         # A hook may hold slots whose copy is still running (spec_routes, deferred prefetch): pass 2 serves those routes.
         pending = getattr(hooks, "prefetch_pending", None)
@@ -561,11 +594,28 @@ class OffloadMoELayer(MoELayer):
             resident = resident * ready
         cache.ensure_experts(self.layer_id, topk_ids)
         finish = hooks.begin_copy(cache, self.layer_id)
-        from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
-        from freetoken.layers.quantization.moe.base import limit_or_inf
+        if finish is None:
+            if not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            return self._expert_gemm(
+                cache,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
         from freetoken.moe.legacy_format import canonical_role
 
         t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+        if has_split:
+            view = ExpertView(t, None, cache.alphas_for_slots(self.layer_id))
+            return method.kernel.apply_split(self, hidden_states, topk_weights, topk_ids, view, resident, finish)
+        from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+        from freetoken.layers.quantization.moe.base import limit_or_inf
+
         return fused_experts_decode_fp8_blockscale_split(
             hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
             topk_weights, topk_ids, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
