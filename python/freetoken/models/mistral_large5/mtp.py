@@ -115,7 +115,15 @@ class MistralLarge5MTPDraft(BaseOP):
         # MTP's 512 routed experts (1.59 GiB) in pinned host RAM with a dedicated small GPU cache.
         moe = layer_moe = draft.layers.op_list[0].experts
         mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
+        if mtp_offload_slots < 0:
+            raise ValueError(f"FREETOKEN_MTP_OFFLOAD_SLOTS must be >= 0 (got {mtp_offload_slots})")
         if mtp_offload_slots > 0:
+            min_mtp_slots = int(moe.top_k) * 4
+            if mtp_offload_slots < min_mtp_slots:
+                raise ValueError(
+                    f"FREETOKEN_MTP_OFFLOAD_SLOTS={mtp_offload_slots} is smaller than minimum "
+                    f"{min_mtp_slots} (top_k={moe.top_k} x 4 simultaneous routes)"
+                )
             from freetoken.moe.offload_cache import OffloadMoeCache
             from freetoken.utils import init_logger
 

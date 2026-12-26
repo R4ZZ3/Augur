@@ -163,3 +163,64 @@ def test_mxfp4_crelu2_cpu_matches_gpu_and_reference(T: int):
     )
     torch.testing.assert_close(cpu_out, gpu_out, atol=2e-2, rtol=1e-2)
     torch.testing.assert_close(hybrid_out, gpu_out, atol=5e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for crelu2 sub-chunk check")
+def test_routed_experts_crelu2_subchunk_1025_matches_split_reference():
+    """Isolate 1024-token prefill sub-chunking (7674ace) on T=1025 vs direct unchunked halves."""
+    from freetoken.moe.fused_crelu2 import routed_experts_crelu2
+
+    torch.manual_seed(777)
+    E, H, I, K = 16, 768, 2048, 10
+    T = 1025
+    limit = 16.0
+    device = torch.device("cuda")
+    gu_p = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=device)
+    gu_s = torch.randint(118, 125, (E, I, H // 32), dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    dn_p = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device=device)
+    dn_s = torch.randint(114, 120, (E, H, I // 32), dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    x = (torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    ids = torch.stack([torch.randperm(E)[:K] for _ in range(T)]).to(torch.int32).to(device)
+    w = (torch.softmax(torch.randn(T, K), dim=-1) * 3.16).to(torch.float32).to(device)
+
+    full = routed_experts_crelu2(x, ids, w, gu_p, gu_s, dn_p, dn_s, limit=limit)
+    ref_a = routed_experts_crelu2(x[:1024], ids[:1024], w[:1024], gu_p, gu_s, dn_p, dn_s, limit=limit)
+    ref_b = routed_experts_crelu2(x[1024:], ids[1024:], w[1024:], gu_p, gu_s, dn_p, dn_s, limit=limit)
+    ref = torch.cat([ref_a, ref_b], dim=0)
+    assert torch.equal(full, ref), f"max_diff={(full.float() - ref.float()).abs().max().item()}"
+
+
+def test_cpu_executor_restricts_clamped_relu2_to_mxfp4_crelu2_format():
+    """Guard against clamped_relu2 (act_id=6) ever running on non-mxfp4_crelu2 banks."""
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    cache = OffloadMoeCache(
+        num_layers=1,
+        num_experts=4,
+        cache_size=4,
+        device=torch.device("cpu"),
+        quant_format="bf16",
+        decode_target="cpu",
+        prefill_overlap=False,
+    )
+    cache.cpu_layer_ids = frozenset({0})
+    cache.set_bank_sources(
+        {
+            "gate_up": [torch.zeros((4, 64, 32), dtype=torch.bfloat16)],
+            "down": [torch.zeros((4, 32, 32), dtype=torch.bfloat16)],
+        },
+        layer_residency=["pageable"],
+    )
+    with pytest.raises(ValueError, match="only supported with format 'mxfp4_crelu2'"):
+        CpuMoeExecutor(
+            cache,
+            top_k=2,
+            activation="clamped_relu2_no_mul",
+            apply_router_weight_on_input=False,
+            num_threads=1,
+            max_tokens=2,
+            device=torch.device("cpu"),
+            activation_dtype=torch.bfloat16,
+            graph_enabled=False,
+            swiglu_limit=16.0,
+        )

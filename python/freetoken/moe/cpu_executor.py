@@ -262,6 +262,18 @@ class CpuMoeExecutor:
             "w": alloc_io(self.max_tokens, self.top_k, dtype=torch.float32),
             "y": alloc_io(self.max_tokens, self.H, dtype=torch.bfloat16),
         }
+        if activation not in _ACT_IDS:
+            raise ValueError(f"Unsupported CPU MoE activation {activation!r}")
+        if activation in ("clamped_relu2", "clamped_relu2_no_mul"):
+            bad = [n for n in names if n != "mxfp4_crelu2"]
+            if bad:
+                raise ValueError(
+                    f"CPU MoE activation {activation!r} is only supported with format 'mxfp4_crelu2' (got {bad})"
+                )
+        elif "mxfp4_crelu2" in names:
+            raise ValueError(
+                f"CPU MoE format 'mxfp4_crelu2' requires activation 'clamped_relu2_no_mul' (got {activation!r})"
+            )
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
