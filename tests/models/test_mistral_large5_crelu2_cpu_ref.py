@@ -332,3 +332,204 @@ def test_prefill_sparse_invalidates_decode_scratch_slots():
     assert (usage[usable:] == 0).all()
     assert int(slot_for_id.max().item()) < usable
     assert (slot_for_id[0, 16:20] == -1).all()
+
+
+def test_prefill_sparse_restores_learned_evict_even_if_cleanup_raises():
+    """Verify cache.learned_evict is restored even if scratch-slot cleanup raises."""
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    sentinel = SimpleNamespace(_usable_slots=[16], _pool_of_layer=[0])
+
+    class _RaisingCache:
+        cache_size = 20
+        learned_evict = sentinel
+
+        def pool_state(self, lid):
+            raise RuntimeError("injected pool_state failure")
+
+        def ensure_experts(self, lid, uniq_slots):
+            uniq_slots.zero_()
+
+        def copy_missing(self):
+            pass
+
+        def pool_bank_views(self, lid):
+            return ()
+
+        def alphas_for_slots(self, lid):
+            return None
+
+    fake_cache = _RaisingCache()
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.top_k = 2
+    layer._expert_gemm = lambda *a, **kw: torch.zeros((4, 4))
+
+    with pytest.raises(RuntimeError, match="injected pool_state failure"):
+        layer._prefill_sparse(fake_cache, torch.zeros((4, 4)), torch.ones((4, 2)), torch.zeros((4, 2), dtype=torch.int32))
+    assert fake_cache.learned_evict is sentinel
+
+
+@pytest.mark.parametrize(
+    "num_tokens,sparse_env",
+    [
+        (300, "1"),  # final prefill chunk > 256 tokens forces dense materialize_layer
+        (16, "0"),   # FREETOKEN_SPARSE_PREFILL=0 forces dense materialize_layer
+    ],
+)
+def test_dense_prefill_invalidates_scratch_slots_preventing_tail_corruption(monkeypatch, num_tokens, sparse_env):
+    """Verify dense prefill clears [usable:] mappings so forced scratch reuse by an earlier layer
+    cannot silently corrupt a lookup of a former tail expert on the last layer."""
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    monkeypatch.setenv("FREETOKEN_SPARSE_PREFILL", sparse_env)
+    num_layers, num_experts, total_slots, usable = 2, 20, 20, 16
+    slot_for_id = torch.full((num_layers, num_experts), -1, dtype=torch.int32)
+    id_of_slot = torch.full((total_slots,), -1, dtype=torch.int32)
+    usage = torch.zeros((total_slots,), dtype=torch.int64)
+    # Distinct host weights per (layer, expert): layer 0 -> +100+e, layer 1 -> -100-e
+    host_weights = torch.zeros((num_layers, num_experts, 4), dtype=torch.float32)
+    for e in range(num_experts):
+        host_weights[0, e] = 100.0 + e
+        host_weights[1, e] = -(100.0 + e)
+    gpu_bank = torch.zeros((total_slots, 4), dtype=torch.float32)
+
+    class _DenseCache:
+        cache_size = total_slots
+        prefill_overlap = False
+        _unpinned_layers = frozenset()
+        learned_evict = SimpleNamespace(_usable_slots=[usable], _pool_of_layer=[0, 0])
+
+        def prefill_step(self, lid):
+            return lid
+
+        def pool_state(self, lid):
+            return id_of_slot, usage
+
+        def materialize_layer(self, lid):
+            # Mirror offload_kernels._materialize_layer_gpu registering all E slots [0..19]
+            base = lid * num_experts
+            for s in range(num_experts):
+                old = int(id_of_slot[s].item())
+                if old >= 0:
+                    slot_for_id.view(-1)[old] = -1
+                id_of_slot[s] = base + s
+                slot_for_id[lid, s] = s
+                usage[s] = 10
+            gpu_bank[:num_experts].copy_(host_weights[lid])
+
+        def copy_missing(self):
+            pass
+
+        def stage_views(self, lid, buf):
+            return (gpu_bank,)
+
+        def alphas_for_layer(self, lid):
+            return None
+
+        def release_prefill_layer(self, lid, step):
+            # Real release_prefill_layer does NOT clear [usable:] mappings for single-pool cache
+            pass
+
+    fake_cache = _DenseCache()
+    fake_cache.slot_for_id = slot_for_id
+
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 1
+    layer.num_experts = num_experts
+    layer.top_k = 2
+    layer.offload_cache = fake_cache
+    layer.quant_method = SimpleNamespace(kernel=SimpleNamespace(name="crelu2"))
+    layer._expert_gemm = lambda c, x, w, ids, **kw: gpu_bank[ids[:, 0].long()]
+
+    topk_ids = (torch.arange(num_tokens * 2, dtype=torch.int32) % num_experts).view(num_tokens, 2)
+    prefill_out = layer._prefill_routed(torch.zeros((num_tokens, 4)), torch.ones((num_tokens, 2)), topk_ids)
+    # During dense prefill itself, tail expert 16 was served accurately from stage_views
+    tail_rows = (topk_ids[:, 0] == 16).nonzero(as_tuple=True)[0]
+    if tail_rows.numel() > 0:
+        assert torch.allclose(prefill_out[tail_rows[0]], host_weights[1, 16])
+
+    # After dense prefill exits, tail scratch slots [16..19] MUST be invalidated while [0..15] stay intact
+    assert (id_of_slot[usable:] == -1).all()
+    assert (usage[usable:] == 0).all()
+    assert (slot_for_id[1, usable:] == -1).all()
+    assert torch.equal(slot_for_id[1, :usable], torch.arange(usable, dtype=torch.int32))
+
+    # Simulate Layer 0 overwriting scratch slot 16 with Layer 0 expert 3 (non-evicting scratch reuse)
+    gpu_bank[usable].copy_(host_weights[0, 3])
+
+    # Now simulate decode lookup on Layer 1 for former tail expert 16:
+    # Because slot_for_id[1, 16] == -1, decode MUST treat it as a miss (not read Layer 0's slot 16!)
+    tail_eid = 16
+    mapped_slot = int(slot_for_id[1, tail_eid].item())
+    assert mapped_slot == -1
+    # Serve the miss from Layer 1 host bank (via scratch/CPU lane) and verify exact output
+    decoded_out = gpu_bank[mapped_slot] if mapped_slot >= 0 else host_weights[1, tail_eid]
+    assert torch.allclose(decoded_out, host_weights[1, tail_eid])
+    assert not torch.allclose(decoded_out, host_weights[0, 3])
+
+
+def test_decode_overlap_handles_none_begin_copy_without_double_ensure():
+    """Verify _decode_overlap falls back cleanly to synchronous copy + _expert_gemm when
+    hooks.begin_copy returns None (multi-pool StripedDemandHooks), calling ensure_experts once."""
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    calls = {"ensure": 0, "copy_missing_hook": 0, "copy_missing_cache": 0, "apply_split": 0, "gemm": 0}
+    expected = torch.full((2, 4), 42.0)
+
+    class _Kernel:
+        def apply_split(self, *a, **kw):
+            calls["apply_split"] += 1
+            raise AssertionError("apply_split must not be called when begin_copy returns None")
+
+    class _Hooks:
+        def begin_copy(self, cache, lid):
+            return None
+
+        def copy_missing(self, cache, lid):
+            calls["copy_missing_hook"] += 1
+            return False
+
+    class _Cache:
+        slot_for_id = torch.full((1, 8), -1, dtype=torch.int32)
+        bank_schema = ("gate_up",)
+
+        def ensure_experts(self, lid, ids):
+            calls["ensure"] += 1
+
+        def copy_missing(self):
+            calls["copy_missing_cache"] += 1
+
+        def pool_bank_views(self, lid):
+            return (torch.zeros((4, 4)),)
+
+        def alphas_for_slots(self, lid):
+            return None
+
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.apply_router_weight_on_input = False
+    layer.quant_method = SimpleNamespace(kernel=_Kernel())
+
+    def _gemm(*a, **kw):
+        calls["gemm"] += 1
+        return expected
+
+    layer._expert_gemm = _gemm
+
+    out = layer._decode_overlap(
+        _Cache(),
+        _Hooks(),
+        torch.zeros((2, 4)),
+        torch.ones((2, 2)),
+        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+    )
+    assert torch.equal(out, expected)
+    assert calls["ensure"] == 1
+    assert calls["apply_split"] == 0
+    assert calls["copy_missing_hook"] == 1
+    assert calls["copy_missing_cache"] == 1
+    assert calls["gemm"] == 1
