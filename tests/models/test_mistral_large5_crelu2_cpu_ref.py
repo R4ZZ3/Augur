@@ -233,3 +233,102 @@ def test_mtp_offload_slots_rejects_undersized_bs_gt_1():
     assert min_slots == 80
     # Verify single-batch floor matches mtp.py (40 slots for top_k=10, R=4)
     assert 1 * (k + 1) * top_k == 40
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton crelu2 split test")
+def test_crelu2_split_bit_exact_with_inactive_routes():
+    """Verify routed_experts_crelu2_split is bit-exact vs routed_experts_crelu2 and calls join() before Pass 2."""
+    from freetoken.moe.fused_crelu2 import routed_experts_crelu2, routed_experts_crelu2_split
+
+    torch.manual_seed(909)
+    E, H, I, K, T = 16, 768, 2048, 10, 4
+    limit = 16.0
+    device = torch.device("cuda")
+    gu_p = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=device)
+    gu_s = torch.randint(118, 125, (E, I, H // 32), dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    dn_p = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device=device)
+    dn_s = torch.randint(114, 120, (E, H, I // 32), dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    x = (torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    ids = torch.stack([torch.randperm(E)[:K] for _ in range(T)]).to(torch.int32).to(device)
+    # Residency is per-slot (slots < E // 2 are resident; slots >= E // 2 are fetched or CPU-offloaded -1)
+    resident = (ids.reshape(-1) < E // 2).to(torch.int32)
+    cpu_mask = (resident.view(T, K) == 0) & (torch.rand(T, K, device=device) < 0.5)
+    ids = torch.where(cpu_mask, ids.new_full((), -1), ids)
+    w = (torch.softmax(torch.randn(T, K), dim=-1) * 3.16).to(torch.float32).to(device)
+    w = torch.where(cpu_mask, w.new_zeros(()), w)
+
+    # Corrupt non-resident bank slots before join(), then restore inside join() to prove Pass 1 never reads them!
+    nonres_slots = sorted({int(s) for s, r in zip(ids.reshape(-1).tolist(), resident.tolist()) if r == 0 and s >= 0})
+    saved_gu = {s: gu_p[s].clone() for s in nonres_slots}
+    saved_dn = {s: dn_p[s].clone() for s in nonres_slots}
+    ref = routed_experts_crelu2(x, ids, w, gu_p, gu_s, dn_p, dn_s, limit=limit)
+    for s in nonres_slots:
+        gu_p[s].zero_()
+        dn_p[s].zero_()
+
+    joined = [0]
+
+    def _join():
+        joined[0] += 1
+        for s in nonres_slots:
+            gu_p[s].copy_(saved_gu[s])
+            dn_p[s].copy_(saved_dn[s])
+
+    split_out = routed_experts_crelu2_split(x, ids, w, gu_p, gu_s, dn_p, dn_s, limit, resident, _join)
+    assert joined[0] == 1
+    assert torch.equal(split_out, ref), f"max_diff={(split_out.float() - ref.float()).abs().max().item()}"
+
+
+def test_prefill_sparse_invalidates_decode_scratch_slots():
+    """Verify _prefill_sparse clears any experts placed in [usable:] scratch slots."""
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    # Minimal mock cache with 20 total slots and 4 decode scratch slots (usable=16)
+    total_slots, usable = 20, 16
+    slot_for_id = torch.full((1, 32), -1, dtype=torch.int32)
+    id_of_slot = torch.full((total_slots,), -1, dtype=torch.int32)
+    usage = torch.zeros((total_slots,), dtype=torch.int64)
+
+    class _FakeCache:
+        cache_size = total_slots
+        learned_evict = SimpleNamespace(_usable_slots=[usable], _pool_of_layer=[0])
+
+        def pool_state(self, lid):
+            return id_of_slot, usage
+
+        def ensure_experts(self, lid, uniq_slots):
+            # Simulate lru_ensure filling all 20 slots [0..19], including scratch [16..19]
+            for i in range(int(uniq_slots.numel())):
+                eid = int(uniq_slots[0, i].item())
+                slot_for_id[0, eid] = i
+                id_of_slot[i] = eid
+                usage[i] = 1
+                uniq_slots[0, i] = i
+
+        def copy_missing(self):
+            pass
+
+        def pool_bank_views(self, lid):
+            return ()
+
+        def alphas_for_slots(self, lid):
+            return None
+
+    fake_cache = _FakeCache()
+    fake_cache.slot_for_id = slot_for_id
+
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.top_k = 2
+    layer._expert_gemm = lambda *a, **kw: torch.zeros((10, 4))
+
+    ids = torch.arange(20, dtype=torch.int32).view(10, 2)
+    out = layer._prefill_sparse(fake_cache, torch.zeros((10, 4)), torch.ones((10, 2)), ids)
+    assert out.shape == (10, 4)
+    assert fake_cache.learned_evict is not None
+    # Scratch slots [16..19] MUST be cleared in both id_of_slot and slot_for_id!
+    assert (id_of_slot[usable:] == -1).all()
+    assert (usage[usable:] == 0).all()
+    assert int(slot_for_id.max().item()) < usable
+    assert (slot_for_id[0, 16:20] == -1).all()

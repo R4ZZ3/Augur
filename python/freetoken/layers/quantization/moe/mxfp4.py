@@ -155,6 +155,15 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
             limit_or_inf(layer),
         )
 
+    def apply_split(self, layer, x, topk_weights, topk_ids, view: ExpertView, resident: torch.Tensor, join):
+        from freetoken.moe.fused_crelu2 import routed_experts_crelu2_split
+        t = view.tensors
+        return routed_experts_crelu2_split(
+            x, topk_ids, topk_weights,
+            t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+            limit_or_inf(layer), resident, join,
+        )
+
 
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
 class Mxfp4MoEMethod(MoEMethod):

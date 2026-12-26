@@ -520,6 +520,23 @@ class OffloadMoELayer(MoELayer):
                 )
             return torch.cat(outs, dim=0)
         finally:
+            if prev_learned is not None:
+                id_of_slot, usage = cache.pool_state(self.layer_id)
+                total_slots = int(id_of_slot.numel())
+                if prev_learned._usable_slots is not None and prev_learned._pool_of_layer is not None:
+                    usable = int(prev_learned._usable_slots[prev_learned._pool_of_layer[self.layer_id]])
+                else:
+                    sc = min(max(0, int(getattr(prev_learned, "scratch_slots", 0))), max(0, total_slots - 16))
+                    usable = total_slots - sc
+                if usable < total_slots:
+                    # Invalidate any expert placed into non-evicting decode scratch slots [usable:]
+                    # so decode Pass 1 never reads a scratch slot while begin_copy overwrites it.
+                    scratch_owners = id_of_slot[usable:]
+                    valid_m = scratch_owners >= 0
+                    if bool(valid_m.any()):
+                        cache.slot_for_id.view(-1).index_fill_(0, scratch_owners[valid_m].long(), -1)
+                    scratch_owners.fill_(-1)
+                    usage[usable:].zero_()
             cache.learned_evict = prev_learned
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache, step: int) -> tuple[torch.Tensor, ...]:
@@ -548,11 +565,18 @@ class OffloadMoELayer(MoELayer):
         never writes a slot that pass 1 reads.
         """
         method = self.quant_method
-        if hooks is None or type(method).__name__ != "Fp8BlockMoEMethod" \
-                or type(method.kernel).__name__ != "TritonFp8BlockMoEKernel" or self.apply_router_weight_on_input:
+        has_split = hasattr(method.kernel, "apply_split")
+        if hooks is None or (
+            not has_split
+            and (
+                type(method).__name__ != "Fp8BlockMoEMethod"
+                or type(method.kernel).__name__ != "TritonFp8BlockMoEKernel"
+                or self.apply_router_weight_on_input
+            )
+        ):
             # the one-pass FP8 decode (fused_experts_decode_fp8_block) also rejects router weights on the input
-            raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs FP8 block experts on the Triton kernel, router "
-                               "weights on the output and --moe-demand-copy-stripes")
+            raise RuntimeError("FREETOKEN_OVERLAP_RESIDENT needs a split-capable MoE kernel (apply_split or FP8 block Triton) "
+                               "and --moe-demand-copy-stripes")
         resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
         # A hook may hold slots whose copy is still running (spec_routes, deferred prefetch): pass 2 serves those routes.
         pending = getattr(hooks, "prefetch_pending", None)
@@ -561,11 +585,15 @@ class OffloadMoELayer(MoELayer):
             resident = resident * ready
         cache.ensure_experts(self.layer_id, topk_ids)
         finish = hooks.begin_copy(cache, self.layer_id)
-        from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
-        from freetoken.layers.quantization.moe.base import limit_or_inf
         from freetoken.moe.legacy_format import canonical_role
 
         t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+        if has_split:
+            view = ExpertView(t, None, cache.alphas_for_slots(self.layer_id))
+            return method.kernel.apply_split(self, hidden_states, topk_weights, topk_ids, view, resident, finish)
+        from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+        from freetoken.layers.quantization.moe.base import limit_or_inf
+
         return fused_experts_decode_fp8_blockscale_split(
             hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
             topk_weights, topk_ids, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
