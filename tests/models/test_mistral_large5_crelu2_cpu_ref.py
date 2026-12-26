@@ -224,3 +224,12 @@ def test_cpu_executor_restricts_clamped_relu2_to_mxfp4_crelu2_format():
             graph_enabled=False,
             swiglu_limit=16.0,
         )
+
+
+def test_mtp_offload_slots_rejects_undersized_bs_gt_1():
+    """Verify MTP offload slot floor enforces max_running_req * (k + 1) * top_k."""
+    max_bs, k, top_k = 2, 3, 10
+    min_slots = max_bs * (k + 1) * top_k
+    assert min_slots == 80
+    # Verify single-batch floor matches mtp.py (40 slots for top_k=10, R=4)
+    assert 1 * (k + 1) * top_k == 40

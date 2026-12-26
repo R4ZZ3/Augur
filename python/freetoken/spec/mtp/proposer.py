@@ -200,6 +200,14 @@ class MTPProposer(Proposer):
                 oc = getattr(m, "offload_cache", None)
                 if oc is None or id(oc) in target_caches:
                     raise RuntimeError(f"{draft_cls.__name__} OffloadMoELayer must own a dedicated OffloadMoeCache")
+                max_bs = max(1, int(getattr(config, "max_running_req", 1)))
+                step_rows = max(1, int(getattr(config, "speculative_num_steps", 3)) + 1)
+                min_slots = max_bs * step_rows * int(m.top_k)
+                if oc.cache_size < min_slots:
+                    raise ValueError(
+                        f"{draft_cls.__name__} dedicated offload cache ({oc.cache_size} slots) is smaller than "
+                        f"max_running_req({max_bs}) * rows({step_rows}) * top_k({m.top_k}) = {min_slots}"
+                    )
         # hot_ids[i] is the target's token id of the draft head's row i
         self.lm_head, self.hot_ids = target_model.lm_head.kept_rows or (target_model.lm_head, None)
         self.mrope = config.model_config.model_is_mrope
