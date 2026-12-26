@@ -395,23 +395,22 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
             "FREETOKEN_SPEC_HYBRID_3WAY": "0",
         })
-        default_kv = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22000 else 16384)
-        kv_reserve = args.num_pages or default_kv
-        max_seq = args.max_seq_len or kv_reserve
+        default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22000 else 16384)
+        num_pages = args.num_pages or default_pages
+        max_seq = args.max_seq_len or num_pages
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
             "--host", "127.0.0.1", "--port", "{port}",
             "--text-model-only", "--cache-type", "radix",
             "--memory-ratio", f"{ratio:.2f}",
-            "--kv-reserve-tokens", str(kv_reserve),
+            "--num-pages", str(num_pages),
             "--max-seq-len-override", str(max_seq),
             "--max-prefill-length", "1024",
             "--embed-weights", "host",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--disable-moe-prefill-overlap",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "3",
-            "--moe-demand-copy-stripes", "16",
             "--moe-cache-scope", "unified",
             "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",

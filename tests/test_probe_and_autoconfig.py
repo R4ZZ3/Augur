@@ -989,7 +989,15 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["recommended_env"]["FREETOKEN_HYBRID_FETCH"] == "recency"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+    assert doc16["settings"]["opt_in_auto_split_env"] is None
     assert "--slots 512" in (doc16["bench_command"] or "")
+
+    from freetoken.probe import _format_human
+    human16 = _format_human(doc16)
+    assert "--moe-cache-size 512" in human16
+    assert "--disable-moe-prefill-overlap" in human16
+    assert "--moe-cache-auto" not in human16
+    assert "Adaptive PCIe/CPU Split" not in human16
 
     # Hardware probe: 32 GB / 64 GB Linux -> 64k context, uncapped pin budget, auto MoE cache
     doc32 = recommend_profile(
@@ -1010,7 +1018,12 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc32["settings"]["pin_budget_gb"] is None
     assert doc32["settings"]["moe_cache_auto"] is True
     assert doc32["settings"]["moe_cache_size"] is None
+    assert doc32["settings"]["opt_in_auto_split_env"] is None
     assert "--slots" not in (doc32["bench_command"] or "")
+    human32 = _format_human(doc32)
+    assert "--moe-cache-auto" in human32
+    assert "--disable-moe-prefill-overlap" in human32
+    assert "Adaptive PCIe/CPU Split" not in human32
 
     # Hardware probe: 32 GB RAM rejected cleanly as insufficient
     doc_low_ram = recommend_profile(
@@ -1041,10 +1054,11 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert parsed16.slots == 512
     base_cmd, common_env, augur_env = bench_ab.build_preset(parsed16, 16376)
     assert "--disable-moe-prefill-overlap" in base_cmd
+    assert "--moe-demand-copy-stripes" not in base_cmd
     assert "--moe-hybrid-max-fetch" in base_cmd and "3" in base_cmd
     assert "--max-prefill-length" in base_cmd and "1024" in base_cmd
-    assert "--kv-reserve-tokens" in base_cmd and "16384" in base_cmd
-    assert "--max-seq-len-override" in base_cmd and "16384" in base_cmd
+    assert "--num-pages" in base_cmd and base_cmd[base_cmd.index("--num-pages") + 1] == "16384"
+    assert "--max-seq-len-override" in base_cmd and base_cmd[base_cmd.index("--max-seq-len-override") + 1] == "16384"
     assert "--tool-call-parser" in base_cmd and "mistral_large5" in base_cmd
 
     # Verify explicit --num-pages / --max-seq-len / --slots overrides and tier slot defaults
@@ -1064,7 +1078,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         ple_cache_mb=None,
     )
     custom_cmd, _, _ = bench_ab.build_preset(custom_args, 16376)
-    assert custom_cmd[custom_cmd.index("--kv-reserve-tokens") + 1] == "20480"
+    assert custom_cmd[custom_cmd.index("--num-pages") + 1] == "20480"
     assert custom_cmd[custom_cmd.index("--max-seq-len-override") + 1] == "24576"
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 512
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 768, 16376) == 768
