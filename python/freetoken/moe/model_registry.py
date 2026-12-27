@@ -779,15 +779,15 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,
-                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "1024", "--num-pages", "32768", "--max-seq-len-override", "32768"),
+                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "32768", "--max-seq-len-override", "32768"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM using --moe-cache-auto with resident GPU MTP (FREETOKEN_MTP_EXPERTS_CPU=0).",
+                note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM using --moe-cache-auto, 4096-token prefill chunks, and resident GPU MTP (FREETOKEN_MTP_EXPERTS_CPU=0).",
             ),
             32: VramTierSpec(
                 32, 65536, 65536, 0.88,
-                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "1024", "--num-pages", "65536", "--max-seq-len-override", "65536"),
+                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "65536", "--max-seq-len-override", "65536"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; 58.9 GiB MXFP4 weights still offload cleanly with --moe-cache-auto and resident GPU MTP.",
+                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto (~4,800-5,200 slots), 4096-token prefill chunks, and resident GPU MTP. On PCIe Gen5 hosts, try --moe-hybrid-max-fetch 6/8 or `ft bench bw` + --moe-hybrid-max-fetch -1.",
             ),
         },
         traces=(

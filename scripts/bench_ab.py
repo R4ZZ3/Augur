@@ -404,7 +404,10 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
         default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
         num_pages = args.num_pages or default_pages
         max_seq = args.max_seq_len or num_pages
-        max_fetch = "2" if is_16g else "3"
+        req_mf = getattr(args, "max_fetch", None)
+        max_fetch = str(req_mf) if req_mf is not None else ("2" if is_16g else "3")
+        req_mpl = getattr(args, "max_prefill_length", None)
+        max_prefill = str(req_mpl) if req_mpl is not None else ("1024" if is_16g else "4096")
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -413,7 +416,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--memory-ratio", f"{ratio:.2f}",
             "--num-pages", str(num_pages),
             "--max-seq-len-override", str(max_seq),
-            "--max-prefill-length", "1024",
+            "--max-prefill-length", max_prefill,
             "--embed-weights", "host",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", max_fetch,
@@ -864,6 +867,8 @@ def main() -> int:
     ap.add_argument("--memory-ratio", type=float, default=None, help="Override --memory-ratio")
     ap.add_argument("--num-pages", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--max-fetch", type=int, default=None, help="Override --moe-hybrid-max-fetch (use -1 for ft bench bw auto, or 6/8 on PCIe Gen5)")
+    ap.add_argument("--max-prefill-length", type=int, default=None, help="Override --max-prefill-length (NemoChonk default: 1024 on 16 GB, 4096 on 24/32 GB+)")
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")

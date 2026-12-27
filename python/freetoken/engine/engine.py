@@ -1031,6 +1031,12 @@ class Engine:
             object.__setattr__(config, "moe_cache_size", max(config.moe_cache_size, size))
             logger.info_rank0(f"MoE backend 'cpu': {len(pools)} slot pools, prefill double buffer of moe_cache_size={config.moe_cache_size}")
         _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
+        if config.moe_prefill_overlap and config.moe_cache_size < 2 * config.model_config.num_experts:
+            logger.info_rank0(
+                f"moe_cache_size={config.moe_cache_size} < 2 * num_experts "
+                f"({2 * config.model_config.num_experts}): automatically disabling MoE prefill overlap"
+            )
+            object.__setattr__(config, "moe_prefill_overlap", False)
         pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
         if len(pools) > 1:
             logger.info_rank0(

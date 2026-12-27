@@ -43,6 +43,44 @@ def draft_config(config: ModelConfig) -> ModelConfig:
     )
 
 
+_MTP_CPU_AUTO_VRAM_BYTES = 22 * (1 << 30)  # < 22 GiB (16 GB tier) auto-places MTP on CPU in hybrid/cpu mode
+
+
+def _resolve_mtp_placement(config: Any, device: torch.device | None = None) -> tuple[bool, int]:
+    """Resolve ``(mtp_experts_cpu, mtp_offload_slots)`` with VRAM-aware defaults.
+
+    Explicit env settings always take precedence (``0`` or ``1``). When unset or ``auto``,
+    ``< 22 GiB`` CUDA GPUs automatically place MTP's 512 routed experts (1.64 GiB) in
+    pageable host RAM under ``hybrid``/``cpu`` strategies (freeing VRAM for target cache slots
+    and prefill overlap), while ``>= 22 GiB`` GPUs (RTX 4090 / 5090) and pure ``offload`` keep
+    fast resident GPU MTP experts.
+    """
+    raw_cpu = os.environ.get("FREETOKEN_MTP_EXPERTS_CPU", "").strip().lower()
+    mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
+    if mtp_offload_slots < 0:
+        raise ValueError(f"FREETOKEN_MTP_OFFLOAD_SLOTS must be >= 0 (got {mtp_offload_slots})")
+    if raw_cpu in ("1", "true", "yes", "on"):
+        mtp_experts_cpu = True
+    elif raw_cpu in ("0", "false", "no", "off"):
+        mtp_experts_cpu = False
+    elif raw_cpu in ("", "auto"):
+        mtp_experts_cpu = False
+        strategy = getattr(config, "moe_strategy", None)
+        if mtp_offload_slots == 0 and strategy in ("hybrid", "cpu") and torch.cuda.is_available():
+            try:
+                dev = device if (device is not None and device.type == "cuda") else torch.cuda.current_device()
+                total_bytes = int(torch.cuda.get_device_properties(dev).total_memory)
+                if 0 < total_bytes < _MTP_CPU_AUTO_VRAM_BYTES:
+                    mtp_experts_cpu = True
+            except Exception:
+                mtp_experts_cpu = False
+    else:
+        raise ValueError(f"FREETOKEN_MTP_EXPERTS_CPU must be 0, 1, or auto (got {raw_cpu!r})")
+    if mtp_experts_cpu and mtp_offload_slots > 0:
+        raise ValueError("FREETOKEN_MTP_EXPERTS_CPU=1 and FREETOKEN_MTP_OFFLOAD_SLOTS>0 are mutually exclusive")
+    return mtp_experts_cpu, mtp_offload_slots
+
+
 class MistralLarge5MTPDraft(BaseOP):
     """The next token's hidden from the next token's embedding and the target's hidden."""
 
@@ -64,7 +102,7 @@ class MistralLarge5MTPDraft(BaseOP):
         if os.path.isdir(path) and not any(name.startswith("mtp_layers.") for name in safetensors_weight_map(path)):
             raise ValueError(f"{path} has no mtp_layers.* tensors")
 
-    def __init__(self, config: Any, target_model) -> None:
+    def __init__(self, config: Any, target_model, device: torch.device | None = None) -> None:
         args = config.ml5_args
         draft_args = dataclasses.replace(
             args,
@@ -73,10 +111,7 @@ class MistralLarge5MTPDraft(BaseOP):
             num_layers=1,
         )
         self.config = draft_config(config)
-        mtp_experts_cpu = os.environ.get("FREETOKEN_MTP_EXPERTS_CPU", "0").strip() == "1"
-        mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
-        if mtp_experts_cpu and mtp_offload_slots > 0:
-            raise ValueError("FREETOKEN_MTP_EXPERTS_CPU=1 and FREETOKEN_MTP_OFFLOAD_SLOTS>0 are mutually exclusive")
+        mtp_experts_cpu, mtp_offload_slots = _resolve_mtp_placement(config, device=device)
         if mtp_experts_cpu:
             layer_cfg = dataclasses.replace(self.config, moe_strategy="cpu", decode_target="cpu")
         elif mtp_offload_slots > 0:
@@ -99,7 +134,7 @@ class MistralLarge5MTPDraft(BaseOP):
     @classmethod
     def load(cls, config: ModelConfig, target_model, model_path: str, device: torch.device, dtype: torch.dtype) -> MistralLarge5MTPDraft:
         with torch.device("meta"), torch_dtype(dtype):
-            draft = cls(config, target_model)
+            draft = cls(config, target_model, device=device)
         expected = draft.state_dict()
         loaded = {}
         for name, tensor in iter_mtp_weights(model_path, device):
@@ -119,12 +154,7 @@ class MistralLarge5MTPDraft(BaseOP):
         # MTP's 512 routed experts (1.64 GiB) in pageable host RAM (0 MiB pinned RAM, 0 GPU slots)
         # executed by the CPU MoE pool, while FREETOKEN_MTP_OFFLOAD_SLOTS>0 uses pinned RAM + GPU cache.
         moe = layer_moe = draft.layers.op_list[0].experts
-        mtp_experts_cpu = os.environ.get("FREETOKEN_MTP_EXPERTS_CPU", "0").strip() == "1"
-        mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
-        if mtp_offload_slots < 0:
-            raise ValueError(f"FREETOKEN_MTP_OFFLOAD_SLOTS must be >= 0 (got {mtp_offload_slots})")
-        if mtp_experts_cpu and mtp_offload_slots > 0:
-            raise ValueError("FREETOKEN_MTP_EXPERTS_CPU=1 and FREETOKEN_MTP_OFFLOAD_SLOTS>0 are mutually exclusive")
+        mtp_experts_cpu, mtp_offload_slots = _resolve_mtp_placement(config, device=device)
         if mtp_experts_cpu:
             from freetoken.moe.host_banks import HostResidency
             from freetoken.moe.offload_cache import OffloadMoeCache

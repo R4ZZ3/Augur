@@ -141,10 +141,10 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   experts (`58.9 GiB` total, `44.6 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
   experts, `top_k=10`). On 16 GB VRAM + 64 GB RAM consumer hosts (e.g. RTX 4080), serve with
   `--text-model-only --embed-weights host --max-prefill-length 1024 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
-  (on 24 GB+ VRAM tiers use `--moe-cache-auto --moe-hybrid-max-fetch 3` with `FREETOKEN_MTP_EXPERTS_CPU=0`) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
-  Windows host), `FREETOKEN_MTP_EXPERTS_CPU=1` (16 GB tier; keeps MTP's 512 experts in pageable host
-  RAM on the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for
-  `1,216` target slots and double-buffered prefill overlap), `FREETOKEN_BANK_CUDA_ALLOC=1` (Native Windows
+  (on 24 GB+ / 32 GB RTX 5090 tiers use `--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3` or `6/8` on PCIe Gen5, with resident GPU MTP) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
+  Windows host), `FREETOKEN_MTP_EXPERTS_CPU=auto` (default when unset: automatically places MTP's 512 experts in pageable host
+  RAM on `<22 GiB` hybrid GPUs via the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for
+  `1,216` target slots and double-buffered prefill overlap, while keeping GPU-resident MTP on `>=22 GiB` GPUs), `FREETOKEN_BANK_CUDA_ALLOC=1` (Native Windows
   WDDM `cudaHostAlloc` fix; leave WSL2/Linux opt-in and keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_SPARSE_PREFILL=1`,
   `FREETOKEN_SPEC_PREFETCH=0`, `FREETOKEN_SPEC_STAGE=0`, Track 1 3-way hybrid
   (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `FREETOKEN_SPEC_ADMIT_GATE=1`, `FREETOKEN_SPEC_ADMIT_MARGIN=0.0`,
