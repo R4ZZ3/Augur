@@ -1833,11 +1833,21 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     assert cmd32[cmd32.index("--max-prefill-length") + 1] == "4096"
     assert cmd32[cmd32.index("--moe-hybrid-max-fetch") + 1] == "3"
 
-    cmd_ovr, _, _ = bench_ab.build_preset(
+    # Inherited FREETOKEN_SPEC_MAX_FETCH / FREETOKEN_SPEC_FETCH_FRAC are neutralized on BOTH NemoChonk arms
+    monkeypatch.setenv("FREETOKEN_SPEC_MAX_FETCH", "4")
+    monkeypatch.setenv("FREETOKEN_SPEC_FETCH_FRAC", "0.30")
+    cmd_ovr, cenv_ovr, aenv_ovr = bench_ab.build_preset(
         SimpleNamespace(**{**base_args, "max_fetch": 6, "max_prefill_length": 8192}), 32607
     )
     assert cmd_ovr[cmd_ovr.index("--moe-hybrid-max-fetch") + 1] == "6"
     assert cmd_ovr[cmd_ovr.index("--max-prefill-length") + 1] == "8192"
+    import os
+    for merged_env in (
+        {**os.environ, **cenv_ovr, **bench_ab.OFF_TRACK1_ENV},
+        {**os.environ, **cenv_ovr, **aenv_ovr},
+    ):
+        assert merged_env["FREETOKEN_SPEC_MAX_FETCH"] == "0"
+        assert merged_env["FREETOKEN_SPEC_FETCH_FRAC"] == "0"
 
     # Negative/zero overrides and non-NemoChonk presets fail cleanly (never silently ignored)
     with pytest.raises(SystemExit, match="--max-fetch must be >= 0"):
@@ -1855,15 +1865,21 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
             16376,
         )
 
-    # Serve Config hint uses each model's actual supported tiers (8/12/16/24/32) or suppresses cleanly
+    # Serve Config hint uses each model's actual supported tiers (8/12/16/24/32), exact 22/30 GiB Nemo cutoffs,
+    # and suppresses requires_draft presets (qwen36) at both 8 GB and 16 GB
     doc8_ink = recommend_profile(_hw(vram_gib=8.0, ram_total_gib=32.0, ram_avail_gib=26.0), preset="inkling2")
     assert "serve-config --model inkling2 --vram 8" in _format_human(doc8_ink)
     doc12_q4 = recommend_profile(_hw(vram_gib=12.0, ram_total_gib=32.0, ram_avail_gib=28.0), preset="qwen4-mtp")
     assert doc12_q4["status"] == "ok"
     assert "serve-config --model qwen4-mtp --vram 12" in _format_human(doc12_q4)
-    doc8_q36 = recommend_profile(_hw(vram_gib=8.0, ram_total_gib=64.0, ram_avail_gib=54.0), preset="qwen36", draft="dummy/draft")
-    assert doc8_q36["status"] == "ok"
-    assert "Serve Config:" not in _format_human(doc8_q36)
+    for v_q36 in (8.0, 16.0):
+        doc_q36 = recommend_profile(_hw(vram_gib=v_q36, ram_total_gib=64.0, ram_avail_gib=54.0), preset="qwen36", draft="dummy/draft")
+        assert doc_q36["status"] == "ok"
+        assert "Serve Config:" not in _format_human(doc_q36)
+    doc22_nc = recommend_profile(_hw(vram_gib=22.0, ram_total_gib=64.0, ram_avail_gib=54.0), preset="nemochonk-nano-95b")
+    assert "serve-config --model nemochonk-nano-95b --vram 24" in _format_human(doc22_nc)
+    doc30_nc = recommend_profile(_hw(vram_gib=30.0, ram_total_gib=64.0, ram_avail_gib=54.0), preset="nemochonk-nano-95b")
+    assert "serve-config --model nemochonk-nano-95b --vram 32" in _format_human(doc30_nc)
 
     # 3. serve-config --model nemochonk-nano-95b emits 1024 on 16 GB and 4096 on 24/32 GB
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"

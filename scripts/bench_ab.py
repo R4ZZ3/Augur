@@ -416,6 +416,8 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_MTP_EXPERTS_CPU": "1" if is_16g else "0",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
+            "FREETOKEN_SPEC_MAX_FETCH": "0",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0",
             "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         })
         if detect_platform() == "Windows Native" and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0":

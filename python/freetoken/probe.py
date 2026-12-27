@@ -723,14 +723,24 @@ def _format_human(doc: dict[str, Any]) -> str:
         lines.append(f"  Benchmark:    {doc['bench_command']}")
         from freetoken.moe.model_registry import resolve_model_spec
 
-        vram_gib = hw["vram_total_mib"] / 1024.0
-        tiers = sorted(resolve_model_spec(doc["recommended_preset"]).vram_tiers)
-        eligible = [t for t in tiers if t <= vram_gib + 1.0]
-        if eligible:
-            lines.append(
-                f"  Serve Config: python tools/predictor_cli.py serve-config "
-                f"--model {doc['recommended_preset']} --vram {eligible[-1]}"
-            )
+        preset_key = doc["recommended_preset"]
+        cat_spec = MODEL_CATALOG.get(preset_key)
+        if cat_spec is None or not cat_spec.requires_draft:
+            vram_gib = hw["vram_total_mib"] / 1024.0
+            if preset_key == "nemochonk-nano-95b":
+                tier_gb = 32 if vram_gib >= 30.0 else (24 if vram_gib >= 22.0 else 16)
+                lines.append(
+                    f"  Serve Config: python tools/predictor_cli.py serve-config "
+                    f"--model {preset_key} --vram {tier_gb}"
+                )
+            else:
+                tiers = sorted(resolve_model_spec(preset_key).vram_tiers)
+                eligible = [t for t in tiers if t <= vram_gib + 1.0]
+                if eligible:
+                    lines.append(
+                        f"  Serve Config: python tools/predictor_cli.py serve-config "
+                        f"--model {preset_key} --vram {eligible[-1]}"
+                    )
         if s.get("opt_in_auto_split_env"):
             split_str = " ".join(f"{k}={v}" for k, v in s["opt_in_auto_split_env"].items())
             lines.append(f"  Opt-in Adaptive PCIe/CPU Split: {split_str}")
