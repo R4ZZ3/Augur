@@ -174,6 +174,25 @@ def _import_model_registry():
 
 
 def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    req_mf = getattr(args, "max_fetch", None)
+    if req_mf is not None:
+        if args.preset != "nemochonk-nano-95b":
+            raise SystemExit(
+                f"--max-fetch is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
+            )
+        if req_mf < 0:
+            raise SystemExit(
+                f"--max-fetch must be >= 0 (got {req_mf}; -1 bandwidth auto is unsupported in bench_ab "
+                "because Arm B learned 3-way hybrid uses a fixed fetch cap when FREETOKEN_SPEC_AUTO_SPLIT=0)"
+            )
+    req_mpl = getattr(args, "max_prefill_length", None)
+    if req_mpl is not None:
+        if args.preset != "nemochonk-nano-95b":
+            raise SystemExit(
+                f"--max-prefill-length is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
+            )
+        if req_mpl <= 0:
+            raise SystemExit(f"--max-prefill-length must be > 0 (got {req_mpl})")
     reg = _import_model_registry()
     effective_profile = reg.resolve_profile(getattr(args, "profile", None))
     ratio = args.memory_ratio
@@ -397,14 +416,17 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_MTP_EXPERTS_CPU": "1" if is_16g else "0",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
+            "FREETOKEN_SPEC_MAX_FETCH": "0",
+            "FREETOKEN_SPEC_FETCH_FRAC": "0",
             "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         })
         if detect_platform() == "Windows Native" and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0":
             common_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
-        default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
+        default_pages = 65536 if gpu_mib and gpu_mib >= 30720 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
         num_pages = args.num_pages or default_pages
         max_seq = args.max_seq_len or num_pages
-        max_fetch = "2" if is_16g else "3"
+        max_fetch = str(req_mf) if req_mf is not None else ("2" if is_16g else "3")
+        max_prefill = str(req_mpl) if req_mpl is not None else ("1024" if is_16g else "4096")
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -413,7 +435,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--memory-ratio", f"{ratio:.2f}",
             "--num-pages", str(num_pages),
             "--max-seq-len-override", str(max_seq),
-            "--max-prefill-length", "1024",
+            "--max-prefill-length", max_prefill,
             "--embed-weights", "host",
             "--expert-load", "bounded", "--pretouch-host-banks",
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", max_fetch,
@@ -864,6 +886,8 @@ def main() -> int:
     ap.add_argument("--memory-ratio", type=float, default=None, help="Override --memory-ratio")
     ap.add_argument("--num-pages", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--max-fetch", type=int, default=None, help="NemoChonk only: override --moe-hybrid-max-fetch (>= 0; e.g. 6 or 8 experimental on PCIe Gen5)")
+    ap.add_argument("--max-prefill-length", type=int, default=None, help="NemoChonk only: override --max-prefill-length (> 0; default 1024 on 16 GB, 4096 on 24/32 GB+)")
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")
