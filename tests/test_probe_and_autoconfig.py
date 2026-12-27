@@ -1839,6 +1839,32 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     assert cmd_ovr[cmd_ovr.index("--moe-hybrid-max-fetch") + 1] == "6"
     assert cmd_ovr[cmd_ovr.index("--max-prefill-length") + 1] == "8192"
 
+    # Negative/zero overrides and non-NemoChonk presets fail cleanly (never silently ignored)
+    with pytest.raises(SystemExit, match="--max-fetch must be >= 0"):
+        bench_ab.build_preset(SimpleNamespace(**{**base_args, "max_fetch": -1}), 32607)
+    with pytest.raises(SystemExit, match="--max-prefill-length must be > 0"):
+        bench_ab.build_preset(SimpleNamespace(**{**base_args, "max_prefill_length": 0}), 32607)
+    with pytest.raises(SystemExit, match="only supported with --preset nemochonk-nano-95b"):
+        bench_ab.build_preset(
+            SimpleNamespace(**{**base_args, "preset": "qwen4-fp8", "model": "Qwen/Qwen4-35B-A3B-FP8", "max_fetch": 4}),
+            32607,
+        )
+    with pytest.raises(SystemExit, match="only supported with --preset nemochonk-nano-95b"):
+        bench_ab.build_preset(
+            SimpleNamespace(**{**base_args, "preset": "qwen4-mtp", "model": "RadixArk/Qwen4-35B-A3B-NVFP4", "max_prefill_length": 4096}),
+            16376,
+        )
+
+    # Serve Config hint uses each model's actual supported tiers (8/12/16/24/32) or suppresses cleanly
+    doc8_ink = recommend_profile(_hw(vram_gib=8.0, ram_total_gib=32.0, ram_avail_gib=26.0), preset="inkling2")
+    assert "serve-config --model inkling2 --vram 8" in _format_human(doc8_ink)
+    doc12_q4 = recommend_profile(_hw(vram_gib=12.0, ram_total_gib=32.0, ram_avail_gib=28.0), preset="qwen4-mtp")
+    assert doc12_q4["status"] == "ok"
+    assert "serve-config --model qwen4-mtp --vram 12" in _format_human(doc12_q4)
+    doc8_q36 = recommend_profile(_hw(vram_gib=8.0, ram_total_gib=64.0, ram_avail_gib=54.0), preset="qwen36", draft="dummy/draft")
+    assert doc8_q36["status"] == "ok"
+    assert "Serve Config:" not in _format_human(doc8_q36)
+
     # 3. serve-config --model nemochonk-nano-95b emits 1024 on 16 GB and 4096 on 24/32 GB
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
     spec = importlib.util.spec_from_file_location("predictor_cli_5090_test", cli_path)
@@ -1855,24 +1881,45 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
         toks = json.loads(capsys.readouterr().out)["server_flags"].split()
         assert toks[toks.index("--max-prefill-length") + 1] == exp_mpl
 
-    # 4. _resolve_mtp_placement VRAM-aware auto defaults + explicit overrides
+    # 4. _resolve_mtp_placement with real with_resident_moe(target_cfg) wrapper + target_model.config
+    import dataclasses
+    from freetoken.spec.mtp.proposer import with_resident_moe
+
+    @dataclasses.dataclass
+    class _FakeModelCfg:
+        moe_strategy: str
+        decode_target: str = "gpu"
+
     monkeypatch.delenv("FREETOKEN_MTP_EXPERTS_CPU", raising=False)
     monkeypatch.delenv("FREETOKEN_MTP_OFFLOAD_SLOTS", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
-    # 16 GB hybrid -> auto CPU MTP; 16 GB pure offload -> GPU resident; 32 GB hybrid -> GPU resident
+    target_hyb = SimpleNamespace(config=_FakeModelCfg(moe_strategy="hybrid"))
+    wrapped_hyb = with_resident_moe(target_hyb.config)
+    assert wrapped_hyb.moe_strategy == "fused"
+
+    target_off = SimpleNamespace(config=_FakeModelCfg(moe_strategy="offload"))
+    wrapped_off = with_resident_moe(target_off.config)
+
+    # 16 GB hybrid (wrapped with with_resident_moe!) -> auto CPU MTP; offload -> GPU resident; explicit offload slots -> GPU offload
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(total_memory=16 * (1 << 30)))
-    assert _resolve_mtp_placement(SimpleNamespace(moe_strategy="hybrid")) == (True, 0)
-    assert _resolve_mtp_placement(SimpleNamespace(moe_strategy="offload")) == (False, 0)
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (True, 0)
+    monkeypatch.setenv("FREETOKEN_MTP_EXPERTS_CPU", "auto")
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (True, 0)
+    monkeypatch.delenv("FREETOKEN_MTP_EXPERTS_CPU", raising=False)
+    assert _resolve_mtp_placement(wrapped_off, target_model=target_off) == (False, 0)
+    monkeypatch.setenv("FREETOKEN_MTP_OFFLOAD_SLOTS", "128")
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (False, 128)
+    monkeypatch.delenv("FREETOKEN_MTP_OFFLOAD_SLOTS", raising=False)
     monkeypatch.setenv("FREETOKEN_MTP_EXPERTS_CPU", "0")
-    assert _resolve_mtp_placement(SimpleNamespace(moe_strategy="hybrid")) == (False, 0)
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (False, 0)
 
     monkeypatch.delenv("FREETOKEN_MTP_EXPERTS_CPU", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(total_memory=32 * (1 << 30)))
-    assert _resolve_mtp_placement(SimpleNamespace(moe_strategy="hybrid")) == (False, 0)
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (False, 0)
     monkeypatch.setenv("FREETOKEN_MTP_EXPERTS_CPU", "1")
-    assert _resolve_mtp_placement(SimpleNamespace(moe_strategy="hybrid")) == (True, 0)
+    assert _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb) == (True, 0)
     monkeypatch.setenv("FREETOKEN_MTP_EXPERTS_CPU", "invalid_val")
     with pytest.raises(ValueError, match="must be 0, 1, or auto"):
-        _resolve_mtp_placement(SimpleNamespace(moe_strategy="hybrid"))
+        _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb)

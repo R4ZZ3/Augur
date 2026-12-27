@@ -353,7 +353,7 @@ def _mode_fits(hw: HardwareInfo, spec: ModelTierSpec, *, ple_backend: str) -> tu
                 None,
                 f"Available host RAM ({hw.ram_avail_gib:.1f} GiB) is below estimated {ram_need:.1f} GiB needed "
                 f"for {spec.display_name} (~{spec.est_banks_gib:.1f} GiB MXFP4 expert banks + host buffers). "
-                "Close heavy desktop apps to free >= 48 GiB RAM, or set FREETOKEN_PIN_BUDGET_GB=38..42 to OS-lock overflow layers.",
+                "Close heavy desktop apps to free >= 48 GiB RAM.",
             )
         if not hw.is_wddm:
             return True, None, None
@@ -721,8 +721,16 @@ def _format_human(doc: dict[str, Any]) -> str:
         lines.append(f"  Env:          {env_str}")
     if doc["bench_command"]:
         lines.append(f"  Benchmark:    {doc['bench_command']}")
-        tier_gb = 32 if hw["vram_total_mib"] >= 30000 else (24 if hw["vram_total_mib"] >= 22528 else 16)
-        lines.append(f"  Serve Config: python tools/predictor_cli.py serve-config --model {doc['recommended_preset']} --vram {tier_gb}")
+        from freetoken.moe.model_registry import resolve_model_spec
+
+        vram_gib = hw["vram_total_mib"] / 1024.0
+        tiers = sorted(resolve_model_spec(doc["recommended_preset"]).vram_tiers)
+        eligible = [t for t in tiers if t <= vram_gib + 1.0]
+        if eligible:
+            lines.append(
+                f"  Serve Config: python tools/predictor_cli.py serve-config "
+                f"--model {doc['recommended_preset']} --vram {eligible[-1]}"
+            )
         if s.get("opt_in_auto_split_env"):
             split_str = " ".join(f"{k}={v}" for k, v in s["opt_in_auto_split_env"].items())
             lines.append(f"  Opt-in Adaptive PCIe/CPU Split: {split_str}")

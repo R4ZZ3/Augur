@@ -768,7 +768,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "admission_gate": "on (Track 1 3-way hybrid + admit_margin=0.0 + fetch_scratch=4 + overlap_resident=1: +4.48% [+2.34, +6.71] vs Track 1 OFF on 40-prompt Coding+General guardrail, 40/40 B1/B2 repeat)",
             "prefetch": "off (eviction-only sep_v10 checkpoint)",
             "hybrid_cpu_moe": "on (4-row AVX-512 mxfp4_crelu2 CPU MoE; 16 GB tier uses FREETOKEN_MTP_EXPERTS_CPU=1 freeing 1.64 GiB VRAM for 1,216 slots + double-buffered prefill overlap + max_fetch=2; 24/32 GB tiers keep resident GPU MTP + --moe-cache-auto + max_fetch=3)",
-            "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 for T<=128 with double-buffered prefill overlap for T>128 + 1024-tok prefill chunking)",
+            "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 for T<=128 with double-buffered prefill overlap for T>128; 1024-tok prefill chunking on 16 GB, 4096-tok on 24/32 GB)",
         },
         vram_tiers={
             16: VramTierSpec(
@@ -787,7 +787,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                 32, 65536, 65536, 0.88,
                 extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "65536", "--max-seq-len-override", "65536"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto (~4,800-5,200 slots), 4096-token prefill chunks, and resident GPU MTP. On PCIe Gen5 hosts, try --moe-hybrid-max-fetch 6/8 or `ft bench bw` + --moe-hybrid-max-fetch -1.",
+                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto (est. ~4,800-5,200 slots, unverified on RTX 5090), 4096-token prefill chunks, and resident GPU MTP. Experimental on PCIe Gen5 hosts: try --moe-hybrid-max-fetch 6 or 8.",
             ),
         },
         traces=(
