@@ -140,12 +140,18 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   (`--speculative-algorithm mtp --speculative-num-steps 3` reads the `mtp_*` weights) and MXFP4
   experts (`58.9 GiB` total, `44.6 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
   experts, `top_k=10`). On 16 GB VRAM + 64 GB RAM consumer hosts (e.g. RTX 4080), serve with
-  `--text-model-only --embed-weights host --disable-moe-prefill-overlap --max-prefill-length 1024 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 3 --moe-cache-size 512 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
-  (use `--moe-cache-auto` on 24 GB+ VRAM tiers) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
-  Windows host), `FREETOKEN_SPARSE_PREFILL=1`, `FREETOKEN_SPEC_PREFETCH=0`,
-  `FREETOKEN_SPEC_STAGE=0`, `FREETOKEN_SPEC_HYBRID_3WAY=0`, `FREETOKEN_HYBRID_FETCH=recency`,
-  `FREETOKEN_SPEC_AUTO_SPLIT=0`, `FREETOKEN_MTP_OFFLOAD_SLOTS=0`, and
-  `FREETOKEN_SPEC_PREDICTOR=auto` (or zero-download `FREETOKEN_SPEC_EMA_ONLY=1 FREETOKEN_SPEC_EMA_DECAY=0.96`
+  `--text-model-only --embed-weights host --max-prefill-length 1024 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
+  (on 24 GB+ VRAM tiers use `--moe-cache-auto --moe-hybrid-max-fetch 3` with `FREETOKEN_MTP_EXPERTS_CPU=0`) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
+  Windows host), `FREETOKEN_MTP_EXPERTS_CPU=1` (16 GB tier; keeps MTP's 512 experts in pageable host
+  RAM on the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for
+  `1,216` target slots and double-buffered prefill overlap), `FREETOKEN_BANK_CUDA_ALLOC=1` (Windows
+  WDDM `cudaHostAlloc` fix; keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_SPARSE_PREFILL=1`,
+  `FREETOKEN_SPEC_PREFETCH=0`, `FREETOKEN_SPEC_STAGE=0`, Track 1 3-way hybrid
+  (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `FREETOKEN_SPEC_ADMIT_GATE=1`, `FREETOKEN_SPEC_ADMIT_MARGIN=0.0`,
+  `FREETOKEN_SPEC_VICTIM_QUEUE=1`, `FREETOKEN_OVERLAP_RESIDENT=1`, `FREETOKEN_SPEC_ROW_WEIGHT=1.0`,
+  `FREETOKEN_SPEC_FETCH_SCRATCH=4`, `FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2`),
+  `FREETOKEN_HYBRID_FETCH=recency`, `FREETOKEN_SPEC_AUTO_SPLIT=0`, `FREETOKEN_MTP_OFFLOAD_SLOTS=0`,
+  and `FREETOKEN_SPEC_PREDICTOR=auto` (or zero-download `FREETOKEN_SPEC_EMA_ONLY=1 FREETOKEN_SPEC_EMA_DECAY=0.96`
   in hybrid mode with `FREETOKEN_SPEC_PREDICTOR` unset).
   Official sampling: `temperature` 1.0 with `min_p` 0.005 (greedy `temperature` 0 also works).
 
