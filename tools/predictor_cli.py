@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -200,12 +201,54 @@ def cmd_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merge_cli_flags(*flag_lists: list[str] | tuple[str, ...]) -> list[str]:
+    """Merge CLI flag sequences left-to-right, letting later occurrences override earlier ones
+    without duplicating `--flag value` pairs or bare boolean flags."""
+    # Parse each sequence into (flag, optional_value) tokens in order, keeping last override in place
+    entries: list[tuple[str, str | None]] = []
+    idx_of: dict[str, int] = {}
+    for seq in flag_lists:
+        i = 0
+        n = len(seq)
+        while i < n:
+            tok = str(seq[i])
+            if tok.startswith("--"):
+                val: str | None = None
+                if i + 1 < n and not str(seq[i + 1]).startswith("--"):
+                    val = str(seq[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                if tok in idx_of:
+                    entries[idx_of[tok]] = (tok, val)
+                else:
+                    idx_of[tok] = len(entries)
+                    entries.append((tok, val))
+            else:
+                entries.append((tok, None))
+                i += 1
+    merged: list[str] = []
+    for tok, val in entries:
+        merged.append(tok)
+        if val is not None:
+            merged.append(val)
+    return merged
+
+
 def cmd_serve_config(args: argparse.Namespace) -> int:
     if getattr(args, "model", ""):
         reg = _import_registry()
         spec = reg.resolve_model_spec(args.model)
         tier = reg.select_vram_tier(spec, args.vram)
         env = dict(spec.default_env)
+        if getattr(tier, "extra_env", None):
+            env.update(tier.extra_env)
+        if (
+            spec.key == "nemochonk-nano-95b"
+            and sys.platform == "win32"
+            and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0"
+        ):
+            env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
         if spec.default_predictor_file:
             env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
         if spec.default_accept_head_file:
@@ -219,15 +262,17 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(rec_dir) / "requests")
         elif args.record_dir:
             env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(args.record_dir) / "requests")
-        flags = [
-            "--model", spec.hf_id,
-            "--host", "127.0.0.1", "--port", str(args.port),
-            "--memory-ratio", str(tier.memory_ratio),
-            "--num-pages", str(tier.num_pages),
-            "--max-seq-len-override", str(tier.context_tokens),
-            *spec.default_cli_flags,
-            *tier.extra_cli_flags,
-        ]
+        flags = _merge_cli_flags(
+            [
+                "--model", spec.hf_id,
+                "--host", "127.0.0.1", "--port", str(args.port),
+                "--memory-ratio", str(tier.memory_ratio),
+                "--num-pages", str(tier.num_pages),
+                "--max-seq-len-override", str(tier.context_tokens),
+            ],
+            spec.default_cli_flags,
+            tier.extra_cli_flags,
+        )
         out = {
             "model": spec.key,
             "hf_id": spec.hf_id,
