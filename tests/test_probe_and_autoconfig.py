@@ -1488,7 +1488,7 @@ def test_multi_pool_short_prefill_overlap_fallback_and_local_pool_sparse_cap(mon
     class _MultiPoolCache:
         def __init__(self, overlap: bool, local_slots: int):
             self.cache_size = 1216
-            self.pool_sizes = [local_slots] * 28
+            self.pool_sizes = ([44] * 12 + [43] * 16) if local_slots == 44 else [local_slots] * 28
             self.prefill_overlap = overlap
             self._unpinned_layers = frozenset()
             self.learned_evict = None
@@ -1559,3 +1559,55 @@ def test_multi_pool_short_prefill_overlap_fallback_and_local_pool_sparse_cap(mon
     assert out3.shape == (8, 4)
     assert ensure_sizes == []
     assert events == [("materialize", 0)]
+
+    # Case 4: direct _prefill_sparse assertion on pool_cap < top_k leaves learned_evict untouched
+    import pytest
+    c_bad = _MultiPoolCache(overlap=False, local_slots=8)
+    sentinel_learned = object()
+    c_bad.learned_evict = sentinel_learned
+    layer.offload_cache = c_bad
+    with pytest.raises(AssertionError, match="_prefill_sparse pool capacity"):
+        layer._prefill_sparse(c_bad, x8, w8, topk_ids_80)
+    assert c_bad.learned_evict is sentinel_learned
+
+
+def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
+    import importlib.util
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
+    spec = importlib.util.spec_from_file_location("predictor_cli_test", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Flag merge deduplication: later tier overrides earlier default cleanly without duplicates
+    merged = cli_mod._merge_cli_flags(
+        ["--num-pages", "16384", "--moe-hybrid-max-fetch", "3", "--pretouch-host-banks"],
+        ["--moe-hybrid-max-fetch", "2", "--num-pages", "16384", "--pretouch-host-banks", "--moe-cache-size", "1216"],
+    )
+    assert merged.count("--moe-hybrid-max-fetch") == 1
+    assert merged[merged.index("--moe-hybrid-max-fetch") + 1] == "2"
+    assert merged.count("--num-pages") == 1
+    assert merged.count("--pretouch-host-banks") == 1
+    assert merged[merged.index("--moe-cache-size") + 1] == "1216"
+
+    # Actual serve-config output across 16, 24, 32 GB for nemochonk-nano-95b has zero duplicate flags
+    for vram in (16, 24, 32):
+        args = SimpleNamespace(
+            model="nemochonk-nano-95b",
+            vram=vram,
+            port=8000,
+            collect="",
+            record_dir="",
+            state_dir=".",
+            profile="auto",
+        )
+        rc = cli_mod.cmd_serve_config(args)
+        assert rc == 0
+        doc = json.loads(capsys.readouterr().out)
+        toks = doc["server_flags"].split()
+        for flag in ("--num-pages", "--max-seq-len-override", "--max-prefill-length", "--moe-hybrid-max-fetch"):
+            assert toks.count(flag) == 1, (vram, flag, toks)

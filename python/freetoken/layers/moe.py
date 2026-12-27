@@ -568,11 +568,11 @@ class OffloadMoELayer(MoELayer):
         Deduplicating via torch.unique keeps ensure_experts query length <= 512 (well under
         Triton's 1M numel limit for the BLOCK_K x BLOCK_K dedup matrix)."""
         T = hidden_states.shape[0]
-        prev_learned = cache.learned_evict
-        cache.learned_evict = None
         pool_cap = cache.pool_slots(self.layer_id) if callable(getattr(cache, "pool_slots", None)) else cache.cache_size
         max_q = min(pool_cap, 512)
         assert max_q >= self.top_k, f"_prefill_sparse pool capacity {pool_cap} < top_k {self.top_k}"
+        prev_learned = cache.learned_evict
+        cache.learned_evict = None
         try:
             uniq, inv = torch.unique(topk_ids, return_inverse=True)
             if int(uniq.numel()) <= max_q:

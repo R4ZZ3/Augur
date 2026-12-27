@@ -817,7 +817,7 @@ def _redact_model_label(model_arg: str) -> str:
 def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int) -> int:
     if requested_slots > 0:
         return requested_slots
-    if preset == "nemochonk-nano-95b" and gpu_mib and gpu_mib <= 20480:
+    if preset == "nemochonk-nano-95b" and gpu_mib and gpu_mib < 22528:
         return 512
     return 0
 

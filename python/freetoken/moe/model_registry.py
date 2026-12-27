@@ -58,6 +58,7 @@ class VramTierSpec:
     num_pages: int
     memory_ratio: float
     extra_cli_flags: tuple[str, ...] = ()
+    extra_env: dict[str, str] = field(default_factory=dict)
     note: str = ""
 
 
