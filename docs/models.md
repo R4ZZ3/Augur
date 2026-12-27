@@ -144,8 +144,8 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   (on 24 GB+ VRAM tiers use `--moe-cache-auto --moe-hybrid-max-fetch 3` with `FREETOKEN_MTP_EXPERTS_CPU=0`) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
   Windows host), `FREETOKEN_MTP_EXPERTS_CPU=1` (16 GB tier; keeps MTP's 512 experts in pageable host
   RAM on the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for
-  `1,216` target slots and double-buffered prefill overlap), `FREETOKEN_BANK_CUDA_ALLOC=1` (Windows
-  WDDM `cudaHostAlloc` fix; keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_SPARSE_PREFILL=1`,
+  `1,216` target slots and double-buffered prefill overlap), `FREETOKEN_BANK_CUDA_ALLOC=1` (Native Windows
+  WDDM `cudaHostAlloc` fix; leave WSL2/Linux opt-in and keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_SPARSE_PREFILL=1`,
   `FREETOKEN_SPEC_PREFETCH=0`, `FREETOKEN_SPEC_STAGE=0`, Track 1 3-way hybrid
   (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `FREETOKEN_SPEC_ADMIT_GATE=1`, `FREETOKEN_SPEC_ADMIT_MARGIN=0.0`,
   `FREETOKEN_SPEC_VICTIM_QUEUE=1`, `FREETOKEN_OVERLAP_RESIDENT=1`, `FREETOKEN_SPEC_ROW_WEIGHT=1.0`,

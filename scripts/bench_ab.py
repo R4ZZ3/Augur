@@ -399,7 +399,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
             "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         })
-        if detect_platform() in ("Windows Native", "WSL2"):
+        if detect_platform() == "Windows Native" and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0":
             common_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
         default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
         num_pages = args.num_pages or default_pages
@@ -820,10 +820,31 @@ def _redact_model_label(model_arg: str) -> str:
 
 def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int) -> int:
     if requested_slots > 0:
+        if preset == "nemochonk-nano-95b" and requested_slots < 512:
+            raise SystemExit(
+                f"--preset nemochonk-nano-95b requires --slots >= 512 (got {requested_slots}; "
+                "each layer has 512 routed experts)"
+            )
         return requested_slots
     if preset == "nemochonk-nano-95b" and gpu_mib and gpu_mib < 22528:
         return 1216
     return 0
+
+
+def _build_arm_cmd(base_cmd: list[str], preset: str, slots: int) -> list[str]:
+    cmd = list(base_cmd)
+    if slots > 0:
+        if preset == "nemochonk-nano-95b" and slots < 512:
+            raise SystemExit(
+                f"--preset nemochonk-nano-95b requires --slots >= 512 (got {slots}; "
+                "each layer has 512 routed experts)"
+            )
+        cmd.extend(["--moe-cache-size", str(slots)])
+        if preset == "nemochonk-nano-95b" and slots < 1024 and "--disable-moe-prefill-overlap" not in cmd:
+            cmd.append("--disable-moe-prefill-overlap")
+    else:
+        cmd.append("--moe-cache-auto")
+    return cmd
 
 
 def main() -> int:
@@ -861,14 +882,12 @@ def main() -> int:
 
     effective_slots = _resolve_effective_slots(args.preset, args.slots, gpu_tot)
 
-    cmd_a = base_cmd + (["--moe-cache-size", str(effective_slots)] if effective_slots > 0 else ["--moe-cache-auto"])
+    cmd_a = _build_arm_cmd(base_cmd, args.preset, effective_slots)
     arm_a = run_arm("plain_lru", cmd_a, args.port, {**common_env, **OFF_TRACK1_ENV}, args.out_dir / "arm_a_lru.log", prompts)
 
     matched_slots = effective_slots if effective_slots > 0 else arm_a["slots"]
-    if args.auto_slots_b or matched_slots <= 0:
-        cmd_b = base_cmd + ["--moe-cache-auto"]
-    else:
-        cmd_b = base_cmd + ["--moe-cache-size", str(matched_slots)]
+    b_slots = 0 if (args.auto_slots_b or matched_slots <= 0) else matched_slots
+    cmd_b = _build_arm_cmd(base_cmd, args.preset, b_slots)
     arm_b = run_arm("augur_track1", cmd_b, args.port + 10, {**common_env, **augur_env}, args.out_dir / "arm_b_augur.log", prompts)
 
     ci = paired_ci(arm_b["rows"], arm_a["rows"], expected_ids=[p[0] for p in prompts])

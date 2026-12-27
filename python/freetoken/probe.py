@@ -574,7 +574,7 @@ def recommend_profile(
             recommended_env["FREETOKEN_SPEC_AUTO_SPLIT"] = "0"
             recommended_env["FREETOKEN_MTP_OFFLOAD_SLOTS"] = "0"
             recommended_env["FREETOKEN_MTP_EXPERTS_CPU"] = "1" if vram_gib < 22.0 else "0"
-            if hw.is_wddm:
+            if hw.platform_name == "Windows Native":
                 recommended_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
             recommended_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] = "0"
 

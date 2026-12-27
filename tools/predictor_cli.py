@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -242,6 +243,12 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
         env = dict(spec.default_env)
         if getattr(tier, "extra_env", None):
             env.update(tier.extra_env)
+        if (
+            spec.key == "nemochonk-nano-95b"
+            and sys.platform == "win32"
+            and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0"
+        ):
+            env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
         if spec.default_predictor_file:
             env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
         if spec.default_accept_head_file:

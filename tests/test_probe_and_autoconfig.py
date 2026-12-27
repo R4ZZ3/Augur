@@ -1630,3 +1630,126 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
             assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
             assert "--moe-cache-auto" in toks
             assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "3"
+
+
+def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, capsys):
+    import importlib.util
+    import json
+    import pytest
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    bench_ab = _load_bench_ab()
+
+    # 1. Explicit Arm A / Arm B argv rules for nemochonk-nano-95b across <512, 512, 768, 1024, 1216, auto
+    args16 = SimpleNamespace(
+        preset="nemochonk-nano-95b",
+        model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        draft=None,
+        predictor="auto",
+        profile=None,
+        slots=0,
+        auto_slots_b=False,
+        memory_ratio=None,
+        num_pages=None,
+        max_seq_len=None,
+        pin_budget_gb=None,
+        ple_backend=None,
+        ple_cache_mb=None,
+    )
+    base_cmd16, _, _ = bench_ab.build_preset(args16, 16376)
+
+    with pytest.raises(SystemExit, match="requires --slots >= 512"):
+        bench_ab._resolve_effective_slots("nemochonk-nano-95b", 256, 16376)
+    with pytest.raises(SystemExit, match="requires --slots >= 512"):
+        bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", 256)
+
+    for s in (512, 768):
+        eff = bench_ab._resolve_effective_slots("nemochonk-nano-95b", s, 16376)
+        assert eff == s
+        cmd_a = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", eff)
+        cmd_b = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", eff)
+        for cmd in (cmd_a, cmd_b):
+            assert cmd[cmd.index("--moe-cache-size") + 1] == str(s)
+            assert "--disable-moe-prefill-overlap" in cmd
+            assert "--moe-cache-auto" not in cmd
+
+    for s in (1024, 1216):
+        eff = bench_ab._resolve_effective_slots("nemochonk-nano-95b", s, 16376)
+        assert eff == s
+        cmd_a = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", eff)
+        cmd_b = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", eff)
+        for cmd in (cmd_a, cmd_b):
+            assert cmd[cmd.index("--moe-cache-size") + 1] == str(s)
+            assert "--disable-moe-prefill-overlap" not in cmd
+
+    # Auto mode on 32 GB (and default 16 GB -> 1216)
+    eff_auto32 = bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 32768)
+    assert eff_auto32 == 0
+    cmd_auto = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", eff_auto32)
+    assert "--moe-cache-auto" in cmd_auto
+    assert "--disable-moe-prefill-overlap" not in cmd_auto
+    # Auto Arm A resolving to 768 slots forces --disable-moe-prefill-overlap on matched Arm B
+    cmd_b_matched_768 = bench_ab._build_arm_cmd(base_cmd16, "nemochonk-nano-95b", 768)
+    assert "--disable-moe-prefill-overlap" in cmd_b_matched_768
+
+    # 2. Mocked platform rows for FREETOKEN_BANK_CUDA_ALLOC in probe.py and bench_ab.py
+    for plat_name, is_wddm, expect_cuda_alloc in (
+        ("Windows Native", True, True),
+        ("WSL2", True, False),
+        ("Linux", False, False),
+    ):
+        doc = recommend_profile(
+            _hw(
+                platform_name=plat_name,
+                is_wddm=is_wddm,
+                gpu_name="RTX 4080",
+                vram_gib=16.0,
+                ram_total_gib=64.0,
+                ram_avail_gib=54.0,
+            ),
+            preset="nemochonk-nano-95b",
+        )
+        assert doc["status"] == "ok"
+        if expect_cuda_alloc:
+            assert doc["settings"]["recommended_env"].get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
+        else:
+            assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc["settings"]["recommended_env"]
+
+        monkeypatch.setattr(bench_ab, "detect_platform", lambda p=plat_name: p)
+        monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
+        _, cenv, _ = bench_ab.build_preset(args16, 16376)
+        if expect_cuda_alloc:
+            assert cenv.get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
+        else:
+            assert "FREETOKEN_BANK_CUDA_ALLOC" not in cenv
+
+    # Explicit FREETOKEN_BANK_CUDA_ALLOC=0 opt-out preserved on Windows Native
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    monkeypatch.setenv("FREETOKEN_BANK_CUDA_ALLOC", "0")
+    _, cenv_optout, _ = bench_ab.build_preset(args16, 16376)
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in cenv_optout
+
+    # 3. serve-config aligns Native Windows BANK_CUDA_ALLOC=1 (with "0" opt-out) and omits on Linux
+    cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
+    spec = importlib.util.spec_from_file_location("predictor_cli_plat_test", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+    sc_args = SimpleNamespace(
+        model="nemochonk-nano-95b", vram=16, port=8000, collect="", record_dir="", state_dir=".", profile="auto"
+    )
+    monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert cli_mod.cmd_serve_config(sc_args) == 0
+    assert json.loads(capsys.readouterr().out)["env"].get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
+
+    monkeypatch.setenv("FREETOKEN_BANK_CUDA_ALLOC", "0")
+    assert cli_mod.cmd_serve_config(sc_args) == 0
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in json.loads(capsys.readouterr().out)["env"]
+
+    monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cli_mod.cmd_serve_config(sc_args) == 0
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in json.loads(capsys.readouterr().out)["env"]
