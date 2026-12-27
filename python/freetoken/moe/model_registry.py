@@ -732,10 +732,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
             "FREETOKEN_SPEC_CONF_STOP": "0.0",
             "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
-            "FREETOKEN_SPEC_HYBRID_3WAY": "0",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
             "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
+            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         },
         default_cli_flags=(
             "--text-model-only",
@@ -757,15 +765,16 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         ),
         policy_summary={
             "eviction": "on (default_v2_d96_w512 native R=4 MTP global eviction; +51.52% vs LRU and +5.42% vs EMA(0.96) in single-order GPU offload with 24/24 normalized parity; zero-download FREETOKEN_SPEC_EMA_ONLY=1 EMA(0.96) also available for hybrid with predictor unset)",
+            "admission_gate": "on (Track 1 3-way hybrid + admit_margin=0.0 + fetch_scratch=4 + overlap_resident=1: +4.48% [+2.34, +6.71] vs Track 1 OFF on 40-prompt Coding+General guardrail, Coding +6.08%, General +3.19%, 40/40 B1/B2 repeat)",
             "prefetch": "off (eviction-only sep_v10 checkpoint)",
-            "hybrid_cpu_moe": "on (AVX-512 mxfp4_crelu2 CPU MoE with max_fetch=3; ~22.9-23.0 tok/s on RTX 4080 16 GB at fixed 512 slots)",
+            "hybrid_cpu_moe": "on (AVX-512 mxfp4_crelu2 CPU MoE with max_fetch=3; 24.06 tok/s pooled on RTX 4080 16 GB at fixed 512 slots)",
             "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 + 1024-tok prefill chunking + --disable-moe-prefill-overlap to avoid 16 GB WDDM paging)",
         },
         vram_tiers={
             16: VramTierSpec(
                 16, 16384, 16384, 0.86,
                 extra_cli_flags=("--moe-cache-size", "512", "--max-prefill-length", "1024", "--num-pages", "16384", "--max-seq-len-override", "16384"),
-                note="RTX 4080 16 GB + 64 GB RAM (fixed 512 slots with --disable-moe-prefill-overlap; 14,662 MiB loaded / 15,468 MiB 1 Hz peak in B1 hybrid): 22.9-23.0 tok/s AVX-512 hybrid (max_fetch=3); 11.06 tok/s GPU offload (+51.52% vs LRU, +5.42% vs EMA(0.96), 24/24 normalized parity).",
+                note="RTX 4080 16 GB + 64 GB RAM (fixed 512 slots with --disable-moe-prefill-overlap; 14,125 MiB loaded / 14,891 MiB 1 Hz peak in Track 1 hybrid): 24.06 tok/s AVX-512 Track 1 hybrid (+4.48% vs non-3-way hybrid, Coding 24.58 tok/s +6.08%, General 23.64 tok/s +3.19%, 40/40 B1/B2 repeat); 11.06 tok/s GPU offload (+51.52% vs LRU, +5.42% vs EMA(0.96), 24/24 normalized parity).",
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,

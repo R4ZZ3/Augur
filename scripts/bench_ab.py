@@ -395,7 +395,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
-            "FREETOKEN_SPEC_HYBRID_3WAY": "0",
+            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         })
         default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22000 else 16384)
         num_pages = args.num_pages or default_pages
@@ -435,10 +435,18 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
             "FREETOKEN_SPEC_CONF_STOP": "0.0",
             "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
-            "FREETOKEN_SPEC_HYBRID_3WAY": "0",
+            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+            "FREETOKEN_SPEC_ADMIT_GATE": "1",
+            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+            "FREETOKEN_OVERLAP_RESIDENT": "1",
+            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
             "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
+            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         }
     else:  # qwen36
         if not args.draft:

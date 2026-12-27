@@ -562,10 +562,18 @@ def recommend_profile(
             recommended_env["FREETOKEN_SPARSE_PREFILL"] = "1"
             recommended_env["FREETOKEN_SPEC_PREFETCH"] = "0"
             recommended_env["FREETOKEN_SPEC_STAGE"] = "0"
-            recommended_env["FREETOKEN_SPEC_HYBRID_3WAY"] = "0"
+            recommended_env["FREETOKEN_SPEC_HYBRID_3WAY"] = "1"
+            recommended_env["FREETOKEN_SPEC_ADMIT_GATE"] = "1"
+            recommended_env["FREETOKEN_SPEC_ADMIT_MARGIN"] = "0.0"
+            recommended_env["FREETOKEN_SPEC_VICTIM_QUEUE"] = "1"
+            recommended_env["FREETOKEN_OVERLAP_RESIDENT"] = "1"
+            recommended_env["FREETOKEN_SPEC_ROW_WEIGHT"] = "1.0"
+            recommended_env["FREETOKEN_SPEC_FETCH_SCRATCH"] = "4"
+            recommended_env["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] = "2"
             recommended_env["FREETOKEN_HYBRID_FETCH"] = "recency"
             recommended_env["FREETOKEN_SPEC_AUTO_SPLIT"] = "0"
             recommended_env["FREETOKEN_MTP_OFFLOAD_SLOTS"] = "0"
+            recommended_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] = "0"
 
     # Context sizing by VRAM tier
     if spec.is_qwen4:
