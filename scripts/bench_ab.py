@@ -389,17 +389,22 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
     elif args.preset == "nemochonk-nano-95b":
         if args.pin_budget_gb is None:
             common_env["FREETOKEN_PIN_BUDGET_GB"] = "47"
+        is_16g = bool(gpu_mib and gpu_mib < 22528)
         common_env.update({
             "FREETOKEN_SPARSE_PREFILL": "1",
             "FREETOKEN_SPEC_STAGE": "0",
             "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
+            "FREETOKEN_MTP_EXPERTS_CPU": "1" if is_16g else "0",
             "FREETOKEN_HYBRID_FETCH": "recency",
             "FREETOKEN_SPEC_AUTO_SPLIT": "0",
             "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
         })
-        default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22000 else 16384)
+        if detect_platform() in ("Windows Native", "WSL2"):
+            common_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
+        default_pages = 65536 if gpu_mib and gpu_mib >= 30000 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
         num_pages = args.num_pages or default_pages
         max_seq = args.max_seq_len or num_pages
+        max_fetch = "2" if is_16g else "3"
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
@@ -411,8 +416,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "--max-prefill-length", "1024",
             "--embed-weights", "host",
             "--expert-load", "bounded", "--pretouch-host-banks",
-            "--disable-moe-prefill-overlap",
-            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", "3",
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", max_fetch,
             "--moe-cache-scope", "unified",
             "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
@@ -818,7 +822,7 @@ def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int) ->
     if requested_slots > 0:
         return requested_slots
     if preset == "nemochonk-nano-95b" and gpu_mib and gpu_mib < 22528:
-        return 512
+        return 1216
     return 0
 
 

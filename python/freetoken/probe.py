@@ -573,6 +573,9 @@ def recommend_profile(
             recommended_env["FREETOKEN_HYBRID_FETCH"] = "recency"
             recommended_env["FREETOKEN_SPEC_AUTO_SPLIT"] = "0"
             recommended_env["FREETOKEN_MTP_OFFLOAD_SLOTS"] = "0"
+            recommended_env["FREETOKEN_MTP_EXPERTS_CPU"] = "1" if vram_gib < 22.0 else "0"
+            if hw.is_wddm:
+                recommended_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
             recommended_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] = "0"
 
     # Context sizing by VRAM tier
@@ -622,7 +625,7 @@ def recommend_profile(
             if pin_gb is not None:
                 bench_argv += ["--pin-budget-gb", str(pin_gb)]
             if spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0:
-                bench_argv += ["--slots", "512"]
+                bench_argv += ["--slots", "1216"]
             if draft:
                 bench_argv += ["--draft", draft]
             env_profile = (os.environ.get("FREETOKEN_PROFILE") or "").strip().lower()
@@ -657,10 +660,10 @@ def recommend_profile(
             "moe_demand_copy_stripes": 16,
             **(
                 {
-                    "moe_cache_size": (512 if vram_gib < 22.0 else None),
-                    "disable_moe_prefill_overlap": True,
+                    "moe_cache_size": (1216 if vram_gib < 22.0 else None),
+                    "disable_moe_prefill_overlap": False,
                     "moe_strategy": "hybrid",
-                    "moe_hybrid_max_fetch": 3,
+                    "moe_hybrid_max_fetch": (2 if vram_gib < 22.0 else 3),
                     "max_prefill_length": 1024,
                     "mm_disable": "vision",
                 }

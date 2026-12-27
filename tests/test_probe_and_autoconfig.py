@@ -965,7 +965,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert uri_def == "hf://RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor/predictor_nemochonk_mxfp4_default_v2_d96_w512.pt"
     assert uri_gnm == uri_def
 
-    # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 512 slots + --disable-moe-prefill-overlap
+    # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 1,216 slots + MTP_EXPERTS_CPU=1 + overlap prefill
     doc16 = recommend_profile(
         _hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0),
         preset="nemochonk-nano-95b",
@@ -975,10 +975,10 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["max_seq_len"] == 16384
     assert doc16["settings"]["speculative_num_steps"] == 3
     assert doc16["settings"]["moe_cache_auto"] is False
-    assert doc16["settings"]["moe_cache_size"] == 512
-    assert doc16["settings"]["disable_moe_prefill_overlap"] is True
+    assert doc16["settings"]["moe_cache_size"] == 1216
+    assert doc16["settings"]["disable_moe_prefill_overlap"] is False
     assert doc16["settings"]["moe_strategy"] == "hybrid"
-    assert doc16["settings"]["moe_hybrid_max_fetch"] == 3
+    assert doc16["settings"]["moe_hybrid_max_fetch"] == 2
     assert doc16["settings"]["max_prefill_length"] == 1024
     assert doc16["settings"]["mm_disable"] == "vision"
     assert doc16["settings"]["pin_budget_gb"] == 47
@@ -996,18 +996,20 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["recommended_env"]["FREETOKEN_HYBRID_FETCH"] == "recency"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_BANK_CUDA_ALLOC"] == "1"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
     assert doc16["settings"]["opt_in_auto_split_env"] is None
-    assert "--slots 512" in (doc16["bench_command"] or "")
+    assert "--slots 1216" in (doc16["bench_command"] or "")
 
     from freetoken.probe import _format_human
     human16 = _format_human(doc16)
-    assert "--moe-cache-size 512" in human16
-    assert "--disable-moe-prefill-overlap" in human16
+    assert "--moe-cache-size 1216" in human16
+    assert "--disable-moe-prefill-overlap" not in human16
     assert "--moe-cache-auto" not in human16
     assert "Adaptive PCIe/CPU Split" not in human16
 
-    # Hardware probe: 32 GB / 64 GB Linux -> 64k context, uncapped pin budget, auto MoE cache
+    # Hardware probe: 32 GB / 64 GB Linux -> 64k context, uncapped pin budget, auto MoE cache, resident MTP
     doc32 = recommend_profile(
         _hw(
             platform_name="Linux",
@@ -1026,11 +1028,14 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc32["settings"]["pin_budget_gb"] is None
     assert doc32["settings"]["moe_cache_auto"] is True
     assert doc32["settings"]["moe_cache_size"] is None
+    assert doc32["settings"]["moe_hybrid_max_fetch"] == 3
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc32["settings"]["recommended_env"]
     assert doc32["settings"]["opt_in_auto_split_env"] is None
     assert "--slots" not in (doc32["bench_command"] or "")
     human32 = _format_human(doc32)
     assert "--moe-cache-auto" in human32
-    assert "--disable-moe-prefill-overlap" in human32
+    assert "--disable-moe-prefill-overlap" not in human32
     assert "Adaptive PCIe/CPU Split" not in human32
 
     # Hardware probe: 32 GB RAM rejected cleanly as insufficient
@@ -1064,15 +1069,16 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
 
     bench_ab = _load_bench_ab()
     parsed16 = _parse_bench_argv(doc16["bench_argv"])
-    assert parsed16.slots == 512
+    assert parsed16.slots == 1216
     base_cmd, common_env, augur_env = bench_ab.build_preset(parsed16, 16376)
-    assert "--disable-moe-prefill-overlap" in base_cmd
+    assert "--disable-moe-prefill-overlap" not in base_cmd
     assert "--moe-demand-copy-stripes" not in base_cmd
-    assert "--moe-hybrid-max-fetch" in base_cmd and "3" in base_cmd
+    assert "--moe-hybrid-max-fetch" in base_cmd and base_cmd[base_cmd.index("--moe-hybrid-max-fetch") + 1] == "2"
     assert "--max-prefill-length" in base_cmd and "1024" in base_cmd
     assert "--num-pages" in base_cmd and base_cmd[base_cmd.index("--num-pages") + 1] == "16384"
     assert "--max-seq-len-override" in base_cmd and base_cmd[base_cmd.index("--max-seq-len-override") + 1] == "16384"
     assert "--tool-call-parser" in base_cmd and "mistral_large5" in base_cmd
+    assert common_env["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
 
     # Verify explicit --num-pages / --max-seq-len / --slots overrides and tier slot defaults
     custom_args = SimpleNamespace(
@@ -1093,9 +1099,12 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     custom_cmd, _, _ = bench_ab.build_preset(custom_args, 16376)
     assert custom_cmd[custom_cmd.index("--num-pages") + 1] == "20480"
     assert custom_cmd[custom_cmd.index("--max-seq-len-override") + 1] == "24576"
-    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 512
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 1216
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 768, 16376) == 768
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 32768) == 0
+    cmd32, common32, _ = bench_ab.build_preset(custom_args, 32768)
+    assert common32["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
+    assert cmd32[cmd32.index("--moe-hybrid-max-fetch") + 1] == "3"
 
     # Verify actual child environments neutralize every hostile inherited env var on BOTH arms
     arm_a_env = {**os.environ, **common_env, **bench_ab.OFF_TRACK1_ENV}
@@ -1595,6 +1604,7 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
     assert merged[merged.index("--moe-cache-size") + 1] == "1216"
 
     # Actual serve-config output across 16, 24, 32 GB for nemochonk-nano-95b has zero duplicate flags
+    # and emits matching per-tier FREETOKEN_MTP_EXPERTS_CPU / slots / max_fetch
     for vram in (16, 24, 32):
         args = SimpleNamespace(
             model="nemochonk-nano-95b",
@@ -1611,3 +1621,12 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
         toks = doc["server_flags"].split()
         for flag in ("--num-pages", "--max-seq-len-override", "--max-prefill-length", "--moe-hybrid-max-fetch"):
             assert toks.count(flag) == 1, (vram, flag, toks)
+        if vram == 16:
+            assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
+            assert toks[toks.index("--moe-cache-size") + 1] == "1216"
+            assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "2"
+            assert "--moe-cache-auto" not in toks
+        else:
+            assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
+            assert "--moe-cache-auto" in toks
+            assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "3"
