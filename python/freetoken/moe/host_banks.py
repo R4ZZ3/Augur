@@ -110,7 +110,12 @@ def _env_born_pinned() -> bool | None:
 def born_pinned_default() -> bool:
     """Whether PINNED serving banks use cudaHostAlloc instead of mmap + register-after-fill.
 
-    Off by default: registered mmaps already read at the PCIe roofline and lazy mmaps commit pages only on fill. ``FREETOKEN_BANK_CUDA_ALLOC`` overrides."""
+    Off by default (opt-in via ``FREETOKEN_BANK_CUDA_ALLOC=1``; vetoed when
+    ``FREETOKEN_SKIP_BANK_PIN=1``). On Windows WDDM, opt-in ``FREETOKEN_BANK_CUDA_ALLOC=1``
+    avoids ``cudaHostRegister`` staging overhead (~23.2 GB/s vs ~7.5 GB/s measured on
+    RTX 4080 PCIe 4.0 x16)."""
+    if os.environ.get("FREETOKEN_SKIP_BANK_PIN", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
     env = _env_born_pinned()
     if env is not None:
         return env
@@ -132,7 +137,7 @@ class HostBank:
         if backing is None:
             plan = _requested_residency
             # a plan with non-pinned labels vetoes born-pinned: cudaHostAlloc spends the pin quota the plan exists to save
-            born = _env_born_pinned() and (plan is None or not plan.has_unpinned)
+            born = born_pinned_default() and (plan is None or not plan.has_unpinned)
             backing = "cuda" if born else "mmap"
         assert backing in ("mmap", "cuda"), backing
         elsize = torch.empty((), dtype=dtype).element_size()

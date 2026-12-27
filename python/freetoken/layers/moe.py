@@ -290,7 +290,8 @@ class OffloadMoELayer(MoELayer):
         if cache.is_cpu_layer(self.layer_id):
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
-            return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
+            exec_layer_id = self.layer_id + getattr(cache, "cpu_exec_layer_offset", 0)
+            return executor.decode(exec_layer_id, hidden_states, topk_weights, topk_ids)
         hooks = cache.decode_hooks
         if hooks is not None:
             hooks.observe(self.layer_id, observe_hidden if observe_hidden is not None else hidden_states, router_logits, topk_ids)
@@ -421,6 +422,20 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        sparse_env = os.environ.get("FREETOKEN_SPARSE_PREFILL", "1") != "0"
+        if (
+            cache.prefill_overlap
+            and sparse_env
+            and self.quant_method.kernel.name == "crelu2"
+            and self.layer_id not in cache._unpinned_layers
+            and len(getattr(cache, "pool_sizes", [cache.cache_size])) == 1
+            and cache.cache_size >= self.num_experts
+            and hidden_states.shape[0] <= 128
+        ):
+            # Single-pool only: all layers share the same batch token count T and pool capacity
+            # (>= num_experts), so T <= 128 routes cleanly through sparse prefill without touching
+            # overlap buffers; multi-pool caches stay on normal double-buffered staging.
+            return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache, step)
@@ -438,17 +453,70 @@ class OffloadMoELayer(MoELayer):
             return out
         # Token-sparse demand-copy prefill: when prefill_overlap is off, avoid copying all
         # num_experts on short/medium prompts (or sub-layer offloaded caches like MTP).
-        sparse_env = os.environ.get("FREETOKEN_SPARSE_PREFILL", "1") != "0"
         if cache.cache_size < self.num_experts:
+            if callable(getattr(cache, "is_cpu_layer", None)) and cache.is_cpu_layer(self.layer_id):
+                T = hidden_states.shape[0]
+                donor = getattr(cache, "_prefill_donor_cache", None)
+                if T > 16 and donor is not None and donor._stage_fits(1):
+                    stage_views = donor.stage_views(0, 0)
+                    cache_schema = getattr(cache, "bank_schema", None)
+                    donor_schema = getattr(donor, "bank_schema", None)
+                    donor_ok = (
+                        (cache_schema is None or donor_schema is None or tuple(cache_schema) == tuple(donor_schema))
+                        and len(cache.banks) == len(stage_views)
+                        and all(
+                            per_layer[self.layer_id].shape == view.shape
+                            and per_layer[self.layer_id].dtype == view.dtype
+                            for (per_layer, _), view in zip(cache.banks, stage_views)
+                        )
+                    )
+                    if donor_ok:
+                        if donor.prefill_copy_stream is not None:
+                            torch.cuda.current_stream(donor.device).wait_stream(donor.prefill_copy_stream)
+                        donor._invalidate_prefill_buffer(0, 0)
+                        donor._prefill_buffer_layer[0] = None
+                        donor._prefill_buffer_released[0] = True
+                        for (per_layer, _), view in zip(cache.banks, stage_views):
+                            if view.numel() == 0:
+                                continue
+                            view.copy_(per_layer[self.layer_id])
+                        return self._expert_gemm(
+                            cache,
+                            hidden_states,
+                            topk_weights,
+                            topk_ids,
+                            views=stage_views,
+                            n=self.num_experts,
+                            alphas=None,
+                            is_prefill=True,
+                        )
+                executor = cache.cpu_executor
+                assert executor is not None, "CPU MoE executor was not initialized"
+                exec_layer_id = self.layer_id + getattr(cache, "cpu_exec_layer_offset", 0)
+                step_t = max(1, executor.max_tokens)
+                if T <= step_t:
+                    return executor.decode(exec_layer_id, hidden_states, topk_weights, topk_ids)
+                outs = [
+                    executor.decode(
+                        exec_layer_id,
+                        hidden_states[s : s + step_t],
+                        topk_weights[s : s + step_t],
+                        topk_ids[s : s + step_t],
+                    )
+                    for s in range(0, T, step_t)
+                ]
+                return torch.cat(outs, dim=0)
             return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
+        pool_cap = cache.pool_slots(self.layer_id) if callable(getattr(cache, "pool_slots", None)) else cache.cache_size
         if (
             sparse_env
             and self.quant_method.kernel.name == "crelu2"
             and self.layer_id not in cache._unpinned_layers
+            and pool_cap >= self.top_k
             and hidden_states.shape[0] <= 256
         ):
             uniq_n = int(torch.unique(topk_ids).numel())
-            if uniq_n <= cache.cache_size and uniq_n <= int(self.num_experts * 0.85):
+            if uniq_n <= int(self.num_experts * 0.85):
                 return self._prefill_sparse(cache, hidden_states, topk_weights, topk_ids)
         try:
             cache.materialize_layer(self.layer_id)
@@ -502,7 +570,9 @@ class OffloadMoELayer(MoELayer):
         T = hidden_states.shape[0]
         prev_learned = cache.learned_evict
         cache.learned_evict = None
-        max_q = min(cache.cache_size, 512)
+        pool_cap = cache.pool_slots(self.layer_id) if callable(getattr(cache, "pool_slots", None)) else cache.cache_size
+        max_q = min(pool_cap, 512)
+        assert max_q >= self.top_k, f"_prefill_sparse pool capacity {pool_cap} < top_k {self.top_k}"
         try:
             uniq, inv = torch.unique(topk_ids, return_inverse=True)
             if int(uniq.numel()) <= max_q:

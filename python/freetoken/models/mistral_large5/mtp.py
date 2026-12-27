@@ -73,12 +73,16 @@ class MistralLarge5MTPDraft(BaseOP):
             num_layers=1,
         )
         self.config = draft_config(config)
+        mtp_experts_cpu = os.environ.get("FREETOKEN_MTP_EXPERTS_CPU", "0").strip() == "1"
         mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
-        layer_cfg = (
-            dataclasses.replace(self.config, moe_strategy="offload")
-            if mtp_offload_slots > 0
-            else self.config
-        )
+        if mtp_experts_cpu and mtp_offload_slots > 0:
+            raise ValueError("FREETOKEN_MTP_EXPERTS_CPU=1 and FREETOKEN_MTP_OFFLOAD_SLOTS>0 are mutually exclusive")
+        if mtp_experts_cpu:
+            layer_cfg = dataclasses.replace(self.config, moe_strategy="cpu", decode_target="cpu")
+        elif mtp_offload_slots > 0:
+            layer_cfg = dataclasses.replace(self.config, moe_strategy="offload")
+        else:
+            layer_cfg = self.config
         hidden = args.hidden_size
         self.mtp_linear = LinearReplicated(2 * hidden, hidden, has_bias=False)
         self.mtp_norm_e = RMSNorm(hidden, eps=args.norm_eps)
@@ -111,13 +115,45 @@ class MistralLarge5MTPDraft(BaseOP):
                 finalize()
         from freetoken.moe.expert_banks import attach_resident_banks, build_expert_banks
 
-        # packed by the layer's own expert method; opt-in FREETOKEN_MTP_OFFLOAD_SLOTS>0 keeps
-        # MTP's 512 routed experts (1.59 GiB) in pinned host RAM with a dedicated small GPU cache.
+        # packed by the layer's own expert method; opt-in FREETOKEN_MTP_EXPERTS_CPU=1 keeps
+        # MTP's 512 routed experts (1.64 GiB) in pageable host RAM (0 MiB pinned RAM, 0 GPU slots)
+        # executed by the CPU MoE pool, while FREETOKEN_MTP_OFFLOAD_SLOTS>0 uses pinned RAM + GPU cache.
         moe = layer_moe = draft.layers.op_list[0].experts
+        mtp_experts_cpu = os.environ.get("FREETOKEN_MTP_EXPERTS_CPU", "0").strip() == "1"
         mtp_offload_slots = int(os.environ.get("FREETOKEN_MTP_OFFLOAD_SLOTS", "0") or "0")
         if mtp_offload_slots < 0:
             raise ValueError(f"FREETOKEN_MTP_OFFLOAD_SLOTS must be >= 0 (got {mtp_offload_slots})")
-        if mtp_offload_slots > 0:
+        if mtp_experts_cpu and mtp_offload_slots > 0:
+            raise ValueError("FREETOKEN_MTP_EXPERTS_CPU=1 and FREETOKEN_MTP_OFFLOAD_SLOTS>0 are mutually exclusive")
+        if mtp_experts_cpu:
+            from freetoken.moe.host_banks import HostResidency
+            from freetoken.moe.offload_cache import OffloadMoeCache
+            from freetoken.utils import init_logger
+
+            banks = build_expert_banks(
+                moe.quant_method, 1, iter_mtp_expert_pieces(model_path), device=device, resident=False, pin=False
+            )
+            mtp_cache = OffloadMoeCache(
+                num_layers=1,
+                num_experts=moe.num_experts,
+                cache_size=1,
+                device=device,
+                quant_format=banks.quant_format,
+                layout=banks.layout,
+                decode_target="cpu",
+                prefill_overlap=False,
+                allow_sublayer=True,
+            )
+            mtp_cache.cpu_layer_ids = frozenset({0})
+            mtp_cache.set_bank_sources(banks.sources, layer_residency=[HostResidency.PAGEABLE.value])
+            layer_moe.offload_cache = mtp_cache
+            draft._mtp_offload_cache = mtp_cache
+            draft._mtp_cpu_layer = layer_moe
+            init_logger(__name__).info(
+                "mistral_large5 MTP draft experts placed in pageable host RAM for CPU MoE execution "
+                "(0 MiB pinned RAM, ~1.64 GiB GPU VRAM freed)"
+            )
+        elif mtp_offload_slots > 0:
             min_mtp_slots = int(moe.top_k) * 4
             if mtp_offload_slots < min_mtp_slots:
                 raise ValueError(

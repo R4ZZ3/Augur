@@ -212,6 +212,7 @@ class OffloadMoeCache:
         # Attached by the engine for decode_target == "cpu" (CpuMoeExecutor); None
         # for the GPU decode path.
         self.cpu_executor = None
+        self.cpu_exec_layer_offset = 0
         # MoE layer ids whose decode runs on the CPU executor; the rest use the GPU
         # offload/PCIe path. Set by the engine after construction (empty = all-GPU,
         # all layers = the plain --moe-strategy cpu case).
@@ -800,7 +801,7 @@ class OffloadMoeCache:
         self.gate_up_alpha = gate_up_alpha.to(self.device)
         self.down_alpha = down_alpha.to(self.device)
 
-    def set_cpu_executor(self, executor) -> None:
+    def set_cpu_executor(self, executor, *, layer_offset: int = 0) -> None:
         """Attach the CPU MoE executor (``decode_target`` in {"cpu", "hybrid"}).
 
         The executor owns the persistent worker pool, the pinned activation/result
@@ -811,6 +812,7 @@ class OffloadMoeCache:
             "set_cpu_executor requires decode_target in {'cpu','hybrid'}"
         )
         self.cpu_executor = executor
+        self.cpu_exec_layer_offset = int(layer_offset)
 
     def is_cpu_layer(self, layer_id: int) -> bool:
         """Whether ``layer_id`` decodes on the CPU executor (vs the GPU offload path)."""
@@ -1323,6 +1325,15 @@ class OffloadMoeCache:
             return
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer
+        if whole:
+            # Whole-layer materialize copies every expert [0..E-1] contiguously into staging buffer 0
+            # (prefill only, never CUDA-graph captured). Direct async DMA saturates the hardware PCIe
+            # copy engine (~23 GB/s vs ~4-5 GB/s for the 8-block SM zero-copy gather kernel).
+            for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
+                if view.numel() == 0:
+                    continue
+                view.copy_(per_layer[layer_id], non_blocking=True)
+            return
         if self._copy_fused_ok:
             from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
 
