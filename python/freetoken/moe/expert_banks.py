@@ -83,6 +83,7 @@ def build_expert_banks(
     layer_sink=None,
     dummy: bool = False,
     resident: bool = False,
+    pin: bool = True,
     layers: list[int] | None = None,
 ) -> ExpertBanks:
     """Fill host banks in the kernel's layout from a stream of expert pieces.
@@ -110,7 +111,8 @@ def build_expert_banks(
         hb = None
         banks = {role: {l: torch.empty(shape, dtype=dtype, device=device) for l in ids} for role, (shape, dtype) in specs.items()}
     else:
-        hb = {role: {l: HostBank(shape, dtype) for l in ids} for role, (shape, dtype) in specs.items()}
+        backing = "mmap" if not pin else None
+        hb = {role: {l: HostBank(shape, dtype, backing=backing) for l in ids} for role, (shape, dtype) in specs.items()}
         banks = {role: {l: b.tensor for l, b in per_layer.items()} for role, per_layer in hb.items()}
     alphas = {
         role: torch.empty(num_layers * E, dtype=spec.dtype, device=device)
@@ -126,7 +128,7 @@ def build_expert_banks(
                 _dummy_fill(role, tensor)
         for alpha in alphas.values():
             alpha.fill_(1.0)
-        if hb is not None and torch.cuda.is_available():
+        if hb is not None and torch.cuda.is_available() and pin:
             pin_banks(hb)
         return ExpertBanks(
             legacy_format_for(method.kind, kernel.name), _sources(),
@@ -161,7 +163,7 @@ def build_expert_banks(
 
     if layer_sink is not None:
         _fill(layer_sink)
-    elif torch.cuda.is_available() and not resident:
+    elif torch.cuda.is_available() and not resident and pin:
         with PinPipeline() as pins:
             _fill(pins)
     else:

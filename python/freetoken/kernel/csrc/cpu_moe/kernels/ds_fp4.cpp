@@ -73,6 +73,135 @@ float dot_dsfp4_avx512(const uint8_t* packed, const uint8_t* scale, const float*
   return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
 }
 
+// 4-row tiled AVX-512 dot: loads xe/xo once across 4 contiguous rows and prefetches 4 rows ahead.
+// Keeps identical even/odd accumulator grouping per row -> bit-exact with dot_dsfp4_avx512.
+CPU_MOE_TARGET("avx512f")
+inline void dsfp4_blk_acc(const uint8_t* pk, float sc, __m512 vxeb, __m512 vxob,
+                          __m512 lut, __m512i loma, __m512& acc) {
+  __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pk)));
+  __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
+  __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
+  __m512 prod = _mm512_fmadd_ps(vlo, vxeb, _mm512_mul_ps(vhi, vxob));
+  acc = _mm512_fmadd_ps(prod, _mm512_set1_ps(sc), acc);
+}
+
+CPU_MOE_TARGET("avx512f")
+inline void dsfp4_blk_x4(const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
+                         float s0, float s1, float s2, float s3,
+                         __m512 vxeb, __m512 vxob, __m512 lut, __m512i loma,
+                         __m512& a0, __m512& a1, __m512& a2, __m512& a3) {
+  dsfp4_blk_acc(p0, s0, vxeb, vxob, lut, loma, a0);
+  dsfp4_blk_acc(p1, s1, vxeb, vxob, lut, loma, a1);
+  dsfp4_blk_acc(p2, s2, vxeb, vxob, lut, loma, a2);
+  dsfp4_blk_acc(p3, s3, vxeb, vxob, lut, loma, a3);
+}
+
+CPU_MOE_TARGET("avx512f")
+void dot4_dsfp4_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
+                       const float* xe, const float* xo, int K, const float* e2m1, const float* e8m0,
+                       bool do_prefetch, float out4[4]) {
+  const __m512 lut = _mm512_loadu_ps(e2m1);
+  const __m512i loma = _mm512_set1_epi32(0xF);
+  __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+  __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+  __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+  __m512 b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+  const uint8_t* p0 = packed;
+  const uint8_t* p1 = packed + row_p;
+  const uint8_t* p2 = packed + 2 * row_p;
+  const uint8_t* p3 = packed + 3 * row_p;
+  const uint8_t* s0 = scale;
+  const uint8_t* s1 = scale + row_s;
+  const uint8_t* s2 = scale + 2 * row_s;
+  const uint8_t* s3 = scale + 3 * row_s;
+  const int nb = K / 32;
+  int b = 0;
+  for (; b + 2 <= nb; b += 2) {
+    const size_t off = (size_t)b * 16;
+    if (do_prefetch && (b & 3) == 0) {
+      const uint8_t* pf = p0 + 4 * row_p + off;
+      _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * row_p), _MM_HINT_T0);
+    }
+    const __m512 vxeb0 = _mm512_loadu_ps(xe + off);
+    const __m512 vxob0 = _mm512_loadu_ps(xo + off);
+    dsfp4_blk_x4(p0 + off, p1 + off, p2 + off, p3 + off,
+                 e8m0[s0[b]], e8m0[s1[b]], e8m0[s2[b]], e8m0[s3[b]],
+                 vxeb0, vxob0, lut, loma, a0, a1, a2, a3);
+    const size_t off1 = off + 16;
+    const __m512 vxeb1 = _mm512_loadu_ps(xe + off1);
+    const __m512 vxob1 = _mm512_loadu_ps(xo + off1);
+    dsfp4_blk_x4(p0 + off1, p1 + off1, p2 + off1, p3 + off1,
+                 e8m0[s0[b + 1]], e8m0[s1[b + 1]], e8m0[s2[b + 1]], e8m0[s3[b + 1]],
+                 vxeb1, vxob1, lut, loma, b0, b1, b2, b3);
+  }
+  for (; b < nb; ++b) {
+    const size_t off = (size_t)b * 16;
+    const __m512 vxeb = _mm512_loadu_ps(xe + off);
+    const __m512 vxob = _mm512_loadu_ps(xo + off);
+    dsfp4_blk_x4(p0 + off, p1 + off, p2 + off, p3 + off,
+                 e8m0[s0[b]], e8m0[s1[b]], e8m0[s2[b]], e8m0[s3[b]],
+                 vxeb, vxob, lut, loma, a0, a1, a2, a3);
+  }
+  out4[0] = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+  out4[1] = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+  out4[2] = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+  out4[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+}
+
+// Sparse 4-row tiled AVX-512 dot over only nonzero 32-element blocks (exact ReLU^2 zero-block skipping).
+CPU_MOE_TARGET("avx512f")
+void dot4_dsfp4_sparse_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
+                              const float* xe, const float* xo, const uint16_t* nz_idx, int nz_cnt,
+                              const float* e2m1, const float* e8m0, bool do_prefetch, float out4[4]) {
+  if (nz_cnt == 0) {
+    out4[0] = out4[1] = out4[2] = out4[3] = 0.0f;
+    return;
+  }
+  const __m512 lut = _mm512_loadu_ps(e2m1);
+  const __m512i loma = _mm512_set1_epi32(0xF);
+  __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+  __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+  __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+  __m512 b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+  const uint8_t* p0 = packed;
+  const uint8_t* p1 = packed + row_p;
+  const uint8_t* p2 = packed + 2 * row_p;
+  const uint8_t* p3 = packed + 3 * row_p;
+  const uint8_t* s0 = scale;
+  const uint8_t* s1 = scale + row_s;
+  const uint8_t* s2 = scale + 2 * row_s;
+  const uint8_t* s3 = scale + 3 * row_s;
+  for (int k = 0; k < nz_cnt; ++k) {
+    const int b = nz_idx[k];
+    const size_t off = (size_t)b * 16;
+    if (do_prefetch && (k & 3) == 0) {
+      const uint8_t* pf = p0 + 4 * row_p + off;
+      _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * row_p), _MM_HINT_T0);
+    }
+    const __m512 vxeb = _mm512_loadu_ps(xe + off);
+    const __m512 vxob = _mm512_loadu_ps(xo + off);
+    if ((b & 1) == 0) {
+      dsfp4_blk_x4(p0 + off, p1 + off, p2 + off, p3 + off,
+                   e8m0[s0[b]], e8m0[s1[b]], e8m0[s2[b]], e8m0[s3[b]],
+                   vxeb, vxob, lut, loma, a0, a1, a2, a3);
+    } else {
+      dsfp4_blk_x4(p0 + off, p1 + off, p2 + off, p3 + off,
+                   e8m0[s0[b]], e8m0[s1[b]], e8m0[s2[b]], e8m0[s3[b]],
+                   vxeb, vxob, lut, loma, b0, b1, b2, b3);
+    }
+  }
+  out4[0] = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+  out4[1] = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+  out4[2] = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+  out4[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+}
+
 // AVX2: a 32-K block is 16 bytes -> two 8-lane halves (8 even + 8 odd each).
 CPU_MOE_TARGET("avx2,fma")
 inline __m256 dsfp4_half_avx2(const uint8_t* pk, const float* xeb, const float* xob, __m256 mag8) {
@@ -262,16 +391,20 @@ class DsFp4Format final : public MoeFormat {
 
 class Mxfp4Crelu2Format final : public MoeFormat {
  public:
-  Mxfp4Crelu2Format(const MoeParams& p, const FormatArgs& a) : MoeFormat(p), dot_(select_dsdot()) {
+  Mxfp4Crelu2Format(const MoeParams& p, const FormatArgs& a)
+      : MoeFormat(p), dot_(select_dsdot()), use_avx512_(pick_isa() >= ISA_AVX512) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     down_ = a.bank("down");
     dn_scale_ = a.bank("down_scale");
     const size_t tokens = p.max_tokens, routes = (size_t)p.max_tokens * p.top_k;
+    nb_i_ = p.I / 32;
     xe_.resize(tokens * (p.H / 2));
     xo_.resize(tokens * (p.H / 2));
     ge_.resize(routes * (p.I / 2));
     go_.resize(routes * (p.I / 2));
+    nz_idx_.resize(routes * (size_t)nb_i_);
+    nz_cnt_.assign(routes, 0);
     for (int i = 0; i < 16; ++i) e2m1_lut_[i] = kE2M1[i];
     for (int i = 0; i < 256; ++i) e8m0_lut_[i] = std::ldexp(1.0f, std::min(i, 254) - 127);
   }
@@ -286,6 +419,16 @@ class Mxfp4Crelu2Format final : public MoeFormat {
 
   void prep_inter(int64_t r, bf16_t* g) override {
     deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
+    // Record nonzero 32-element blocks after ReLU^2 so down() skips all-zero blocks bit-exactly.
+    uint16_t* dst = nz_idx_.data() + (size_t)r * (size_t)nb_i_;
+    int cnt = 0;
+    for (int b = 0; b < nb_i_; ++b) {
+      const bf16_t* gb = g + (size_t)b * 32;
+      uint16_t acc = 0;
+      for (int j = 0; j < 32; ++j) acc |= gb[j];
+      if ((acc & 0x7FFFu) != 0) dst[cnt++] = static_cast<uint16_t>(b);
+    }
+    nz_cnt_[(size_t)r] = cnt;
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float /*w_in*/,
@@ -299,13 +442,28 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     const uint8_t* gp = gu_packed_l + (size_t)e * I * Hh;
     const uint8_t* gs = gu_scale_l + (size_t)e * I * Hs;
     const float lim = p.swiglu_limit;
-    for (int i = i0; i < i1; ++i) {
-      // Match GPU _grouped_decode BF16 output followed by in-place clamp_(0, lim).square_()
-      float v = bf16_to_f32(f32_to_bf16(
-          dot_(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe, xo, H, e2m1_lut_, e8m0_lut_)));
+    auto finish_crelu2 = [lim](float raw) -> bf16_t {
+      float v = bf16_to_f32(f32_to_bf16(raw));
       if (v < 0.0f) v = 0.0f;
       else if (lim > 0.0f && v > lim) v = lim;
-      g[i] = f32_to_bf16(v * v);
+      return f32_to_bf16(v * v);
+    };
+    int i = i0;
+#if CPU_MOE_X86
+    if (use_avx512_) {
+      float out4[4];
+      for (; i + 4 <= i1; i += 4) {
+        dot4_dsfp4_avx512(gp + (size_t)i * Hh, gs + (size_t)i * Hs, (size_t)Hh, (size_t)Hs,
+                          xe, xo, H, e2m1_lut_, e8m0_lut_, i + 8 <= i1, out4);
+        g[i] = finish_crelu2(out4[0]);
+        g[i + 1] = finish_crelu2(out4[1]);
+        g[i + 2] = finish_crelu2(out4[2]);
+        g[i + 3] = finish_crelu2(out4[3]);
+      }
+    }
+#endif
+    for (; i < i1; ++i) {
+      g[i] = finish_crelu2(dot_(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe, xo, H, e2m1_lut_, e8m0_lut_));
     }
   }
 
@@ -313,12 +471,38 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     const int H = p.H, I = p.I, Ih = I / 2, Is = I / 32;
     const uint8_t* dn_packed_l = static_cast<const uint8_t*>(tbl_at(down_, layer));
     const uint8_t* dn_scale_l = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
-    for (int h = h0; h < h1; ++h) {
-      for (int j = 0; j < n; ++j) {
-        const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
-        const uint8_t* dp = dn_packed_l + e * (size_t)H * Ih + (size_t)h * Ih;
-        const uint8_t* ds = dn_scale_l + e * (size_t)H * Is + (size_t)h * Is;
-        out[j * kRowBlock + h - h0] = dot_(dp, ds, ge_.data() + r * Ih, go_.data() + r * Ih, I, e2m1_lut_, e8m0_lut_);
+    // Route-outer / h-inner streams one expert's contiguous [h0..h1) rows sequentially while keeping
+    // its deinterleaved intermediate ge/go pinned in L1 cache.
+    for (int j = 0; j < n; ++j) {
+      const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
+      const uint8_t* dp_e = dn_packed_l + e * (size_t)H * Ih;
+      const uint8_t* ds_e = dn_scale_l + e * (size_t)H * Is;
+      const float* ge = ge_.data() + r * Ih;
+      const float* go = go_.data() + r * Ih;
+      float* out_j = out + j * kRowBlock;
+      const uint16_t* nz = nz_idx_.data() + r * (size_t)nb_i_;
+      const int nzc = nz_cnt_[r];
+      int h = h0;
+#if CPU_MOE_X86
+      if (use_avx512_) {
+        float out4[4];
+        for (; h + 4 <= h1; h += 4) {
+          if (nzc == nb_i_) {
+            dot4_dsfp4_avx512(dp_e + (size_t)h * Ih, ds_e + (size_t)h * Is, (size_t)Ih, (size_t)Is,
+                              ge, go, I, e2m1_lut_, e8m0_lut_, h + 8 <= h1, out4);
+          } else {
+            dot4_dsfp4_sparse_avx512(dp_e + (size_t)h * Ih, ds_e + (size_t)h * Is, (size_t)Ih, (size_t)Is,
+                                     ge, go, nz, nzc, e2m1_lut_, e8m0_lut_, h + 8 <= h1, out4);
+          }
+          out_j[h - h0] = out4[0];
+          out_j[h - h0 + 1] = out4[1];
+          out_j[h - h0 + 2] = out4[2];
+          out_j[h - h0 + 3] = out4[3];
+        }
+      }
+#endif
+      for (; h < h1; ++h) {
+        out_j[h - h0] = dot_(dp_e + (size_t)h * Ih, ds_e + (size_t)h * Is, ge, go, I, e2m1_lut_, e8m0_lut_);
       }
     }
   }
@@ -327,6 +511,8 @@ class Mxfp4Crelu2Format final : public MoeFormat {
 
  private:
   dsdot_fn dot_;
+  bool use_avx512_ = false;
+  int nb_i_ = 0;
   const uint64_t* gate_up_ = nullptr;
   const uint64_t* gu_scale_ = nullptr;
   const uint64_t* down_ = nullptr;
@@ -334,6 +520,8 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   float e2m1_lut_[16];
   float e8m0_lut_[256];
   AlignedVector<float> xe_, xo_, ge_, go_;
+  std::vector<uint16_t> nz_idx_;
+  std::vector<int> nz_cnt_;
 };
 
 }  // namespace

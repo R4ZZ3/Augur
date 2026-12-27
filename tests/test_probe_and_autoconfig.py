@@ -1240,3 +1240,322 @@ def test_spec_route_hooks_begin_copy_returns_none_for_multi_pool_with_prefetch_e
 
     multi_pool_cache = SimpleNamespace(pool_sizes=[256, 256])
     assert hooks.begin_copy(multi_pool_cache, 0) is None
+
+
+def test_born_pinned_default_opt_in_and_skip_pin_veto(monkeypatch):
+    from freetoken.moe import host_banks
+
+    monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
+    monkeypatch.delenv("FREETOKEN_SKIP_BANK_PIN", raising=False)
+    assert host_banks.born_pinned_default() is False
+
+    monkeypatch.setenv("FREETOKEN_BANK_CUDA_ALLOC", "1")
+    assert host_banks.born_pinned_default() is True
+
+    monkeypatch.setenv("FREETOKEN_SKIP_BANK_PIN", "1")
+    assert host_banks.born_pinned_default() is False
+    monkeypatch.delenv("FREETOKEN_SKIP_BANK_PIN", raising=False)
+
+    monkeypatch.setenv("FREETOKEN_BANK_CUDA_ALLOC", "0")
+    assert host_banks.born_pinned_default() is False
+
+
+def test_mtp_cpu_layer_offset_prefill_and_donor_validation(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    calls = []
+
+    class _FakeExec:
+        max_tokens = 4
+
+        def decode(self, layer_id, x, w, ids):
+            calls.append(("cpu", layer_id, x.shape[0]))
+            return x + float(layer_id)
+
+    donor_stage = [torch.zeros((8, 4), dtype=torch.float32)]
+    donor_inval = []
+
+    class _FakeDonor:
+        prefill_copy_stream = None
+        bank_schema = ("gate_up_packed",)
+        _prefill_buffer_layer = [0, None]
+        _prefill_buffer_released = [False, True]
+
+        def _stage_fits(self, n):
+            return True
+
+        def _invalidate_prefill_buffer(self, buf, lid):
+            donor_inval.append((buf, lid))
+
+        def stage_views(self, lid, buf):
+            return tuple(donor_stage)
+
+    src_bank = torch.arange(32, dtype=torch.float32).view(8, 4)
+
+    class _FakeMtpCache:
+        cache_size = 1
+        prefill_overlap = False
+        bank_schema = ("gate_up_packed",)
+        cpu_executor = _FakeExec()
+        cpu_exec_layer_offset = 28
+        _prefill_donor_cache = _FakeDonor()
+        banks = [([src_bank], torch.zeros((1, 4)))]
+
+        def is_cpu_layer(self, lid):
+            return lid == 0
+
+        def prefill_step(self, lid):
+            return lid
+
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.num_experts = 8
+    layer.top_k = 2
+    layer.offload_cache = _FakeMtpCache()
+    layer.quant_method = SimpleNamespace(kernel=SimpleNamespace(name="crelu2"))
+    layer._expert_gemm = lambda c, x, w, ids, **kw: (calls.append(("gpu_stage", x.shape[0], kw["is_prefill"])), x + 100.0)[1]
+
+    # Decode uses layer_id + cpu_exec_layer_offset = 28
+    out_dec = layer._decode_routed(torch.zeros((2, 4)), torch.ones((2, 2)), torch.zeros((2, 2), dtype=torch.int32))
+    assert calls[-1] == ("cpu", 28, 2)
+    assert torch.all(out_dec == 28.0)
+
+    # Small prefill (T <= 16) runs on CPU executor chunked to max_tokens=4 with layer_offset=28
+    out_small = layer._prefill_routed(torch.zeros((6, 4)), torch.ones((6, 2)), torch.zeros((6, 2), dtype=torch.int32))
+    assert calls[-2:] == [("cpu", 28, 4), ("cpu", 28, 2)]
+    assert out_small.shape == (6, 4)
+
+    # Large prefill (T > 16) with matching donor borrows donor staging buffer and runs GPU prefill GEMM
+    out_big = layer._prefill_routed(torch.zeros((20, 4)), torch.ones((20, 2)), torch.zeros((20, 2), dtype=torch.int32))
+    assert donor_inval == [(0, 0)]
+    assert torch.equal(donor_stage[0], src_bank)
+    assert calls[-1] == ("gpu_stage", 20, True)
+    assert torch.all(out_big == 100.0)
+
+    # Donor mismatch (different dtype or schema) falls back cleanly to CPU executor without touching donor
+    donor_inval.clear()
+    calls.clear()
+    layer.offload_cache._prefill_donor_cache.bank_schema = ("different_role",)
+    out_mismatch = layer._prefill_routed(torch.zeros((20, 4)), torch.ones((20, 2)), torch.zeros((20, 2), dtype=torch.int32))
+    assert donor_inval == []
+    assert all(c[0] == "cpu" and c[1] == 28 for c in calls)
+    assert out_mismatch.shape == (20, 4)
+
+    # Shape/dtype mismatch also falls back cleanly to CPU executor
+    calls.clear()
+    layer.offload_cache._prefill_donor_cache.bank_schema = ("gate_up_packed",)
+    donor_stage[0] = torch.zeros((8, 4), dtype=torch.float16)
+    out_dtype_mismatch = layer._prefill_routed(torch.zeros((20, 4)), torch.ones((20, 2)), torch.zeros((20, 2), dtype=torch.int32))
+    assert donor_inval == []
+    assert all(c[0] == "cpu" and c[1] == 28 for c in calls)
+    assert out_dtype_mismatch.shape == (20, 4)
+
+
+def test_standalone_mtp_cpu_executor_health_and_graph_fallback(monkeypatch):
+    import pytest
+    import torch
+    from types import SimpleNamespace
+    import freetoken.engine.engine as eng_mod
+
+    # 1. Poisoned standalone _mtp_cpu_executor raises via _check_cpu_moe_executors_healthy
+    class _HealthyExec:
+        def __init__(self):
+            self.checked = 0
+
+        def raise_if_unhealthy(self):
+            self.checked += 1
+
+    class _PoisonedExec:
+        def raise_if_unhealthy(self):
+            raise RuntimeError("standalone mtp cpu executor coordinator dead")
+
+    eng = object.__new__(eng_mod.Engine)
+    eng.cpu_moe_executor = _HealthyExec()
+    eng._mtp_cpu_executor = _PoisonedExec()
+    with pytest.raises(RuntimeError, match="standalone mtp cpu executor coordinator dead"):
+        eng._check_cpu_moe_executors_healthy()
+    assert eng.cpu_moe_executor.checked == 1
+
+    # 2. Standalone _init_mtp_standalone_cpu_executor invokes _disable_unsafe_cpu_moe_graphs
+    disabled_calls = []
+
+    class _FakeCpuExec:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+        def graph_capture_safe(self, dtype):
+            return False
+
+    monkeypatch.setattr("freetoken.moe.cpu_executor.CpuMoeExecutor", _FakeCpuExec)
+    monkeypatch.setattr(
+        eng_mod,
+        "_disable_unsafe_cpu_moe_graphs",
+        lambda cfg, ex, dt, grp: disabled_calls.append((cfg, ex, dt, grp)),
+    )
+
+    attached = {}
+
+    class _FakeMtpCache:
+        num_layers = 1
+        decode_target = "cpu"
+        cpu_executor = None
+
+        def set_cpu_executor(self, ex, *, layer_offset=0):
+            self.cpu_executor = ex
+            attached["offset"] = layer_offset
+
+    mtp_cache = _FakeMtpCache()
+    mtp_layer = SimpleNamespace(
+        top_k=10,
+        activation="clamped_relu2_no_mul",
+        apply_router_weight_on_input=False,
+        alpha=1.0,
+        limit=None,
+        quant_method=SimpleNamespace(cpu_spec=lambda: ("mxfp4_crelu2", {})),
+    )
+    eng2 = object.__new__(eng_mod.Engine)
+    eng2.device = torch.device("cpu")
+    eng2.dtype = torch.bfloat16
+    eng2.tp_cpu_group = None
+    eng2.spec = SimpleNamespace(
+        proposer=SimpleNamespace(draft=SimpleNamespace(_mtp_offload_cache=mtp_cache, _mtp_cpu_layer=mtp_layer))
+    )
+    cfg = SimpleNamespace(
+        max_running_req=1,
+        cuda_graph_max_bs=1,
+        cuda_graph_bs=None,
+        decode_rows_per_req=4,
+        moe_cpu_threads=0,
+    )
+    eng2._init_mtp_standalone_cpu_executor(cfg)
+    assert attached["offset"] == 0
+    assert eng2._mtp_cpu_executor is mtp_cache.cpu_executor
+    assert len(disabled_calls) == 1 and disabled_calls[0][1] is eng2._mtp_cpu_executor
+
+
+def test_overlap_short_prompt_uses_sparse_prefill(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    monkeypatch.setenv("FREETOKEN_SPARSE_PREFILL", "1")
+    routed = []
+
+    class _FakeOverlapCache:
+        cache_size = 1216
+        prefill_overlap = True
+        _unpinned_layers = frozenset()
+
+        def prefill_step(self, lid):
+            return lid
+
+        def release_prefill_layer(self, lid, step):
+            pass
+
+        def alphas_for_layer(self, lid):
+            return None
+
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.num_experts = 512
+    layer.top_k = 10
+    layer.offload_cache = _FakeOverlapCache()
+    layer.quant_method = SimpleNamespace(kernel=SimpleNamespace(name="crelu2"))
+    layer._prefill_sparse = lambda c, x, w, ids: (routed.append(("sparse", x.shape[0])), x)[1]
+    layer._wait_prefill_overlap = lambda c, step: (routed.append(("overlap", step)), ())[1]
+    layer._expert_gemm = lambda c, x, w, ids, **kw: x
+
+    layer._prefill_routed(torch.zeros((64, 4)), torch.ones((64, 10)), torch.zeros((64, 10), dtype=torch.int32))
+    layer._prefill_routed(torch.zeros((200, 4)), torch.ones((200, 10)), torch.zeros((200, 10), dtype=torch.int32))
+    assert routed == [("sparse", 64), ("overlap", 0)]
+
+
+def test_multi_pool_short_prefill_overlap_fallback_and_local_pool_sparse_cap(monkeypatch):
+    """Regression: with --moe-cache-scope per-layer (pool_sizes=[44]*28, global 1,216),
+    T=8 / top_k=10 / 80 distinct IDs must (a) take normal overlap staging when prefill_overlap=True,
+    (b) never call ensure_experts with > 44 IDs when prefill_overlap=False, and
+    (c) fall back to dense materialize_layer when pool_slots < top_k."""
+    import torch
+    from types import SimpleNamespace
+    from freetoken.layers.moe import OffloadMoELayer
+
+    monkeypatch.setenv("FREETOKEN_SPARSE_PREFILL", "1")
+    ensure_sizes = []
+    events = []
+
+    class _MultiPoolCache:
+        def __init__(self, overlap: bool, local_slots: int):
+            self.cache_size = 1216
+            self.pool_sizes = [local_slots] * 28
+            self.prefill_overlap = overlap
+            self._unpinned_layers = frozenset()
+            self.learned_evict = None
+            self._local = local_slots
+
+        def pool_slots(self, lid):
+            return self._local
+
+        def prefill_step(self, lid):
+            return lid
+
+        def release_prefill_layer(self, lid, step):
+            pass
+
+        def alphas_for_layer(self, lid):
+            return None
+
+        def alphas_for_slots(self, lid):
+            return None
+
+        def pool_bank_views(self, lid):
+            return ()
+
+        def stage_views(self, lid, buf):
+            return ()
+
+        def ensure_experts(self, lid, ids):
+            ensure_sizes.append(int(ids.numel()))
+            assert int(ids.numel()) <= self._local, f"ensure_experts exceeded local pool cap: {ids.numel()} > {self._local}"
+
+        def copy_missing(self):
+            pass
+
+        def materialize_layer(self, lid):
+            events.append(("materialize", lid))
+
+    topk_ids_80 = torch.arange(80, dtype=torch.int32).view(8, 10)
+    x8 = torch.zeros((8, 4))
+    w8 = torch.ones((8, 10))
+
+    # Case 1: multi-pool + prefill_overlap=True -> skips T<=128 shortcut, uses normal overlap staging
+    layer = object.__new__(OffloadMoELayer)
+    layer.layer_id = 0
+    layer.num_experts = 512
+    layer.top_k = 10
+    layer.offload_cache = _MultiPoolCache(overlap=True, local_slots=44)
+    layer.quant_method = SimpleNamespace(kernel=SimpleNamespace(name="crelu2"))
+    layer._wait_prefill_overlap = lambda c, step: (events.append(("overlap", step)), ())[1]
+    layer._expert_gemm = lambda c, x, w, ids, **kw: x
+    out1 = layer._prefill_routed(x8, w8, topk_ids_80)
+    assert out1.shape == (8, 4)
+    assert events == [("overlap", 0)]
+    assert ensure_sizes == []
+
+    # Case 2: multi-pool + prefill_overlap=False -> sparse chunks strictly <= 44 local slots (2 calls of 40)
+    events.clear()
+    layer.offload_cache = _MultiPoolCache(overlap=False, local_slots=44)
+    out2 = layer._prefill_routed(x8, w8, topk_ids_80)
+    assert out2.shape == (8, 4)
+    assert ensure_sizes == [40, 40]
+    assert events == []
+
+    # Case 3: pool_slots < top_k (cannot fit even 1 token) -> falls back to dense materialize_layer
+    ensure_sizes.clear()
+    events.clear()
+    layer.offload_cache = _MultiPoolCache(overlap=False, local_slots=8)
+    out3 = layer._prefill_routed(x8, w8, topk_ids_80)
+    assert out3.shape == (8, 4)
+    assert ensure_sizes == []
+    assert events == [("materialize", 0)]

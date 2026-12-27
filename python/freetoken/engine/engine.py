@@ -576,6 +576,7 @@ class Engine:
         self._post_weights_free = post_weights_free
         self.moe_offload_cache = None
         self.cpu_moe_executor = None
+        self._mtp_cpu_executor = None
         self.decode_hooks = _load_decode_hooks(config)
         self._hooks_uid: int | None = None
         self._hooks_step = 0
@@ -596,6 +597,8 @@ class Engine:
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
             logger.info_rank0(memory_phase(self.device, "after_moe_cache"))
+        else:
+            self._init_mtp_standalone_cpu_executor(config)
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
         logger.info_rank0(memory_phase(self.device, "after_prepare"))
@@ -1088,6 +1091,8 @@ class Engine:
         assert len(layers) == config.model_config.num_moe_layers
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)
+        else:
+            self._init_mtp_standalone_cpu_executor(config, donor_cache=cache)
         if decode_target == "hybrid":
             self._resolve_hybrid_fetch(config, cache)
         if locked_fetch:
@@ -1238,8 +1243,34 @@ class Engine:
             graph_enabled = config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
+        exec_cache = cache
+        mtp_cache, mtp_layer = self._pending_mtp_cpu_cache()
+        mtp_offset = None
+        if mtp_cache is not None and mtp_layer is not None:
+            mtp_spec = mtp_layer.quant_method.cpu_spec()
+            compatible = (
+                int(mtp_layer.top_k) == int(sample.top_k)
+                and mtp_layer.activation == sample.activation
+                and bool(mtp_layer.apply_router_weight_on_input) == bool(sample.apply_router_weight_on_input)
+                and int(mtp_cache.num_experts) == int(cache.num_experts)
+                and set(mtp_cache.bank_sources) == set(cache.bank_sources)
+            )
+            if compatible:
+                class _CombinedCpuCacheView:
+                    def __init__(self, base, extra):
+                        self.num_layers = int(base.num_layers) + int(extra.num_layers)
+                        self.num_experts = int(base.num_experts)
+                        self.quant_format = base.quant_format
+                        self.bank_sources = {
+                            k: list(v) + list(extra.bank_sources[k])
+                            for k, v in base.bank_sources.items()
+                        }
+                exec_cache = _CombinedCpuCacheView(cache, mtp_cache)
+                layer_formats = layer_formats + [mtp_spec] * int(mtp_cache.num_layers)
+                mtp_offset = int(cache.num_layers)
+                max_tokens = max(max_tokens, 32)
         executor = CpuMoeExecutor(
-            cache,
+            exec_cache,
             top_k=sample.top_k,
             activation=sample.activation,
             apply_router_weight_on_input=sample.apply_router_weight_on_input,
@@ -1254,8 +1285,63 @@ class Engine:
         )
         cache.set_cpu_executor(executor)
         self.cpu_moe_executor = executor
+        if mtp_cache is not None:
+            mtp_cache._prefill_donor_cache = cache
+            if mtp_offset is not None:
+                mtp_cache.set_cpu_executor(executor, layer_offset=mtp_offset)
+                logger.info_rank0(
+                    f"MTP CPU MoE layer attached to shared target CpuMoeExecutor (layer_offset={mtp_offset}, max_tokens={max_tokens})"
+                )
+            else:
+                self._init_mtp_standalone_cpu_executor(config)
         if graph_enabled:
             _disable_unsafe_cpu_moe_graphs(config, executor, self.dtype, self.tp_cpu_group)
+
+    def _pending_mtp_cpu_cache(self):
+        draft = getattr(getattr(self.spec, "proposer", None), "draft", None)
+        if draft is None:
+            return None, None
+        mtp_cache = getattr(draft, "_mtp_offload_cache", None)
+        mtp_layer = getattr(draft, "_mtp_cpu_layer", None)
+        if mtp_cache is not None and mtp_cache.decode_target == "cpu" and mtp_cache.cpu_executor is None:
+            return mtp_cache, mtp_layer
+        return None, None
+
+    def _init_mtp_standalone_cpu_executor(self, config: EngineConfig, donor_cache=None) -> None:
+        mtp_cache, mtp_layer = self._pending_mtp_cpu_cache()
+        if mtp_cache is None or mtp_layer is None:
+            return
+        from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+        max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
+        max_tokens = max(max_tokens * config.decode_rows_per_req, 32)
+        if config.cuda_graph_bs is not None:
+            graph_enabled = bool(config.cuda_graph_bs)
+        else:
+            graph_enabled = config.cuda_graph_max_bs is None or config.cuda_graph_max_bs > 0
+        executor = CpuMoeExecutor(
+            mtp_cache,
+            top_k=mtp_layer.top_k,
+            activation=mtp_layer.activation,
+            apply_router_weight_on_input=mtp_layer.apply_router_weight_on_input,
+            num_threads=config.moe_cpu_threads,
+            max_tokens=max_tokens,
+            device=self.device,
+            activation_dtype=self.dtype,
+            graph_enabled=graph_enabled,
+            swiglu_alpha=float(mtp_layer.alpha),
+            swiglu_limit=mtp_layer.limit,
+            layer_formats=[mtp_layer.quant_method.cpu_spec()] * int(mtp_cache.num_layers),
+        )
+        mtp_cache.set_cpu_executor(executor, layer_offset=0)
+        if donor_cache is not None:
+            mtp_cache._prefill_donor_cache = donor_cache
+        self._mtp_cpu_executor = executor
+        if graph_enabled:
+            _disable_unsafe_cpu_moe_graphs(config, executor, self.dtype, self.tp_cpu_group)
+        logger.info_rank0(
+            f"MTP CPU MoE layer initialized with standalone CpuMoeExecutor (max_tokens={max_tokens})"
+        )
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
@@ -1523,15 +1609,21 @@ class Engine:
         fixed, per_token = self.spec.budget(config)
         return fixed, per_token * config.page_size
 
+    def _check_cpu_moe_executors_healthy(self) -> None:
+        seen: set[int] = set()
+        for ex in (getattr(self, "cpu_moe_executor", None), getattr(self, "_mtp_cpu_executor", None)):
+            if ex is not None and id(ex) not in seen:
+                seen.add(id(ex))
+                # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
+                # -> stale expert outputs) as a loud error instead of silent corruption.
+                ex.raise_if_unhealthy()
+
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
             logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
-        if self.cpu_moe_executor is not None:
-            # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
-            # -> stale expert outputs) as a loud error instead of silent corruption.
-            self.cpu_moe_executor.raise_if_unhealthy()
+        self._check_cpu_moe_executors_healthy()
         return logits
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
@@ -1563,6 +1655,7 @@ class Engine:
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
+            self._check_cpu_moe_executors_healthy()
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
     def _hooks_before_forward(self, hooks: DecodeHooks, batch: Batch) -> torch.Tensor | None:
