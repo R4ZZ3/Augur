@@ -985,10 +985,18 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPARSE_PREFILL"] == "1"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_PREFETCH"] == "0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_STAGE"] == "0"
-    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_HYBRID_3WAY"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ADMIT_GATE"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_VICTIM_QUEUE"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ROW_WEIGHT"] == "1.0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_FETCH_SCRATCH"] == "4"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "2"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_HYBRID_FETCH"] == "recency"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
     assert doc16["settings"]["opt_in_auto_split_env"] is None
     assert "--slots 512" in (doc16["bench_command"] or "")
 
@@ -1043,9 +1051,14 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         "FREETOKEN_SPEC_PREFETCH": "1",
         "FREETOKEN_SPEC_STAGE": "1",
         "FREETOKEN_SPEC_HYBRID_3WAY": "1",
+        "FREETOKEN_SPEC_ADMIT_GATE": "1",
+        "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
+        "FREETOKEN_OVERLAP_RESIDENT": "1",
+        "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
         "FREETOKEN_SPEC_AUTO_SPLIT": "1",
         "FREETOKEN_MTP_OFFLOAD_SLOTS": "64",
         "FREETOKEN_HYBRID_FETCH": "freq",
+        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "1",
     }.items():
         monkeypatch.setenv(k, v)
 
@@ -1091,10 +1104,25 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         assert env_dict["FREETOKEN_SPEC_EMA_ONLY"] == "0"
         assert env_dict["FREETOKEN_SPEC_PREFETCH"] == "0"
         assert env_dict["FREETOKEN_SPEC_STAGE"] == "0"
-        assert env_dict["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
         assert env_dict["FREETOKEN_HYBRID_FETCH"] == "recency"
         assert env_dict["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
         assert env_dict["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
+        assert env_dict["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+    # Arm A (Plain LRU) disables all Track 1 flags even under hostile inherited env
+    assert arm_a_env["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
+    assert arm_a_env["FREETOKEN_SPEC_ADMIT_GATE"] == "0"
+    assert arm_a_env["FREETOKEN_SPEC_VICTIM_QUEUE"] == "0"
+    assert arm_a_env["FREETOKEN_OVERLAP_RESIDENT"] == "0"
+    assert arm_a_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "0"
+    # Arm B (Augur) enables Track 1 3-way hybrid + default_v2_d96 predictor
+    assert arm_b_env["FREETOKEN_SPEC_HYBRID_3WAY"] == "1"
+    assert arm_b_env["FREETOKEN_SPEC_ADMIT_GATE"] == "1"
+    assert arm_b_env["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
+    assert arm_b_env["FREETOKEN_SPEC_VICTIM_QUEUE"] == "1"
+    assert arm_b_env["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert arm_b_env["FREETOKEN_SPEC_ROW_WEIGHT"] == "1.0"
+    assert arm_b_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "4"
+    assert arm_b_env["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "2"
     assert arm_b_env["FREETOKEN_SPEC_PREDICTOR"] == uri_def
 
     def _build_nc_hooks(child_env: dict[str, str]):
@@ -1196,3 +1224,19 @@ def test_sep_v10_fut_only_checkpoint_forces_prefetch_and_stage_off(tmp_path, mon
         torch.zeros(4, dtype=torch.long),
     )
     assert int(hooks.learned.valid.item()) == 1
+
+
+def test_spec_route_hooks_begin_copy_returns_none_for_multi_pool_with_prefetch_events():
+    """Verify SpecRouteHooks.begin_copy returns None cleanly (not a broken closure) when
+    prefetch events are active and the cache has multiple pools."""
+    from types import SimpleNamespace
+    from freetoken.moe.spec_routes import SpecRouteHooks
+
+    hooks = object.__new__(SpecRouteHooks)
+    hooks.stage = False
+    hooks.events = [object(), object()]
+    hooks.defer = False
+    hooks.lead = 1
+
+    multi_pool_cache = SimpleNamespace(pool_sizes=[256, 256])
+    assert hooks.begin_copy(multi_pool_cache, 0) is None
