@@ -140,7 +140,7 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   (`--speculative-algorithm mtp --speculative-num-steps 3` reads the `mtp_*` weights) and MXFP4
   experts (`58.9 GiB` total, `44.6 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
   experts, `top_k=10`). On 16 GB VRAM + 64 GB RAM consumer hosts (e.g. RTX 4080), serve with
-  `--text-model-only --embed-weights host --max-prefill-length 1536 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
+  `--text-model-only --embed-weights host --max-prefill-length 1536 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3` (use `--max-prefill-length 1024` if tighter VRAM headroom or output sensitivity matters)
   (on 24 GB+ / 32 GB RTX 5090 tiers use `--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3` [experimental `6`/`8` on PCIe Gen5], with resident GPU MTP) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
   Windows host), `FREETOKEN_MTP_EXPERTS_CPU=auto` (default when unset: automatically places MTP's 512 experts in pageable host
   RAM on `<22 GiB` hybrid GPUs via the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for

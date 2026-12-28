@@ -7,8 +7,10 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA required for Triton MXFP4 grouped prefill tests", allow_module_level=True)
 
+from freetoken.moe import fused_crelu2 as fc
 from freetoken.moe.fused_crelu2 import (
     _CRELU2_GROUPED_MIN_ROUTES,
+    _crelu2_routes,
     routed_experts_crelu2,
     routed_experts_crelu2_prefill,
 )
@@ -144,15 +146,70 @@ def test_crelu2_prefill_negative_slot_fallback(monkeypatch):
     assert torch.equal(cand, gemv)
 
 
+def test_crelu2_prefill_rejects_oob_ids_and_invalid_num_rows(monkeypatch):
+    """Fail closed before launching either kernel on OOB IDs (including short inputs & mixed -1/E) or invalid num_rows."""
+    E, H, I, top_k = 32, 256, 256, 10
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=101)
+    calls = {"grouped": 0, "decode": 0}
+
+    def _fail_grouped(*args, **kwargs):
+        calls["grouped"] += 1
+        raise AssertionError("_grouped_prefill must not be invoked on invalid inputs")
+
+    def _fail_decode(*args, **kwargs):
+        calls["decode"] += 1
+        raise AssertionError("_grouped_decode must not be invoked on invalid inputs")
+
+    monkeypatch.setattr(fc, "_grouped_prefill", _fail_grouped)
+    monkeypatch.setattr(fc, "_grouped_decode", _fail_decode)
+
+    # 1. ID == E above threshold
+    x_long = torch.randn((140, H), dtype=torch.bfloat16, device="cuda")
+    w_long = torch.ones((140, top_k), dtype=torch.float32, device="cuda")
+    ids_oob = torch.zeros((140, top_k), dtype=torch.int64, device="cuda")
+    ids_oob[5, 3] = E
+    with pytest.raises(ValueError, match="out of range"):
+        routed_experts_crelu2_prefill(x_long, ids_oob, w_long, gu, gus, dn, dns, 16.0, E)
+
+    # 2. Mixed -1 and E (must still reject, never fall back to GEMV!)
+    ids_mixed = ids_oob.clone()
+    ids_mixed[0, 0] = -1
+    with pytest.raises(ValueError, match="out of range"):
+        routed_experts_crelu2_prefill(x_long, ids_mixed, w_long, gu, gus, dn, dns, 16.0, E)
+
+    # 3. Short input below threshold with ID == E (must reject before fallback!)
+    x_short = torch.randn((4, H), dtype=torch.bfloat16, device="cuda")
+    w_short = torch.ones((4, top_k), dtype=torch.float32, device="cuda")
+    ids_short_oob = torch.zeros((4, top_k), dtype=torch.int32, device="cuda")
+    ids_short_oob[1, 2] = E
+    with pytest.raises(ValueError, match="out of range"):
+        routed_experts_crelu2_prefill(x_short, ids_short_oob, w_short, gu, gus, dn, dns, 16.0, E)
+
+    # 4. Invalid num_rows (0, -1, E+1) and mismatched bank capacities
+    ids_ok = torch.zeros((4, top_k), dtype=torch.int32, device="cuda")
+    for bad_rows in (0, -1, E + 1):
+        with pytest.raises(ValueError, match="invalid num_rows"):
+            routed_experts_crelu2_prefill(x_short, ids_ok, w_short, gu, gus, dn, dns, 16.0, bad_rows)
+    with pytest.raises(ValueError, match="invalid num_rows"):
+        routed_experts_crelu2_prefill(x_short, ids_ok, w_short, gu[:16], gus, dn, dns, 16.0, 16)
+
+    # 5. Invalid BM override
+    monkeypatch.setenv("FREETOKEN_CRELU2_PREFILL_BM", "24")
+    ids_long_ok = torch.zeros((140, top_k), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="FREETOKEN_CRELU2_PREFILL_BM"):
+        routed_experts_crelu2_prefill(x_long, ids_long_ok, w_long, gu, gus, dn, dns, 16.0, E)
+
+    assert calls == {"grouped": 0, "decode": 0}
+
+
 def test_crelu2_gemv_subchunk_512_bit_exact():
-    """Verify 512-token sub-chunking in routed_experts_crelu2 is bit-identical to unchunked slices."""
+    """Verify 512-token sub-chunking in routed_experts_crelu2 matches direct unchunked _crelu2_routes."""
     E, H, I, top_k, T = 32, 256, 256, 10, 520
     gu, gus, dn, dns = _make_banks(E, H, I, seed=512)
     x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda") * 0.2
     ids = torch.randint(0, E, (T, top_k), dtype=torch.int32, device="cuda")
     w = torch.rand((T, top_k), dtype=torch.float32, device="cuda") * 0.5
 
-    full = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
-    part1 = routed_experts_crelu2(x[:512], ids[:512], w[:512], gu, gus, dn, dns, 16.0)
-    part2 = routed_experts_crelu2(x[512:], ids[512:], w[512:], gu, gus, dn, dns, 16.0)
-    assert torch.equal(full, torch.cat([part1, part2], dim=0))
+    subchunked = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    unchunked = _crelu2_routes(x, ids, w, gu, gus, dn, dns, 16.0).sum(dim=1).to(x.dtype)
+    assert torch.equal(subchunked, unchunked)

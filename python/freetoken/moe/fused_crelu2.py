@@ -96,63 +96,25 @@ def routed_experts_crelu2_split(
 
 
 _CRELU2_GROUPED_MIN_ROUTES = 1280
+_VALID_PREFILL_BM = (16, 32, 64)
 
 
-def routed_experts_crelu2_prefill(
-    x: torch.Tensor,             # [T, H] compute dtype
-    topk_ids: torch.Tensor,      # [T, top_k] int32 -> bank row in [0, num_rows)
-    topk_weights: torch.Tensor,  # [T, top_k] fp32 (incl. route_scale)
-    gate_up: torch.Tensor,       # [S, I, H//2] uint8 e2m1 pairs
-    gate_up_scale: torch.Tensor,  # [S, I, H//32] e8m0
-    down: torch.Tensor,          # [S, H, I//2] uint8 e2m1 pairs
-    down_scale: torch.Tensor,    # [S, H, I//32] e8m0
+def _routed_experts_crelu2_prefill_chunk(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down: torch.Tensor,
+    down_scale: torch.Tensor,
     limit: float,
     num_rows: int,
+    cfg: dict,
 ) -> torch.Tensor:
-    """Grouped-GEMM prefill counterpart of :func:`routed_experts_crelu2`.
-
-    Reuses ``_prefill_dsfp4_moe_kernel`` (Tensor-Core grouped GEMM with inline
-    integer E2M1 + E8M0 BF16 dequant) so each expert weight is read once per
-    M-tile instead of once per route. Falls back to the per-route GEMV for
-    short chunks, non-bf16 inputs, or any invalid/negative slot ID; sub-chunks
-    T > 1024 to bound 16 GB WDDM peak transient VRAM to ~100 MiB.
-    """
     T, top_k = topk_ids.shape
-    min_routes = int(os.environ.get("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", str(_CRELU2_GROUPED_MIN_ROUTES)))
-    if (
-        x.dtype != torch.bfloat16
-        or num_rows <= 0
-        or num_rows > int(gate_up.shape[0])
-        or T * top_k < min_routes
-    ):
-        return routed_experts_crelu2(
-            x, topk_ids, topk_weights,
-            gate_up, gate_up_scale, down, down_scale, limit,
-        )
-    topk_ids = topk_ids.to(torch.int32).contiguous()
-    if bool(((topk_ids < 0) | (topk_ids >= num_rows)).any().item()):
-        return routed_experts_crelu2(
-            x, topk_ids, topk_weights,
-            gate_up, gate_up_scale, down, down_scale, limit,
-        )
-    if T > 1024:
-        out_full = torch.empty_like(x)
-        for s in range(0, T, 1024):
-            e = min(T, s + 1024)
-            out_full[s:e] = routed_experts_crelu2_prefill(
-                x[s:e], topk_ids[s:e], topk_weights[s:e],
-                gate_up, gate_up_scale, down, down_scale, limit, num_rows,
-            )
-        return out_full
-
     H = x.shape[1]
     I = gate_up.shape[1]
     routes = T * top_k
-    bm = int(os.environ.get("FREETOKEN_CRELU2_PREFILL_BM", "16"))
-    cfg = dict(
-        BLOCK_SIZE_M=bm, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8,
-        num_warps=8, num_stages=1,
-    )
     sorted_ids, expert_ids, ntpp = moe_align_block_size(topk_ids, cfg["BLOCK_SIZE_M"], num_rows)
     tw = topk_weights.float().reshape(-1).contiguous()
 
@@ -168,6 +130,77 @@ def routed_experts_crelu2_prefill(
         sorted_ids, expert_ids, ntpp, routes, 1, True, cfg,
     )
     return down_out.sum(dim=1).to(x.dtype)
+
+
+def routed_experts_crelu2_prefill(
+    x: torch.Tensor,             # [T, H] compute dtype
+    topk_ids: torch.Tensor,      # [T, top_k] int -> bank row in [0, num_rows) or -1 inactive
+    topk_weights: torch.Tensor,  # [T, top_k] fp32 (incl. route_scale)
+    gate_up: torch.Tensor,       # [S, I, H//2] uint8 e2m1 pairs
+    gate_up_scale: torch.Tensor,  # [S, I, H//32] e8m0
+    down: torch.Tensor,          # [S, H, I//2] uint8 e2m1 pairs
+    down_scale: torch.Tensor,    # [S, H, I//32] e8m0
+    limit: float,
+    num_rows: int,
+) -> torch.Tensor:
+    """Grouped-GEMM prefill counterpart of :func:`routed_experts_crelu2`.
+
+    Reuses ``_prefill_dsfp4_moe_kernel`` (Tensor-Core grouped GEMM with inline
+    integer E2M1 + E8M0 BF16 dequant) so each expert weight is read once per
+    M-tile instead of once per route. Validates ``num_rows``, bank capacities,
+    and positive ID upper bounds fail-closed BEFORE any kernel launch, narrowing,
+    or GEMV fallback; falls back to GEMV only for short chunks, non-bf16 inputs,
+    or negative inactive slots (``-1``). Sub-chunks T > 1024 once after a single
+    parent validation pass to bound 16 GB WDDM peak transient VRAM to ~100 MiB.
+    """
+    bank_caps = (
+        int(gate_up.shape[0]),
+        int(gate_up_scale.shape[0]),
+        int(down.shape[0]),
+        int(down_scale.shape[0]),
+    )
+    min_cap = min(bank_caps)
+    if num_rows <= 0 or num_rows > min_cap or len(set(bank_caps)) != 1:
+        raise ValueError(f"invalid num_rows={num_rows} for bank capacities {bank_caps}")
+
+    if topk_ids.numel() > 0:
+        id_max = int(topk_ids.max().item())
+        if id_max >= num_rows:
+            raise ValueError(f"expert id {id_max} out of range for num_rows={num_rows}")
+        has_neg = int(topk_ids.min().item()) < 0
+    else:
+        has_neg = False
+
+    T, top_k = topk_ids.shape
+    min_routes = int(os.environ.get("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", str(_CRELU2_GROUPED_MIN_ROUTES)))
+    if x.dtype != torch.bfloat16 or has_neg or T * top_k < min_routes:
+        return routed_experts_crelu2(
+            x, topk_ids.to(torch.int32).contiguous(), topk_weights,
+            gate_up, gate_up_scale, down, down_scale, limit,
+        )
+
+    bm = int(os.environ.get("FREETOKEN_CRELU2_PREFILL_BM", "16"))
+    if bm not in _VALID_PREFILL_BM:
+        raise ValueError(f"FREETOKEN_CRELU2_PREFILL_BM must be one of {_VALID_PREFILL_BM}, got {bm}")
+    cfg = dict(
+        BLOCK_SIZE_M=bm, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8,
+        num_warps=8, num_stages=1,
+    )
+    ids_i32 = topk_ids.to(torch.int32).contiguous()
+    if T > 1024:
+        out_full = torch.empty_like(x)
+        for s in range(0, T, 1024):
+            e = min(T, s + 1024)
+            out_full[s:e] = _routed_experts_crelu2_prefill_chunk(
+                x[s:e], ids_i32[s:e], topk_weights[s:e],
+                gate_up, gate_up_scale, down, down_scale, limit, num_rows, cfg,
+            )
+        return out_full
+
+    return _routed_experts_crelu2_prefill_chunk(
+        x, ids_i32, topk_weights,
+        gate_up, gate_up_scale, down, down_scale, limit, num_rows, cfg,
+    )
 
 
 __all__ = ["routed_experts_crelu2", "routed_experts_crelu2_prefill", "routed_experts_crelu2_split"]

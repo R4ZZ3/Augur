@@ -775,7 +775,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                 16, 16384, 16384, 0.86,
                 extra_cli_flags=("--moe-cache-size", "1216", "--moe-hybrid-max-fetch", "2", "--max-prefill-length", "1536", "--num-pages", "16384", "--max-seq-len-override", "16384"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "1"},
-                note="RTX 4080 16 GB + 64 GB RAM (FREETOKEN_MTP_EXPERTS_CPU=1 + 1,216 slots + double-buffered prefill overlap + 1536-tok chunking + max_fetch=2; set FREETOKEN_BANK_CUDA_ALLOC=1 on Windows for 21.5 GB/s PCIe): 1536-tok prefill with GDP/crelu2 peak-VRAM trim cuts TTFT -15.97% and E2E -7.08% on 40-prompt guardrail (Coding TTFT -20.19%, E2E -12.08%; General TTFT -0.15%, peak 15,576 MiB, 40/40 repeat) and TTFT -20.53% / E2E -13.19% on 24 held-out Gnomon v0.6.22 turns (peak 15,574 MiB, 24/24 repeat).",
+                note="RTX 4080 16 GB + 64 GB RAM (latency-oriented 1536-tok chunk default with GDP/crelu2 peak-VRAM trim, FREETOKEN_MTP_EXPERTS_CPU=1, 1,216 slots, double-buffered prefill overlap, max_fetch=2; set FREETOKEN_BANK_CUDA_ALLOC=1 on Windows for 21.5 GB/s PCIe): cuts TTFT -15.97% and E2E -7.08% on 40-prompt guardrail (Coding TTFT -20.19%, E2E -12.08%; General TTFT -0.15%, peak 15,576 MiB, 40/40 repeat) and TTFT -20.53% / E2E -13.19% on 24 held-out Gnomon v0.6.22 turns (peak 15,574 MiB, 24/24 repeat). Pass --max-prefill-length 1024 if memory pressure or output sensitivity matters.",
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,
