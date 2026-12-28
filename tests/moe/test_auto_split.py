@@ -8,8 +8,11 @@ from freetoken.moe.auto_split import (
     build_auto_split_table,
     build_pcie_lut,
     fit_cpu_cost_model,
+    robust_trim_median,
 )
 from freetoken.moe.learned_evict import LearnedEvict, learned_ensure_hybrid
+
+_NEED_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 class _DummyHybridCache:
@@ -195,6 +198,7 @@ def test_fit_cpu_cost_model_and_pcie_lut():
     assert build_pcie_lut({0: 1000.0, 1: 1000.0}, max_f=4) is None
 
 
+@_NEED_CUDA
 @pytest.mark.parametrize("use_queue", [True, False])
 @pytest.mark.parametrize("valid", [1, 0])
 def test_auto_split_deadline_cases(use_queue: bool, valid: int):
@@ -251,6 +255,7 @@ def test_auto_split_deadline_cases(use_queue: bool, valid: int):
     assert int(ci[0, 0].item()) == 10
 
 
+@_NEED_CUDA
 def test_auto_split_ties_and_keep_ordering():
     dev = torch.device("cuda")
     # Two doubles [2, 2]: total R=4, C=40. Fetching 1 drops R to 2 -> max(25, 20)=25 < 40.
@@ -275,6 +280,7 @@ def test_auto_split_ties_and_keep_ordering():
     assert fetched == [11]
 
 
+@_NEED_CUDA
 def test_auto_split_inactive_duplicates_and_neg_lanes():
     dev = torch.device("cuda")
     # CONF_STOP scenario: row 0 has misses [10, 11], duplicated into inactive rows 1..3 while active_rows=1.
@@ -308,6 +314,7 @@ def test_auto_split_inactive_duplicates_and_neg_lanes():
     assert fetched == []
 
 
+@_NEED_CUDA
 @pytest.mark.parametrize("use_queue", [True, False])
 def test_auto_split_gate_rejection_then_later_admission(use_queue: bool):
     dev = torch.device("cuda")
@@ -328,6 +335,7 @@ def test_auto_split_gate_rejection_then_later_admission(use_queue: bool):
     assert cache.slot_for_id[0, 10].item() == -1
 
 
+@_NEED_CUDA
 @pytest.mark.parametrize("use_queue", [True, False])
 @pytest.mark.parametrize("valid", [1, 0])
 def test_auto_split_exhausted_scratch_and_all_protected_victims(use_queue: bool, valid: int):
@@ -355,6 +363,7 @@ def test_auto_split_exhausted_scratch_and_all_protected_victims(use_queue: bool,
     assert ci[:, 1].tolist() == [11, 11, 11]
 
 
+@_NEED_CUDA
 def test_auto_split_cap_zero_and_physical_bounds():
     dev = torch.device("cuda")
     # Explicit cap 0 must fetch ZERO even when max_fetch_override=4 is set.
@@ -387,6 +396,7 @@ def test_auto_split_cap_zero_and_physical_bounds():
     assert len(fetched) == 1
 
 
+@_NEED_CUDA
 def test_auto_split_cuda_graph_replay_with_changing_counts():
     dev = torch.device("cuda")
     cache, rule, num_cached = _make_setup(use_queue=True, scratch_slots=4, p_per_f=25, c_per_r=10)
@@ -447,6 +457,7 @@ def test_auto_split_cuda_graph_replay_with_changing_counts():
     assert fetched == [17]
 
 
+@_NEED_CUDA
 def test_calibrate_auto_split_orchestration_and_state_restore():
     """Verify startup calibration skips locked/unpinned layers, restores all state, and handles budget expiry."""
     import time
@@ -653,7 +664,7 @@ def test_probe_cpu_kind_tiny_geometry_and_interleaved_order_and_restore(monkeypa
             fake_clock[0] += 30_000 + 50_000 * u + 8_000 * max(r - u, 0)
 
     monkeypatch.setattr(mod.time, "perf_counter_ns", lambda: fake_clock[0])
-    stats: dict[tuple[int, int], tuple[float, float]] = {}
+    stats: dict[tuple[int, int], tuple[float, float, int]] = {}
     res = mod._probe_cpu_kind(
         SimpleNamespace(_io=io, _ext=_FakeExt()),
         0,
@@ -673,7 +684,7 @@ def test_probe_cpu_kind_tiny_geometry_and_interleaved_order_and_restore(monkeypa
     # First measured knot is (1,1), last measured knot is also (1,1) (reversed pass).
     assert observed_ur[4] == (1, 1)
     assert observed_ur[-1] == (1, 1)
-    assert stats[(1, 1)] == (80_000.0, 0.0)
+    assert stats[(1, 1)] == (80_000.0, 0.0, 0)
     fit = fit_cpu_cost_model(res)
     assert fit is not None
     assert fit[0] == pytest.approx(30_000.0, rel=1e-5)
@@ -707,3 +718,85 @@ def test_probe_cpu_kind_tiny_geometry_and_interleaved_order_and_restore(monkeypa
     assert (io["x"] == 1.5).all()
     assert (io["w"] == 0.25).all()
     assert (io["y"] == 2.5).all()
+
+
+def test_robust_trim_median_rejects_16x_wddm_jitter_burst():
+    # Exact Elja RTX 5090 WSL2 failure mode: 16x cold WDDM stall burst (983.1 us vs 59.4 us).
+    clean_ns = [58_800.0, 59_100.0, 59_400.0, 59_600.0, 59_900.0, 60_200.0]
+    spiky_10 = clean_ns + [983_100.0, 991_000.0, 978_500.0, 1_010_000.0]
+    rob = robust_trim_median(spiky_10)
+    assert rob is not None
+    med, mad, n_rej = rob
+    assert n_rej == 4
+    assert 58_800.0 <= med <= 60_200.0
+    assert mad < 1_000.0
+
+    # Clean normal jitter must retain all samples (0 rejected).
+    normal = [58_900.0, 59_200.0, 59_400.0, 59_500.0, 59_700.0, 60_100.0, 60_300.0, 59_600.0]
+    rob_n = robust_trim_median(normal)
+    assert rob_n is not None
+    assert rob_n[2] == 0
+    assert rob_n[0] == pytest.approx(59_550.0, rel=1e-4)
+
+    # Single moderate MAD outlier (below 2.5x q25 but > 3.5*1.4826*MAD) is still rejected in pass 2.
+    mad_spike = [59_000.0, 59_200.0, 59_400.0, 59_500.0, 59_600.0, 59_700.0, 59_800.0, 88_000.0]
+    rob_m = robust_trim_median(mad_spike)
+    assert rob_m is not None
+    assert rob_m[2] == 1
+    assert rob_m[0] == pytest.approx(59_500.0, rel=1e-4)
+
+    # Edge cases: allow_zero=True for f=0 baseline, non-finite ignored, empty returns None.
+    assert robust_trim_median([0.0, 0.0, 0.0], allow_zero=False) is None
+    rob_z = robust_trim_median([0.0, 0.0, 0.0, float("nan"), float("inf")], allow_zero=True)
+    assert rob_z == (0.0, 0.0, 0)
+    assert robust_trim_median([]) is None
+
+
+def test_probe_cpu_kind_rejects_injected_16x_stall_burst(monkeypatch):
+    from types import SimpleNamespace
+    from freetoken.moe import auto_split as mod
+
+    rows, top_k, E = 4, 4, 16
+    io = {
+        "x": torch.full((rows, 8), 1.5),
+        "w": torch.full((rows, top_k), 0.25),
+        "ids": torch.full((rows, top_k), -5, dtype=torch.int32),
+        "y": torch.full((rows, 8), 2.5),
+    }
+    fake_clock = [1_000_000]
+    call_idx = [0]
+
+    class _SpikyExt:
+        def run(self, layer_id: int, bs: int) -> None:
+            call_idx[0] += 1
+            valid = io["ids"][:bs]
+            mask = valid >= 0
+            u = int(torch.unique(valid[mask]).numel()) if mask.any() else 0
+            r = int(mask.sum().item())
+            base_ns = 30_000 + 50_000 * u + 8_000 * max(r - u, 0)
+            # Inject 16x stalls on every 5th call (affecting ~20% of timed samples).
+            if call_idx[0] % 5 == 0:
+                base_ns *= 16
+            fake_clock[0] += base_ns
+
+    monkeypatch.setattr(mod.time, "perf_counter_ns", lambda: fake_clock[0])
+    stats: dict[tuple[int, int], tuple[float, float, int]] = {}
+    res = mod._probe_cpu_kind(
+        SimpleNamespace(_io=io, _ext=_SpikyExt()),
+        0,
+        rows=rows,
+        top_k=top_k,
+        E=E,
+        deadline_ns=10**18,
+        prewarm=2,
+        warmups=1,
+        iters=5,
+        out_stats=stats,
+    )
+    assert res is not None
+    assert sum(v[2] for v in stats.values()) > 0
+    fit = fit_cpu_cost_model(res)
+    assert fit is not None
+    assert fit[0] == pytest.approx(30_000.0, rel=1e-4)
+    assert fit[1] == pytest.approx(50_000.0, rel=1e-4)
+    assert fit[2] == pytest.approx(8_000.0, rel=1e-4)

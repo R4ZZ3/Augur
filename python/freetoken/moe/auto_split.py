@@ -22,7 +22,7 @@ import os
 import statistics
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 
 import torch
 
@@ -33,6 +33,56 @@ logger = init_logger(__name__)
 _INT32_MAX_NS = 2_000_000_000
 _DEFAULT_BUDGET_MS = 350.0
 _DEFAULT_MAX_F = 16
+
+
+def robust_trim_median(
+    samples: Sequence[float],
+    *,
+    allow_zero: bool = False,
+    mad_k: float = 3.5,
+    spike_factor: float = 2.5,
+) -> tuple[float, float, int] | None:
+    """Compute a jitter-resistant location estimate ``(median, mad, n_rejected)`` for timing samples.
+
+    Rejects transient OS / WDDM boot stalls (e.g. 16x spikes on cold Windows/WSL2 transfers)
+    using two conservative passes while always retaining at least 3 samples when available:
+    1. Upper-spike filter against the lower-quartile baseline ``q25`` (catches burst stalls
+       affecting up to ~45% of samples without needing the overall median to stay uncorrupted).
+    2. Symmetric MAD filter (``|x - med| <= mad_k * 1.4826 * mad``) on remaining samples.
+    """
+    clean = [float(x) for x in samples if math.isfinite(float(x)) and (float(x) >= 0.0 if allow_zero else float(x) > 0.0)]
+    if not clean:
+        return None
+    clean.sort()
+    n = len(clean)
+    if n < 4:
+        med = statistics.median(clean)
+        mad = statistics.median([abs(x - med) for x in clean])
+        return med, mad, 0
+
+    kept = clean
+    # Pass 1: lower-quartile upper-spike rejection (immune to multi-sample cold WDDM stall bursts).
+    if n >= 5:
+        q25 = clean[n // 4]
+        if q25 > 0.0:
+            cap = q25 * spike_factor
+            no_spikes = [x for x in clean if x <= cap]
+            if len(no_spikes) >= 3:
+                kept = no_spikes
+
+    # Pass 2: MAD-based symmetric outlier trim on remaining samples.
+    med0 = statistics.median(kept)
+    mad0 = statistics.median([abs(x - med0) for x in kept])
+    if mad0 > 0.0:
+        band = mad_k * 1.4826 * mad0
+        inliers = [x for x in kept if abs(x - med0) <= band]
+        if len(inliers) >= 3:
+            kept = inliers
+
+    med = statistics.median(kept)
+    mad = statistics.median([abs(x - med) for x in kept])
+    n_rejected = n - len(kept)
+    return med, mad, n_rejected
 
 
 @dataclass(frozen=True)
@@ -298,7 +348,7 @@ def _probe_cpu_kind(
     prewarm: int = 8,
     warmups: int = 2,
     iters: int = 7,
-    out_stats: dict[tuple[int, int], tuple[float, float]] | None = None,
+    out_stats: dict[tuple[int, int], tuple[float, float, int]] | None = None,
 ) -> list[tuple[int, int, float]] | None:
     """Measure pooled-median CPU MoE latency (ns) over interleaved forward/reverse (U, R) passes."""
     io = executor._io
@@ -357,12 +407,14 @@ def _probe_cpu_kind(
         results: list[tuple[int, int, float]] = []
         for pt in pts:
             samps = pooled[pt]
-            med = statistics.median(samps)
+            rob = robust_trim_median(samps, allow_zero=False)
+            if rob is None:
+                return None
+            med, mad, n_rej = rob
             if not math.isfinite(med) or med <= 0.0:
                 return None
             if out_stats is not None:
-                mad = statistics.median([abs(x - med) for x in samps])
-                out_stats[pt] = (med, mad)
+                out_stats[pt] = (med, mad, n_rej)
             results.append((pt[0], pt[1], med))
         return results
     finally:
@@ -380,10 +432,12 @@ def _probe_pcie_kind(
     use_striped: bool,
     deadline_ns: int,
     *,
+    prewarm: int = 4,
     warmups: int = 2,
-    iters: int = 7,
+    iters: int = 5,
+    out_stats: dict[int, tuple[float, float, int]] | None = None,
 ) -> dict[int, float] | None:
-    """Measure median PCIe gather latency (ns) via CUDA events for ``f in {0, 1, 2, 4, 8, max_f}``."""
+    """Measure jitter-filtered PCIe gather latency (ns) over interleaved forward/reverse passes."""
     if max_f < 1:
         return None
     dev = cache.device
@@ -433,16 +487,24 @@ def _probe_pcie_kind(
         # Keep ALL descriptor writes, warmups, events, and launches serialized on `stream`
         # so consecutive gathers can never race with descriptor updates across streams.
         with torch.cuda.stream(stream):
-            # One untimed JIT/cache warmup launch before measuring: Triton compilation of
-            # demand_copy runs anyway before graph capture, so it should not eat the sample budget.
+            # One untimed JIT/cache warmup launch + real-transfer pre-warmup touching pinned host banks
+            # so WDDM page tables and PCIe link power states wake up before timed sampling starts.
             t_jit0 = time.perf_counter_ns()
             setup_desc(0, 0)
             run_copy()
+            pw_f = min(4, max_f)
+            for _ in range(max(0, prewarm)):
+                setup_desc(pw_f, rot)
+                rot = (rot + max(1, pw_f)) % E
+                run_copy()
             stream.synchronize()
             jit_ns = time.perf_counter_ns() - t_jit0
             eff_deadline_ns = deadline_ns + min(jit_ns, 2_000_000_000)
 
-            for f in knots:
+            # Interleave forward and reverse knot passes and pool samples with robust outlier trimming.
+            pooled: dict[int, list[float]] = {f: [] for f in knots}
+            schedule = list(knots) + list(reversed(knots))
+            for f in schedule:
                 for _ in range(warmups):
                     if time.perf_counter_ns() >= eff_deadline_ns:
                         logger.warning("auto-split: PCIe probe timed out at f=%d (warmup)", f)
@@ -451,7 +513,6 @@ def _probe_pcie_kind(
                     rot = (rot + max(1, f)) % E
                     run_copy()
                 stream.synchronize()
-                samples_ns: list[float] = []
                 for _ in range(iters):
                     if time.perf_counter_ns() >= eff_deadline_ns:
                         logger.warning("auto-split: PCIe probe timed out at f=%d", f)
@@ -462,10 +523,17 @@ def _probe_pcie_kind(
                     run_copy()
                     end.record(stream)
                     end.synchronize()
-                    samples_ns.append(float(start.elapsed_time(end)) * 1e6)
-                med = statistics.median(samples_ns)
+                    pooled[f].append(float(start.elapsed_time(end)) * 1e6)
+
+            for f in knots:
+                rob = robust_trim_median(pooled[f], allow_zero=(f == 0))
+                if rob is None:
+                    return None
+                med, mad, n_rej = rob
                 if not math.isfinite(med) or med < 0.0:
                     return None
+                if out_stats is not None:
+                    out_stats[f] = (med, mad, n_rej)
                 out[f] = med
         return out
     finally:
@@ -568,7 +636,8 @@ def calibrate_auto_split(
         rep_layer = layer_ids[0]
         _, _, _, copy_backend, _, f_cap = gkey
         use_striped = copy_backend == "striped"
-        cpu_stats: dict[tuple[int, int], tuple[float, float]] = {}
+        cpu_stats: dict[tuple[int, int], tuple[float, float, int]] = {}
+        pcie_stats: dict[int, tuple[float, float, int]] = {}
         try:
             cpu_samples = _probe_cpu_kind(executor, rep_layer, rows, top_k, E, deadline_ns, out_stats=cpu_stats)
             if cpu_samples is None:
@@ -578,7 +647,7 @@ def calibrate_auto_split(
             if cpu_fit is None:
                 logger.warning("auto-split: CPU fit degenerate for %s; falling back to baseline", group_labels[gkey])
                 continue
-            pcie_samples = _probe_pcie_kind(cache, hooks, rep_layer, f_cap, use_striped, deadline_ns)
+            pcie_samples = _probe_pcie_kind(cache, hooks, rep_layer, f_cap, use_striped, deadline_ns, out_stats=pcie_stats)
             if pcie_samples is None:
                 logger.warning("auto-split: PCIe probe incomplete for %s; falling back to baseline", group_labels[gkey])
                 continue
@@ -602,18 +671,20 @@ def calibrate_auto_split(
         pf_us = p_lut[f_cap] / 1e3
         c11_fit_us = b_us + a_us
         c11_raw_us = (cpu_stats[(1, 1)][0] / 1e3) if (1, 1) in cpu_stats else float("nan")
+        cpu_rej = sum(v[2] for v in cpu_stats.values())
+        pcie_rej = sum(v[2] for v in pcie_stats.values())
         knots_str = " ".join(
             f"({u},{r})={med/1e3:.1f}+-{mad/1e3:.1f}us"
-            for (u, r), (med, mad) in cpu_stats.items()
+            for (u, r), (med, mad, _) in cpu_stats.items()
         )
         elapsed_ms = (time.perf_counter_ns() - t_start_ns) / 1e6
         logger.info(
             "auto-split: %d %s layers (%s, rows=%d, threads=%d, F=%d): "
             "CPU b=%.1fus a=%.1fus d=%.1fus | C11 fit=%.1fus raw=%.1fus (fit-P1=%+.1fus raw-P1=%+.1fus) | "
-            "PCIe P[1]=%.1fus P[4]=%.1fus P[%d]=%.1fus | knots=[%s] (%.1fms)",
+            "PCIe P[1]=%.1fus P[4]=%.1fus P[%d]=%.1fus | outliers_rej=(cpu=%d,pcie=%d) | knots=[%s] (%.1fms)",
             len(layer_ids), group_labels[gkey], copy_backend, rows, executor.num_threads, f_cap,
             b_us, a_us, d_us, c11_fit_us, c11_raw_us, c11_fit_us - p1_us, c11_raw_us - p1_us,
-            p1_us, p4_us, f_cap, pf_us, knots_str, elapsed_ms,
+            p1_us, p4_us, f_cap, pf_us, cpu_rej, pcie_rej, knots_str, elapsed_ms,
         )
 
     if calibrated == 0:
