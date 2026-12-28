@@ -138,14 +138,12 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   `config.json`), `consolidated.safetensors*` shards, and a `tekken.json` tokenizer; serving it
   needs `pip install 'mistral_common>=1.13'`. It ships MTP speculative decoding
   (`--speculative-algorithm mtp --speculative-num-steps 3` reads the `mtp_*` weights) and MXFP4
-  experts (`58.9 GiB` total, `44.6 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
+  experts (`58.9 GiB` total, `44.63 GiB` routed expert banks in host RAM, `28` MoE layers x `512`
   experts, `top_k=10`). On 16 GB VRAM + 64 GB RAM consumer hosts (e.g. RTX 4080), serve with
-  `--text-model-only --embed-weights host --max-prefill-length 1536 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3` (use `--max-prefill-length 1024` if tighter VRAM headroom or output sensitivity matters)
-  (on 24 GB+ / 32 GB RTX 5090 tiers use `--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3` [experimental `6`/`8` on PCIe Gen5], with resident GPU MTP) plus `FREETOKEN_PIN_BUDGET_GB=47` (reference 64 GB
-  Windows host), `FREETOKEN_MTP_EXPERTS_CPU=auto` (default when unset: automatically places MTP's 512 experts in pageable host
-  RAM on `<22 GiB` hybrid GPUs via the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for
-  `1,216` target slots and double-buffered prefill overlap, while keeping GPU-resident MTP on `>=22 GiB` GPUs), `FREETOKEN_BANK_CUDA_ALLOC=1` (Native Windows
-  WDDM `cudaHostAlloc` fix; leave WSL2/Linux opt-in and keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_SPARSE_PREFILL=1`,
+  `--text-model-only --embed-weights host --max-prefill-length 1536 --num-pages 16384 --max-seq-len-override 16384 --moe-strategy hybrid --moe-hybrid-max-fetch 2 --moe-cache-size 1216 --max-running-requests 1 --cuda-graph-max-bs 1 --speculative-algorithm mtp --speculative-num-steps 3`
+  (baseline default is `1536` with `TILE=0, ROW_SELECT=0, GROUPED=0`; opt-in 16 GB turbo mode: `--max-prefill-length 3072` + `FREETOKEN_ML5_PREFILL_TILE=1024` + `FREETOKEN_MTP_ROW_SELECT=1` + `FREETOKEN_CRELU2_GROUPED_PREFILL=0`; `--max-prefill-length 1024` is a tighter-memory fallback and may change greedy outputs).
+  On 24 GB / 32 GB VRAM tiers (RTX 4090 / RTX 5090), use `--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3` with resident GPU MTP (`FREETOKEN_MTP_EXPERTS_CPU=0`), `ROW_SELECT=0`, and `GROUPED=0`; on 64 GB WSL2 + 32 GB GPUs, `probe`/`bench_ab`/`serve-config` select Elja's tested `--embed-weights gpu` + `FREETOKEN_PIN_BUDGET_GB=45` recipe (`28/28` pinned layers, Track 1 active; plain Linux omits `FREETOKEN_PIN_BUDGET_GB`, Native Windows uses `47` with host embeds, and WSL2 `16/24 GB` on 64 GB RAM falls back to Plain LRU with hooks off and `--moe-cpu-layers auto`).
+  Set `FREETOKEN_BANK_CUDA_ALLOC=1` on Native Windows (WDDM `cudaHostAlloc` fix; leave WSL2/Linux opt-in and keep `0` on `Qwen4-NVFP4` pinned-PLE), `FREETOKEN_MTP_EXPERTS_CPU=auto` (auto-places MTP's 512 experts in pageable host RAM on `<22 GiB` hybrid GPUs via the shared target `CpuMoeExecutor` at `layer_offset=28`, reclaiming ~1.64 GiB VRAM for `1,216` target slots and double-buffered prefill overlap, while keeping GPU-resident MTP on `>=22 GiB` GPUs), `FREETOKEN_SPARSE_PREFILL=1`,
   `FREETOKEN_SPEC_PREFETCH=0`, `FREETOKEN_SPEC_STAGE=0`, Track 1 3-way hybrid
   (`FREETOKEN_SPEC_HYBRID_3WAY=1`, `FREETOKEN_SPEC_ADMIT_GATE=1`, `FREETOKEN_SPEC_ADMIT_MARGIN=0.0`,
   `FREETOKEN_SPEC_VICTIM_QUEUE=1`, `FREETOKEN_OVERLAP_RESIDENT=1`, `FREETOKEN_SPEC_ROW_WEIGHT=1.0`,

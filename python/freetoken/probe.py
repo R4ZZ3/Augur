@@ -344,26 +344,20 @@ def _mode_fits(hw: HardwareInfo, spec: ModelTierSpec, *, ple_backend: str) -> tu
     if hw.ram_total_gib <= 0 or hw.ram_avail_gib <= 0:
         return False, None, "Host RAM could not be detected."
     if spec.preset == "nemochonk-nano-95b":
-        # 44.6 GiB MXFP4 expert banks + host embed/buffers; requires >= 64 GB class host (>= 48 GiB live avail).
-        # Under WDDM, engine.py pins up to FREETOKEN_PIN_BUDGET_GB and OS-locks any remaining layers cleanly.
-        ram_need = 48.0
-        if hw.ram_avail_gib < ram_need:
-            return (
-                False,
-                None,
-                f"Available host RAM ({hw.ram_avail_gib:.1f} GiB) is below estimated {ram_need:.1f} GiB needed "
-                f"for {spec.display_name} (~{spec.est_banks_gib:.1f} GiB MXFP4 expert banks + host buffers). "
-                "Close heavy desktop apps to free >= 48 GiB RAM.",
-            )
-        if not hw.is_wddm:
-            return True, None, None
-        if hw.platform_name == "Windows Native":
-            pin_gb = min(47, max(32, int(math.floor(min(hw.ram_total_gib * 0.74, hw.ram_avail_gib - 5.0)))))
-            return True, pin_gb, None
-        default_cap, override_cap = _host_pin_caps_gib(hw)
-        assert override_cap is not None
-        pin_gb = min(47, max(24, int(math.floor(override_cap))))
-        return True, pin_gb, None
+        from freetoken.moe.nemochonk_config import resolve_nemochonk_launch
+
+        plan = resolve_nemochonk_launch(
+            platform_name=hw.platform_name,
+            is_wddm=hw.is_wddm,
+            vram_gib=hw.vram_total_mib / 1024.0 if hw.vram_total_mib > 0 else 16.0,
+            ram_total_gib=hw.ram_total_gib,
+            ram_avail_gib=hw.ram_avail_gib,
+        )
+        if not plan.full_pin_ok:
+            reason = " ".join(plan.blocking) if plan.blocking else "NemoChonk full-pin host budget infeasible."
+            return False, None, reason
+        pin_int = int(round(plan.pin_budget_gb)) if plan.pin_budget_gb is not None else None
+        return True, pin_int, None
     pin_need, ram_need = _mode_requirements_gib(spec, ple_backend=ple_backend)
     if hw.ram_avail_gib < ram_need:
         return (
@@ -457,9 +451,12 @@ def recommend_profile(
     *,
     draft: str | None = None,
     profile: str | None = None,
+    embed_weights: str | None = None,
+    pin_budget_gb: float | None = None,
 ) -> dict[str, Any]:
     """Compute a complete, hardware-adaptive configuration dictionary for ``hw``."""
     from freetoken.moe.model_registry import resolve_model_spec, resolve_profile
+    from freetoken.moe.nemochonk_config import _format_pin_budget, resolve_nemochonk_launch
 
     effective_profile = resolve_profile(profile)
     vram_gib = hw.vram_total_mib / 1024.0
@@ -512,10 +509,41 @@ def recommend_profile(
     # Resolve PLE mode and host pin budget with explicit feasibility checks.
     ple_est: str
     ple_cache_mb = 0
-    pin_gb: int | None = None
+    pin_gb: int | float | None = None
     ram_fits = False
+    nemo_plan = None
+    fallback_lru_env: dict[str, str] | None = None
+    fallback_lru_argv: list[str] | None = None
+    fallback_lru_cmd: str | None = None
+    # Non-pin hardware blockers (missing nvcc, insufficient VRAM/free VRAM, compute cap) preclude ANY fallback launch.
+    hw_prereqs_ok = len(blocking) == 0
     if not hw_unknown:
-        if spec.is_qwen4:
+        if spec.preset == "nemochonk-nano-95b":
+            nemo_plan = resolve_nemochonk_launch(
+                platform_name=hw.platform_name,
+                is_wddm=hw.is_wddm,
+                vram_gib=vram_gib,
+                ram_total_gib=hw.ram_total_gib,
+                ram_avail_gib=hw.ram_avail_gib,
+                model_ref=spec.repo_id,
+                cli_embed_weights=embed_weights,
+                cli_pin_budget_gb=pin_budget_gb,
+                cli_memory_ratio=mem_ratio,
+            )
+            ple_est = "n/a"
+            warnings.extend(nemo_plan.notes)
+            if nemo_plan.full_pin_ok:
+                ram_fits = True
+                if nemo_plan.pin_budget_gb is not None:
+                    pin_gb = int(round(nemo_plan.pin_budget_gb)) if abs(nemo_plan.pin_budget_gb - round(nemo_plan.pin_budget_gb)) < 1e-6 else nemo_plan.pin_budget_gb
+            else:
+                warnings.extend(nemo_plan.blocking)
+                blocking.extend(nemo_plan.blocking)
+                if hw_prereqs_ok and nemo_plan.host_ram_viable:
+                    fallback_lru_env = nemo_plan.fallback_lru_env
+                    fallback_lru_argv = nemo_plan.fallback_lru_argv
+                    fallback_lru_cmd = nemo_plan.fallback_lru_command
+        elif spec.is_qwen4:
             fits_pinned, pin_pinned, _ = _mode_fits(hw, spec, ple_backend="pinned")
             fits_disk, pin_disk, disk_reason = _mode_fits(hw, spec, ple_backend="disk")
             if fits_pinned:
@@ -559,29 +587,13 @@ def recommend_profile(
 
     recommended_env: dict[str, str] = {}
     if status == "ok":
-        if pin_gb is not None:
-            recommended_env["FREETOKEN_PIN_BUDGET_GB"] = str(pin_gb)
-        if ple_cache_mb > 0:
-            recommended_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache_mb)
-        if spec.preset == "nemochonk-nano-95b":
-            recommended_env["FREETOKEN_SPARSE_PREFILL"] = "1"
-            recommended_env["FREETOKEN_SPEC_PREFETCH"] = "0"
-            recommended_env["FREETOKEN_SPEC_STAGE"] = "0"
-            recommended_env["FREETOKEN_SPEC_HYBRID_3WAY"] = "1"
-            recommended_env["FREETOKEN_SPEC_ADMIT_GATE"] = "1"
-            recommended_env["FREETOKEN_SPEC_ADMIT_MARGIN"] = "0.0"
-            recommended_env["FREETOKEN_SPEC_VICTIM_QUEUE"] = "1"
-            recommended_env["FREETOKEN_OVERLAP_RESIDENT"] = "1"
-            recommended_env["FREETOKEN_SPEC_ROW_WEIGHT"] = "1.0"
-            recommended_env["FREETOKEN_SPEC_FETCH_SCRATCH"] = "4"
-            recommended_env["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] = "2"
-            recommended_env["FREETOKEN_HYBRID_FETCH"] = "recency"
-            recommended_env["FREETOKEN_SPEC_AUTO_SPLIT"] = "0"
-            recommended_env["FREETOKEN_MTP_OFFLOAD_SLOTS"] = "0"
-            recommended_env["FREETOKEN_MTP_EXPERTS_CPU"] = "1" if vram_gib < 22.0 else "0"
-            if hw.platform_name == "Windows Native":
-                recommended_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
-            recommended_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] = "0"
+        if spec.preset == "nemochonk-nano-95b" and nemo_plan is not None:
+            recommended_env = {**nemo_plan.common_env, **nemo_plan.track1_env}
+        else:
+            if pin_gb is not None:
+                recommended_env["FREETOKEN_PIN_BUDGET_GB"] = str(pin_gb)
+            if ple_cache_mb > 0:
+                recommended_env["FREETOKEN_PLE_CACHE_MB"] = str(ple_cache_mb)
 
     # Context sizing by VRAM tier
     if spec.is_qwen4:
@@ -595,7 +607,9 @@ def recommend_profile(
         else:
             num_pages, max_seq_len = 16384, 16384
     elif spec.preset == "nemochonk-nano-95b":
-        if vram_gib >= 30.0:
+        if nemo_plan is not None:
+            num_pages, max_seq_len = nemo_plan.num_pages, nemo_plan.max_seq_len
+        elif vram_gib >= 30.0:
             num_pages, max_seq_len = 65536, 65536
         elif vram_gib >= 22.0:
             num_pages, max_seq_len = 32768, 32768
@@ -608,6 +622,8 @@ def recommend_profile(
             num_pages, max_seq_len = 24448, 24448
         else:
             num_pages, max_seq_len = 8448, 8448
+
+    resolved_embed = nemo_plan.embed_weights if nemo_plan is not None else "host"
 
     bench_argv: list[str] | None = None
     if status == "ok":
@@ -628,9 +644,14 @@ def recommend_profile(
             if spec.is_qwen4:
                 bench_argv += ["--ple-backend", ple_est, "--ple-cache-mb", str(ple_cache_mb)]
             if pin_gb is not None:
-                bench_argv += ["--pin-budget-gb", str(pin_gb)]
-            if spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0:
-                bench_argv += ["--slots", "1216"]
+                pin_arg = _format_pin_budget(float(pin_gb))
+                if pin_arg is not None:
+                    bench_argv += ["--pin-budget-gb", pin_arg]
+            if spec.preset == "nemochonk-nano-95b":
+                # Always forward resolved --embed-weights (even 'host') so conflicting env/presets never override it on round-trip.
+                bench_argv += ["--embed-weights", resolved_embed]
+                if vram_gib < 22.0:
+                    bench_argv += ["--slots", "1216"]
             if draft:
                 bench_argv += ["--draft", draft]
             env_profile = (os.environ.get("FREETOKEN_PROFILE") or "").strip().lower()
@@ -660,16 +681,16 @@ def recommend_profile(
             "num_pages": num_pages,
             "max_seq_len": max_seq_len,
             "speculative_num_steps": spec.default_k,
-            "moe_cache_auto": not (spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0),
-            "embed_weights": "host",
+            "moe_cache_auto": (nemo_plan.moe_cache_auto if nemo_plan is not None else not (spec.preset == "nemochonk-nano-95b" and vram_gib < 22.0)),
+            "embed_weights": resolved_embed,
             "moe_demand_copy_stripes": 16,
             **(
                 {
-                    "moe_cache_size": (1216 if vram_gib < 22.0 else None),
+                    "moe_cache_size": (nemo_plan.moe_cache_size if nemo_plan is not None else (1216 if vram_gib < 22.0 else None)),
                     "disable_moe_prefill_overlap": False,
                     "moe_strategy": "hybrid",
-                    "moe_hybrid_max_fetch": (2 if vram_gib < 22.0 else 3),
-                    "max_prefill_length": (1536 if vram_gib < 22.0 else 4096),
+                    "moe_hybrid_max_fetch": (nemo_plan.max_fetch if nemo_plan is not None else (2 if vram_gib < 22.0 else 3)),
+                    "max_prefill_length": (nemo_plan.max_prefill_length if nemo_plan is not None else (1536 if vram_gib < 22.0 else 4096)),
                     "mm_disable": "vision",
                 }
                 if spec.preset == "nemochonk-nano-95b"
@@ -686,6 +707,9 @@ def recommend_profile(
         },
         "bench_argv": bench_argv,
         "bench_command": (shlex.join(bench_argv) if bench_argv else None),
+        "fallback_lru_env": fallback_lru_env,
+        "fallback_lru_argv": fallback_lru_argv,
+        "fallback_lru_command": fallback_lru_cmd,
         "warnings": warnings,
     }
 
@@ -705,7 +729,7 @@ def _format_human(doc: dict[str, Any]) -> str:
         f"  Free Disk:    {hw['disk_free_gib']:.1f} GiB",
         "",
         f"Selected Offload Tier: {doc['model_display']} (--preset {doc['recommended_preset']})",
-        f"  --memory-ratio {s['memory_ratio']}  {cache_flag}  --embed-weights host{extra_flag}",
+        f"  --memory-ratio {s['memory_ratio']}  {cache_flag}  --embed-weights {s['embed_weights']}{extra_flag}",
         f"  Context:      --num-pages {s['num_pages']} --max-seq-len-override {s['max_seq_len']}  (k={s['speculative_num_steps']})",
     ]
     if s.get("profile") and s["profile"] != "default":
@@ -728,11 +752,19 @@ def _format_human(doc: dict[str, Any]) -> str:
         if cat_spec is None or not cat_spec.requires_draft:
             vram_gib = hw["vram_total_mib"] / 1024.0
             if preset_key == "nemochonk-nano-95b":
+                from freetoken.moe.nemochonk_config import _format_pin_budget
+
                 tier_gb = 32 if vram_gib >= 30.0 else (24 if vram_gib >= 22.0 else 16)
-                lines.append(
-                    f"  Serve Config: python tools/predictor_cli.py serve-config "
-                    f"--model {preset_key} --vram {tier_gb}"
+                sc_cmd = (
+                    f"python tools/predictor_cli.py serve-config "
+                    f"--model {preset_key} --vram {tier_gb} "
+                    f"--embed-weights {s['embed_weights']}"
                 )
+                if s.get("pin_budget_gb") is not None:
+                    pin_arg = _format_pin_budget(float(s["pin_budget_gb"]))
+                    if pin_arg is not None:
+                        sc_cmd += f" --pin-budget-gb {pin_arg}"
+                lines.append(f"  Serve Config: {sc_cmd}")
             else:
                 tiers = sorted(resolve_model_spec(preset_key).vram_tiers)
                 eligible = [t for t in tiers if t <= vram_gib + 1.0]
@@ -746,6 +778,8 @@ def _format_human(doc: dict[str, Any]) -> str:
             lines.append(f"  Opt-in Adaptive PCIe/CPU Split: {split_str}")
     else:
         lines.append("  Benchmark:    (withheld; resolve warnings/requirements below first)")
+        if doc.get("fallback_lru_command"):
+            lines.append(f"  Plain LRU Fallback (hooks off): {doc['fallback_lru_command']}")
     if doc["warnings"]:
         lines.append("")
         lines.append("Notes / Warnings:")
@@ -766,11 +800,30 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft probe") -> int:
         default=None,
         help="Opt-in workload profile ('default' or 'gnomon'; falls back to FREETOKEN_PROFILE, default 'default')",
     )
+    ap.add_argument(
+        "--embed-weights",
+        choices=("host", "gpu"),
+        default=None,
+        help="Optional NemoChonk embedding placement override ('host' or 'gpu')",
+    )
+    ap.add_argument(
+        "--pin-budget-gb",
+        type=float,
+        default=None,
+        help="Optional explicit host pinned-RAM budget override in GiB (NemoChonk)",
+    )
     ap.add_argument("--disk-path", default=None, help="Directory to check free disk space (default: HF_HUB_CACHE or cwd)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON for coding agents")
     args = ap.parse_args(list(argv) if argv is not None else None)
     hw = probe_hardware(path_for_disk=args.disk_path)
-    doc = recommend_profile(hw, preset=args.preset, draft=args.draft, profile=args.profile)
+    doc = recommend_profile(
+        hw,
+        preset=args.preset,
+        draft=args.draft,
+        profile=args.profile,
+        embed_weights=args.embed_weights,
+        pin_budget_gb=args.pin_budget_gb,
+    )
     if args.as_json:
         print(json.dumps(doc, indent=2))
     else:

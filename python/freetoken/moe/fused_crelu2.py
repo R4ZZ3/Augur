@@ -150,8 +150,8 @@ def routed_experts_crelu2_prefill(
     M-tile instead of once per route. Validates ``num_rows``, bank capacities,
     and positive ID upper bounds fail-closed BEFORE any kernel launch, narrowing,
     or GEMV fallback; falls back to GEMV only for short chunks, non-bf16 inputs,
-    or negative inactive slots (``-1``). Sub-chunks T > 1024 once after a single
-    parent validation pass to bound 16 GB WDDM peak transient VRAM to ~100 MiB.
+    or negative inactive slots (``-1``). Sub-chunks T > 512 once after a single
+    parent validation pass to bound 16 GB WDDM peak transient VRAM to ~50-60 MiB.
     """
     bank_caps = (
         int(gate_up.shape[0]),
@@ -187,10 +187,10 @@ def routed_experts_crelu2_prefill(
         num_warps=8, num_stages=1,
     )
     ids_i32 = topk_ids.to(torch.int32).contiguous()
-    if T > 1024:
+    if T > 512:
         out_full = torch.empty_like(x)
-        for s in range(0, T, 1024):
-            e = min(T, s + 1024)
+        for s in range(0, T, 512):
+            e = min(T, s + 512)
             out_full[s:e] = _routed_experts_crelu2_prefill_chunk(
                 x[s:e], ids_i32[s:e], topk_weights[s:e],
                 gate_up, gate_up_scale, down, down_scale, limit, num_rows, cfg,

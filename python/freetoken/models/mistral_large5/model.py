@@ -71,9 +71,36 @@ class _FFNBody(BaseOP):
 
 
 def _crelu2(x: torch.Tensor, body: _FFNBody, clamp: float) -> torch.Tensor:
+    total = x.shape[0]
+    tile = _ml5_prefill_tile()
+    if tile > 0 and total > tile:
+        out = torch.empty_like(x)
+        w1_t = body.w1.weight.t()
+        w2_t = body.w2.weight.t()
+        step = min(512, tile)
+        for s in range(0, total, step):
+            e = min(total, s + step)
+            h = torch.matmul(x[s:e], w1_t)
+            h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
+            out[s:e] = torch.matmul(h, w2_t)
+        return out
     h = torch.matmul(x, body.w1.weight.t())
-    h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
+    if total <= 512:
+        h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
+        return torch.matmul(h, body.w2.weight.t())
+    # Keep original W1/W2 GEMM M-dimension identical; tile only the FP32 clamp/square epilogue.
+    for s in range(0, total, 512):
+        e = min(total, s + 512)
+        h[s:e] = torch.clamp(h[s:e].float(), 0.0, clamp).square_().to(x.dtype)
     return torch.matmul(h, body.w2.weight.t())
+
+
+def _ml5_prefill_tile() -> int:
+    raw = os.environ.get("FREETOKEN_ML5_PREFILL_TILE", "0").strip()
+    tile = int(raw) if raw else 0
+    if tile < 0 or (tile > 0 and tile % 64 != 0):
+        raise ValueError(f"FREETOKEN_ML5_PREFILL_TILE must be 0 or a positive multiple of 64 (got {tile})")
+    return tile
 
 
 def _read_streams(streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
@@ -81,12 +108,23 @@ def _read_streams(streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
 
     Materializing streams.float() costs a full fp32 copy of the
     [T, n, hidden] wide residual on every read; accumulating per stream
-    keeps the transient at one [T, hidden] fp32 buffer.
+    keeps the transient at one [T, hidden] fp32 buffer (and tiles at 512
+    tokens on prefill so peak transient stays ~6 MiB even at T=4096).
     """
-    acc = streams[:, 0].float() * factors[0]
-    for i in range(1, streams.shape[1]):
-        acc = acc + streams[:, i].float() * factors[i]
-    return acc
+    total = streams.shape[0]
+    if total <= 512:
+        acc = streams[:, 0].float() * factors[0]
+        for i in range(1, streams.shape[1]):
+            acc = acc + streams[:, i].float() * factors[i]
+        return acc
+    out = torch.empty((total, streams.shape[2]), dtype=streams.dtype, device=streams.device)
+    for s in range(0, total, 512):
+        e = min(total, s + 512)
+        acc = streams[s:e, 0].float() * factors[0]
+        for i in range(1, streams.shape[1]):
+            acc = acc + streams[s:e, i].float() * factors[i]
+        out[s:e] = acc.to(streams.dtype)
+    return out
 
 
 class WideReader(BaseOP):
@@ -96,7 +134,8 @@ class WideReader(BaseOP):
         self.read_logit = torch.empty(n, dtype=torch.float32)
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        return _read_streams(streams, torch.sigmoid(self.read_logit.float())).to(streams.dtype)
+        res = _read_streams(streams, torch.sigmoid(self.read_logit.float()))
+        return res if res.dtype == streams.dtype else res.to(streams.dtype)
 
 
 class WideDiscount(BaseOP):
@@ -134,7 +173,12 @@ class WideConnection(BaseOP):
         return x, streams
 
     def write(
-        self, streams: torch.Tensor, update: torch.Tensor, extra: torch.Tensor | None = None
+        self,
+        streams: torch.Tensor,
+        update: torch.Tensor,
+        extra: torch.Tensor | None = None,
+        *,
+        inplace: bool = False,
     ) -> torch.Tensor:
         total, _ = streams.shape
         dim = update.shape[1]
@@ -143,13 +187,43 @@ class WideConnection(BaseOP):
             -self.writer.discount.retention_logit.float()
         )
         write = 2.0 * torch.sigmoid(self.writer.write_logit.float())
-        if extra is not None:
-            update = update + extra
-        out = (
-            flat.float() * retention[None, :, None]
-            + update.float()[:, None, :] * write[None, :, None]
+        if total <= 512:
+            if extra is not None:
+                update = update + extra
+            out = (
+                flat.float() * retention[None, :, None]
+                + update.float()[:, None, :] * write[None, :, None]
+            )
+            return out.to(streams.dtype).reshape(total, self.n * dim)
+        can_inplace = (
+            inplace
+            and not torch.is_grad_enabled()
+            and streams.is_contiguous()
+            and streams.untyped_storage().data_ptr() != update.untyped_storage().data_ptr()
+            and (extra is None or streams.untyped_storage().data_ptr() != extra.untyped_storage().data_ptr())
         )
-        return out.to(streams.dtype).reshape(total, self.n * dim)
+        out = streams if can_inplace else torch.empty_like(streams)
+        out_v = out.view(total, self.n, dim)
+        ret_b = retention[None, :, None]
+        w_b = write[None, :, None]
+        for s in range(0, total, 512):
+            e = min(total, s + 512)
+            u = update[s:e] if extra is None else (update[s:e] + extra[s:e])
+            out_v[s:e] = (flat[s:e].float() * ret_b + u.float()[:, None, :] * w_b).to(streams.dtype)
+        return out
+
+
+_GDP_CU_CACHE: dict[tuple[int, int, str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _cached_gdp_cu(length: int, nh: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (length, nh, device.type, device.index)
+    cached = _GDP_CU_CACHE.get(key)
+    if cached is None:
+        cu = torch.tensor([0, length], dtype=torch.int64, device=device)
+        cached = (cu, cu * nh)
+        _GDP_CU_CACHE[key] = cached
+    return cached
 
 
 class GatedDeltaProduct(BaseOP):
@@ -211,6 +285,103 @@ class GatedDeltaProduct(BaseOP):
         self.w_decay.weight = _empty
         self.w_beta.weight = _empty
 
+    def _forward_prefill_tiled(self, x: torch.Tensor, pool: Any, fla: Any, li: int, tile: int) -> torch.Tensor:
+        """Tile single-request GDP prefill along sequence dim (multiple of CHUNK_SIZE=64)
+        so 3x householder expansion stays bounded at `tile`-token VRAM even for 2k-4k prefills."""
+        from freetoken.kernel.fla.chunk import CHUNK_SIZE
+
+        total, device = x.shape[0], x.device
+        hk, hv, dk, dv, nh = self.hk, self.hv, self.dk, self.dv, self.nh
+        if fla.fresh_state_indices is not None:
+            pool.recurrent_states[li].index_fill_(0, fla.fresh_state_indices, 0.0)
+        boundary_row = ((total - 1) // CHUNK_SIZE) * CHUNK_SIZE if fla.track_dst is not None else -1
+        km1 = int(pool.conv_states.shape[-1])
+        true_init = torch.ones((1,), dtype=torch.bool, device=device)
+        idx_i32 = fla.cache_indices.to(torch.int32)
+        out = torch.empty_like(x)
+        for s in range(0, total, tile):
+            e = min(total, s + tile)
+            L = e - s
+            xs = x[s:e]
+            qkvg = torch.matmul(xs, self._wqkv_gate.t())
+            mixed_full, gate = torch.split(
+                qkvg, [self.q_dim + self.k_dim + self.v_dim, self.gate_dim], dim=-1
+            )
+            want_track = fla.track_dst is not None and s < boundary_row <= e
+            track_conv_win: torch.Tensor | None = None
+            local_b = boundary_row - s if want_track else -1
+            if want_track:
+                track_conv_win = mixed_full[local_b - km1 : local_b].transpose(0, 1).unsqueeze(0).contiguous()
+            gate = gate.clone()
+            conv_in = mixed_full.transpose(0, 1).contiguous()
+            del qkvg, mixed_full
+            cu_sub, cu_sub_nh = _cached_gdp_cu(L, nh, device)
+            has_init_sub = fla.has_initial_state if s == 0 else true_init
+            mixed = causal_conv1d_varlen(
+                conv_in, self._conv_w, pool.conv_states[li],
+                cu_sub, fla.cache_indices, has_init_sub,
+            ).transpose(0, 1)
+            del conv_in
+            qf, kf, vf = torch.split(mixed, [self.q_dim, self.k_dim, self.v_dim], dim=-1)
+            q = qf.reshape(L, hk, dk)
+            k = kf.reshape(L, hk, nh, dk)
+            v = vf.reshape(L, hv, nh, dv)
+            decay_beta = torch.matmul(xs, self._decay_beta.t())
+            a_raw, b_raw = torch.split(decay_beta, [hv, hv * nh], dim=-1)
+            g = -self._a_log.exp() * F.softplus(a_raw.float() + self._dt_bias)
+            beta = b_raw.float().sigmoid().reshape(L, hv, nh)
+            del decay_beta, a_raw, b_raw
+
+            q_e = q.new_zeros(L, nh, hk, dk)
+            q_e[:, -1] = q
+            k_e = k.transpose(1, 2).contiguous()
+            v_e = v.transpose(1, 2).contiguous()
+            k_dtype = k_e.dtype
+            del mixed, qf, kf, vf, q, k, v
+            g_e = torch.zeros(L, nh, hv, dtype=torch.float32, device=device)
+            g_e[:, 0] = g
+            b_e = beta.transpose(1, 2)
+            del g, beta
+
+            o, _, h = chunk_gated_delta_rule(
+                q=q_e.reshape(1, L * nh, hk, dk),
+                k=k_e.reshape(1, L * nh, hk, dk),
+                v=v_e.reshape(1, L * nh, hv, dv),
+                g=g_e.reshape(1, L * nh, hv),
+                beta=b_e.reshape(1, L * nh, hv),
+                scale=dk**-0.5,
+                initial_state=pool.recurrent_states[li],
+                initial_state_indices=idx_i32,
+                cu_seqlens=cu_sub_nh,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+            )
+            del q_e, k_e, v_e, g_e, b_e
+            core = o[0].reshape(L, nh, hv, dv)[:, -1].contiguous()
+            if want_track:
+                rec = pool.recurrent_states[li]
+                if local_b < L:
+                    h_row = (local_b // CHUNK_SIZE) * nh
+                    rec.index_copy_(0, fla.track_dst, h[0, h_row : h_row + 1].to(rec.dtype))
+                else:
+                    # Tile ends exactly at boundary_row: round tracked snapshot through k_dtype
+                    # (matching untiled `h` dtype) while preserving full live FP32 state in track_src.
+                    rec.index_copy_(0, fla.track_dst, rec.index_select(0, fla.track_src).to(k_dtype).to(rec.dtype))
+                assert track_conv_win is not None
+                pool.conv_states[li].index_copy_(
+                    0, fla.track_dst, track_conv_win.to(pool.conv_states[li].dtype)
+                )
+            del o, h, track_conv_win
+            core = core.reshape(L, hv * dv)
+            gated = rms_norm_gated(
+                x=core, weight=self.o_norm.weight, bias=None, z=gate,
+                eps=self.eps, group_size=dv, norm_before_gate=False,
+                is_rms_norm=True, activation="silu",
+            )
+            out[s:e] = torch.matmul(gated, self._wo.t())
+            del core, gate, gated
+        return out
+
     def forward(self, x: torch.Tensor, pool: Any) -> torch.Tensor:
         batch = get_global_ctx().batch
         total, device = x.shape[0], x.device
@@ -220,6 +391,11 @@ class GatedDeltaProduct(BaseOP):
             fla = build_fla_metadata(batch, device, pool)
             batch.fla_metadata = fla
         li = pool.local_index(self.layer_id)
+        reqs = getattr(batch, "reqs", None) or getattr(batch, "padded_reqs", ())
+        if batch.is_prefill and len(reqs) == 1:
+            tile = _ml5_prefill_tile()
+            if tile > 0 and total > tile:
+                return self._forward_prefill_tiled(x, pool, fla, li, tile)
 
         qkvg = torch.matmul(x, self._wqkv_gate.t())
         mixed_full, gate = torch.split(
@@ -477,6 +653,60 @@ class SparseMQA(BaseOP):
         ctx = get_global_ctx()
         batch = ctx.batch
         total = x.shape[0]
+        kv_cache = ctx.kv_cache
+        reqs = getattr(batch, "reqs", None) or getattr(batch, "padded_reqs", ())
+        if (
+            self.sparse
+            and state is not None
+            and leader is not None
+            and batch.is_prefill
+            and not kv_cache.kv_format.quantized
+            and len(reqs) == 1
+            and self.indexer is not None
+            and self.sel_followers == 0
+        ):
+            tile = _ml5_prefill_tile()
+            if tile > 0 and total > tile:
+                req = reqs[0]
+                el, dl = int(req.extend_len), int(req.device_len)
+                slab = self._slab_for(state, leader, kv_cache)
+                k_rows, v_rows = kv_cache.kv_rows(self.layer_id)
+                page_table = ctx.page_table
+                scale = 1.0 / self.head_dim**0.5
+                out = torch.empty_like(x)
+                for s in range(0, total, tile):
+                    e = min(total, s + tile)
+                    L = e - s
+                    xs = x[s:e]
+                    qkv = torch.matmul(xs, self._wqkv.t())
+                    q, k, v = torch.split(
+                        qkv,
+                        [self.n_heads * self.head_dim, self.n_kv * self.head_dim, self.n_kv * self.head_dim],
+                        dim=-1,
+                    )
+                    q = q.reshape(L, self.n_heads, self.head_dim).contiguous()
+                    loc = batch.out_loc[s:e]
+                    kv_cache.store_kv(k.contiguous(), v.contiguous(), loc, self.layer_id)
+                    del qkv, k, v
+                    q_idx, k_idx, w_idx = self.indexer.forward(xs)
+                    slab[loc] = k_idx
+                    hist_len = dl - el + e
+                    rows = page_table[req.table_idx, :hist_len].long()
+                    picks = indexer_topk_streaming(
+                        q_idx.unsqueeze(0),
+                        slab[rows].unsqueeze(0),
+                        w_idx.unsqueeze(0),
+                        start_pos=dl - el + s,
+                        seqlen=L,
+                        topk=self.topk,
+                    )[0]
+                    gathered = rows.unsqueeze(0).expand(L, -1).gather(1, picks.clamp(min=0))
+                    sel_sub = gathered.int().masked_fill(picks < 0, -1)
+                    del q_idx, k_idx, w_idx, picks, gathered
+                    o_sub = ml5_sparse_mqa(q, k_rows, v_rows, sel_sub, scale)
+                    out[s:e] = torch.matmul(o_sub.reshape(L, -1), self._wo.t())
+                    del q, sel_sub, o_sub
+                return out
         qkv = torch.matmul(x, self._wqkv.t())
         q, k, v = torch.split(
             qkv,
@@ -484,7 +714,6 @@ class SparseMQA(BaseOP):
             dim=-1,
         )
         q = q.reshape(total, self.n_heads, self.head_dim)
-        kv_cache = ctx.kv_cache
         if (
             self.sparse
             and state is not None
@@ -615,19 +844,23 @@ class DecoderLayer(BaseOP):
         probs = torch.sigmoid(logits + self.router_biases)
         weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
+        del probs
         down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
         routed = self.experts.routed_forward(
             down, weights.float().contiguous(), ids.to(torch.int32).contiguous(),
             router_logits=logits, observe_hidden=shortcut_in,
         )
+        del logits, down, weights, ids
         routed = self.routed_expert_norm.forward(routed)
         routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
         return routed, shared
 
     def forward(self, streams: torch.Tensor, state: _SparseState | None = None,
-                leaders: dict[int, SparseMQA] | None = None) -> torch.Tensor:
+                leaders: dict[int, SparseMQA] | None = None, *, inplace_streams: bool = False) -> torch.Tensor:
         x, streams = self.attention_connection.unpack(streams)
         normed = self.attention_norm.forward(x)
+        if inplace_streams:
+            del x
         if isinstance(self.attention, GatedDeltaProduct):
             mixer_out = self.attention.forward(normed, get_global_ctx().linear_state_pool)
         else:
@@ -636,23 +869,38 @@ class DecoderLayer(BaseOP):
                 mixer_out = self.attention.forward(normed, state, leader)
             else:
                 mixer_out = self.attention.forward(normed)
-        streams = self.attention_connection.write(streams, mixer_out)
+        if inplace_streams:
+            del normed
+        streams = self.attention_connection.write(streams, mixer_out, inplace=inplace_streams)
+        if inplace_streams:
+            del mixer_out
         if self.ffn_norm is None or self.ffn_connection is None:
             return streams
         ffn_x, streams_r = self.ffn_connection.unpack(streams)
         ffn_in = self.ffn_norm.forward(ffn_x)
+        if inplace_streams:
+            del ffn_x
         if self.routed_expert_norm is not None:
             # separate wide read for the routed branch: own read logits, then
             # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
             sx = _read_streams(
                 streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size),
                 torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
-            ).to(streams_r.dtype)
+            )
+            if sx.dtype != streams_r.dtype:
+                sx = sx.to(streams_r.dtype)
             shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
+            if inplace_streams:
+                del sx
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
-            return self.ffn_connection.write(streams_r, routed, shared)
+            if inplace_streams:
+                del ffn_in, shortcut_in
+            return self.ffn_connection.write(streams_r, routed, shared, inplace=inplace_streams)
         assert self.ffn is not None
-        return self.ffn_connection.write(streams_r, self.ffn.forward(ffn_in))
+        ffn_out = self.ffn.forward(ffn_in)
+        if inplace_streams:
+            del ffn_in
+        return self.ffn_connection.write(streams_r, ffn_out, inplace=inplace_streams)
 
 
 class MistralLarge5Model(BaseOP):
@@ -709,14 +957,19 @@ class MistralLarge5Model(BaseOP):
     def forward(self, input_ids: torch.Tensor, batch: Any) -> torch.Tensor:
         x = embed_input_ids(self.embed_tokens, input_ids, batch)
         streams = x.repeat(1, self.n)
+        del x
+        # Private owned prefill allocation (`streams = x.repeat(...)`): safe for in-place
+        # tiled wide-residual updates when T > 512 (no retained layer taps, decode untouched).
+        inplace_streams = bool(batch.is_prefill and streams.shape[0] > 512)
         state = self._sparse_state
         if state is not None:
             state.sel.clear()
             state.sel_remaining.clear()
         for layer in self.layers.op_list:
-            streams = layer.forward(streams, state, self._leaders)
+            streams = layer.forward(streams, state, self._leaders, inplace_streams=inplace_streams)
         total = streams.shape[0]
         x = self.wide_residual_readout.forward(streams.view(total, self.n, -1))
+        del streams
         return self.norm.forward(x)
 
 

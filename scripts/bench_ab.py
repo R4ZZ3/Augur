@@ -51,6 +51,8 @@ OFF_TRACK1_ENV = {
     "FREETOKEN_PROFILE": "default",
     "FREETOKEN_SPEC_PREDICTOR": "",
     "FREETOKEN_SPEC_ACCEPT_HEAD": "",
+    "FREETOKEN_SPEC_RECORD_DIR": "",
+    "FREETOKEN_SPEC_LOG_STATS": "0",
     "FREETOKEN_SPEC_PREFETCH": "0",
     "FREETOKEN_SPEC_STAGE": "0",
     "FREETOKEN_SPEC_EVICT": "0",
@@ -173,7 +175,21 @@ def _import_model_registry():
     return model_registry
 
 
-def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dict[str, str], dict[str, str]]:
+def _import_nemochonk_config():
+    py_dir = str(Path(__file__).resolve().parents[1] / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    from freetoken.moe import nemochonk_config
+
+    return nemochonk_config
+
+
+def build_preset(
+    args: argparse.Namespace,
+    gpu_mib: int,
+    *,
+    ram_gib: tuple[float, float] | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
     req_mf = getattr(args, "max_fetch", None)
     if req_mf is not None:
         if args.preset != "nemochonk-nano-95b":
@@ -193,6 +209,11 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             )
         if req_mpl <= 0:
             raise SystemExit(f"--max-prefill-length must be > 0 (got {req_mpl})")
+    req_embed = getattr(args, "embed_weights", None)
+    if req_embed is not None and args.preset != "nemochonk-nano-95b":
+        raise SystemExit(
+            f"--embed-weights is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
+        )
     reg = _import_model_registry()
     effective_profile = reg.resolve_profile(getattr(args, "profile", None))
     ratio = args.memory_ratio
@@ -406,39 +427,51 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
             "FREETOKEN_DSPARK_MLP_FP8": "1",
         }
     elif args.preset == "nemochonk-nano-95b":
-        if args.pin_budget_gb is None:
-            common_env["FREETOKEN_PIN_BUDGET_GB"] = "47"
-        is_16g = bool(gpu_mib and gpu_mib < 22528)
-        common_env.update({
-            "FREETOKEN_SPARSE_PREFILL": "1",
-            "FREETOKEN_SPEC_STAGE": "0",
-            "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
-            "FREETOKEN_MTP_EXPERTS_CPU": "1" if is_16g else "0",
-            "FREETOKEN_HYBRID_FETCH": "recency",
-            "FREETOKEN_SPEC_AUTO_SPLIT": "0",
-            "FREETOKEN_SPEC_MAX_FETCH": "0",
-            "FREETOKEN_SPEC_FETCH_FRAC": "0",
-            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
-        })
-        if detect_platform() == "Windows Native" and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0":
-            common_env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
-        default_pages = 65536 if gpu_mib and gpu_mib >= 30720 else (32768 if gpu_mib and gpu_mib >= 22528 else 16384)
-        num_pages = args.num_pages or default_pages
-        max_seq = args.max_seq_len or num_pages
-        max_fetch = str(req_mf) if req_mf is not None else ("2" if is_16g else "3")
-        max_prefill = str(req_mpl) if req_mpl is not None else ("1536" if is_16g else "4096")
+        nc_cfg = _import_nemochonk_config()
+        plat = detect_platform()
+        is_wddm = plat in ("Windows Native", "WSL2")
+        vram_gib = (gpu_mib / 1024.0) if gpu_mib else 16.0
+        ram_tot = ram_gib[0] if ram_gib is not None else None
+        ram_avail = ram_gib[1] if ram_gib is not None else None
+        try:
+            plan = nc_cfg.resolve_nemochonk_launch(
+                platform_name=plat,
+                is_wddm=is_wddm,
+                vram_gib=vram_gib,
+                ram_total_gib=ram_tot,
+                ram_avail_gib=ram_avail,
+                env=os.environ,
+                model_ref=args.model,
+                cli_embed_weights=req_embed,
+                cli_pin_budget_gb=args.pin_budget_gb,
+                cli_max_fetch=req_mf,
+                cli_max_prefill_length=req_mpl,
+                cli_num_pages=args.num_pages,
+                cli_max_seq_len=args.max_seq_len,
+                cli_slots=getattr(args, "slots", 0) or None,
+                cli_memory_ratio=ratio,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if not plan.full_pin_ok:
+            msg = " ".join(plan.blocking) if plan.blocking else "NemoChonk full-pin Track 1 budget infeasible."
+            if plan.fallback_lru_command:
+                msg += f"\nPlain LRU fallback (hooks off, --moe-cpu-layers auto):\n  {plan.fallback_lru_command}"
+            raise SystemExit(msg)
+        # Clear any explicit-arg pre-population so resolver owns pin_budget_gb precedence cleanly.
+        common_env = dict(plan.common_env)
         base_cmd = [
             sys.executable, "-m", "freetoken.cli", "serve",
             "--model", args.model,
             "--host", "127.0.0.1", "--port", "{port}",
             "--text-model-only", "--cache-type", "radix",
-            "--memory-ratio", f"{ratio:.2f}",
-            "--num-pages", str(num_pages),
-            "--max-seq-len-override", str(max_seq),
-            "--max-prefill-length", max_prefill,
-            "--embed-weights", "host",
+            "--memory-ratio", f"{plan.memory_ratio:.2f}",
+            "--num-pages", str(plan.num_pages),
+            "--max-seq-len-override", str(plan.max_seq_len),
+            "--max-prefill-length", str(plan.max_prefill_length),
+            "--embed-weights", plan.embed_weights,
             "--expert-load", "bounded", "--pretouch-host-banks",
-            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", max_fetch,
+            "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", str(plan.max_fetch),
             "--moe-cache-scope", "unified",
             "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
@@ -451,28 +484,7 @@ def build_preset(args: argparse.Namespace, gpu_mib: int) -> tuple[list[str], dic
         )
         augur_env = {
             "FREETOKEN_SPEC_PREDICTOR": default_nc_pred,
-            "FREETOKEN_SPEC_PREFETCH": "0",
-            "FREETOKEN_SPEC_STAGE": "0",
-            "FREETOKEN_SPEC_EVICT": "1",
-            "FREETOKEN_SPEC_EVICT_GLOBAL": "1",
-            "FREETOKEN_SPEC_EMA_ONLY": "0",
-            "FREETOKEN_SPEC_PREDICT_GRAPH": "1",
-            "FREETOKEN_SPEC_AFTER_GRAPH": "1",
-            "FREETOKEN_SPEC_TOKEN_GPU_TOPK": "2048",
-            "FREETOKEN_SPEC_CONF_STOP": "0.0",
-            "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
-            "FREETOKEN_SPEC_HYBRID_3WAY": "1",
-            "FREETOKEN_SPEC_ADMIT_GATE": "1",
-            "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
-            "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
-            "FREETOKEN_OVERLAP_RESIDENT": "1",
-            "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
-            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
-            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
-            "FREETOKEN_HYBRID_FETCH": "recency",
-            "FREETOKEN_SPEC_AUTO_SPLIT": "0",
-            "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
-            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
+            **plan.track1_env,
         }
     else:  # qwen36
         if not args.draft:
@@ -888,6 +900,7 @@ def main() -> int:
     ap.add_argument("--max-seq-len", type=int, default=None)
     ap.add_argument("--max-fetch", type=int, default=None, help="NemoChonk only: override --moe-hybrid-max-fetch (>= 0; e.g. 6 or 8 experimental on PCIe Gen5)")
     ap.add_argument("--max-prefill-length", type=int, default=None, help="NemoChonk only: override --max-prefill-length (> 0; default 1536 on 16 GB, 4096 on 24/32 GB+)")
+    ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="NemoChonk only: override --embed-weights ('host' or 'gpu', applied equally to both arms)")
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")
@@ -899,23 +912,43 @@ def main() -> int:
 
     gpu_name, gpu_tot, _, sm = query_gpu()
     plat = detect_platform()
+    ram_tot, ram_avail = query_host_ram_gb()
     print(f"[Augur A/B] {gpu_name} ({gpu_tot} MiB, {sm}) | {plat} | preset={args.preset}", flush=True)
-    base_cmd, common_env, augur_env = build_preset(args, gpu_tot)
+    ram_arg = (ram_tot, ram_avail) if (ram_tot > 0 and ram_avail > 0) else None
+    base_cmd, common_env, augur_env = build_preset(args, gpu_tot, ram_gib=ram_arg)
     prompts = PROMPTS[: max(1, min(args.num_prompts, len(PROMPTS)))]
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     effective_slots = _resolve_effective_slots(args.preset, args.slots, gpu_tot)
 
+    env_a = {**common_env, **OFF_TRACK1_ENV}
+    env_b = {**common_env, **augur_env}
     cmd_a = _build_arm_cmd(base_cmd, args.preset, effective_slots)
-    arm_a = run_arm("plain_lru", cmd_a, args.port, {**common_env, **OFF_TRACK1_ENV}, args.out_dir / "arm_a_lru.log", prompts)
+    arm_a = run_arm("plain_lru", cmd_a, args.port, env_a, args.out_dir / "arm_a_lru.log", prompts)
 
     matched_slots = effective_slots if effective_slots > 0 else arm_a["slots"]
     b_slots = 0 if (args.auto_slots_b or matched_slots <= 0) else matched_slots
     cmd_b = _build_arm_cmd(base_cmd, args.preset, b_slots)
-    arm_b = run_arm("augur_track1", cmd_b, args.port + 10, {**common_env, **augur_env}, args.out_dir / "arm_b_augur.log", prompts)
+    arm_b = run_arm("augur_track1", cmd_b, args.port + 10, env_b, args.out_dir / "arm_b_augur.log", prompts)
 
     ci = paired_ci(arm_b["rows"], arm_a["rows"], expected_ids=[p[0] for p in prompts])
-    summary = {"platform": plat, "gpu": gpu_name, "gpu_mib": gpu_tot, "sm": sm, "preset": args.preset, "arm_a": arm_a, "arm_b": arm_b, "paired": ci}
+    summary = {
+        "platform": plat,
+        "gpu": gpu_name,
+        "gpu_mib": gpu_tot,
+        "sm": sm,
+        "preset": args.preset,
+        "effective_config": {
+            "common_env": common_env,
+            "arm_a_env": env_a,
+            "arm_b_env": env_b,
+            "cmd_a": cmd_a,
+            "cmd_b": cmd_b,
+        },
+        "arm_a": arm_a,
+        "arm_b": arm_b,
+        "paired": ci,
+    }
     out_json = args.out_dir / f"bench_ab_{args.preset}.json"
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 

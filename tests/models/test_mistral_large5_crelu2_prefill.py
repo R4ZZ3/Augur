@@ -213,3 +213,56 @@ def test_crelu2_gemv_subchunk_512_bit_exact():
     subchunked = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
     unchunked = _crelu2_routes(x, ids, w, gu, gus, dn, dns, 16.0).sum(dim=1).to(x.dtype)
     assert torch.equal(subchunked, unchunked)
+
+
+def test_crelu2_mxfp4_apply_validates_short_non_bf16_and_mixed_oob(monkeypatch):
+    """ClampedRelu2Mxfp4MoEKernel.apply() with GROUPED_PREFILL=1 must validate IDs and banks even on short/non-BF16 fallback."""
+    from types import SimpleNamespace
+    from freetoken.layers.quantization import ExpertView
+    from freetoken.layers.quantization.moe.mxfp4 import ClampedRelu2Mxfp4MoEKernel
+
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", "1")
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", "1280")
+    E, H, I, top_k = 32, 256, 256, 10
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=202)
+    kernel = ClampedRelu2Mxfp4MoEKernel()
+    layer = SimpleNamespace(limit=16.0)
+    view = ExpertView(
+        tensors={"gate_up": gu, "gate_up_scale": gus, "down": dn, "down_scale": dns},
+        n=E,
+    )
+
+    calls = {"grouped": 0, "decode": 0}
+    monkeypatch.setattr(fc, "_grouped_prefill", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no grouped")))
+    monkeypatch.setattr(fc, "_grouped_decode", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no decode")))
+
+    x_short = torch.randn((4, H), dtype=torch.bfloat16, device="cuda")
+    w_short = torch.ones((4, top_k), dtype=torch.float32, device="cuda")
+
+    # 1. Short input (<1280 routes) with OOB ID == E
+    ids_short_oob = torch.zeros((4, top_k), dtype=torch.int32, device="cuda")
+    ids_short_oob[2, 1] = E
+    with pytest.raises(ValueError, match="out of range"):
+        kernel.apply(layer, x_short, w_short, ids_short_oob, view, is_prefill=True)
+
+    # 2. Short input with mixed -1 and OOB E
+    ids_mixed = ids_short_oob.clone()
+    ids_mixed[0, 0] = -1
+    with pytest.raises(ValueError, match="out of range"):
+        kernel.apply(layer, x_short, w_short, ids_mixed, view, is_prefill=True)
+
+    # 3. Non-BF16 (fp16) short input with OOB ID == E
+    x_fp16 = x_short.to(torch.float16)
+    with pytest.raises(ValueError, match="out of range"):
+        kernel.apply(layer, x_fp16, w_short, ids_short_oob, view, is_prefill=True)
+
+    # 4. Short input with mismatched bank capacities
+    bad_view = ExpertView(
+        tensors={"gate_up": gu[:16], "gate_up_scale": gus, "down": dn, "down_scale": dns},
+        n=16,
+    )
+    ids_ok = torch.zeros((4, top_k), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="invalid num_rows"):
+        kernel.apply(layer, x_short, w_short, ids_ok, bad_view, is_prefill=True)
+
+    assert calls == {"grouped": 0, "decode": 0}

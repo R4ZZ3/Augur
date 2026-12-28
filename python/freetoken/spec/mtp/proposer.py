@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, List, Protocol
@@ -298,8 +299,24 @@ class MTPProposer(Proposer):
             cols.append(col)
         return torch.cat(cols, dim=1)
 
-    def _forward(self, batch: Batch, backend, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
+    @property
+    def _use_row_select(self) -> bool:
+        return (
+            bool(getattr(self.draft, "supports_output_rows", False))
+            and os.environ.get("FREETOKEN_MTP_ROW_SELECT", "0").strip().lower() not in ("", "0", "false", "no", "off")
+        )
+
+    def _forward(
+        self,
+        batch: Batch,
+        backend,
+        embeds: torch.Tensor,
+        prev_hidden: torch.Tensor,
+        output_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         with get_global_ctx().forward_batch(batch, kv_cache=self.kv, attn_backend=backend, hide_target_state=True):
+            if output_rows is not None:
+                return self.draft.forward_hidden(embeds, prev_hidden, output_rows=output_rows)
             return self.draft.forward_hidden(embeds, prev_hidden)
 
     def _draft_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -391,8 +408,16 @@ class MTPProposer(Proposer):
         """Draft hiddens of a verify-shaped batch; returns each request's row at its last accepted position, argmax, and top-1 prob."""
         input_ids = get_global_ctx().batch.input_ids
         n = input_ids.shape[0]
-        hidden = self.draft.forward_hidden(self.draft.embed_tokens.forward(input_ids), self.verify_hidden[:n])
-        picked = hidden[self.picked_rows[: n // (self.k + 1)]]
+        picked_idx = self.picked_rows[: n // (self.k + 1)]
+        if self._use_row_select:
+            picked = self.draft.forward_hidden(
+                self.draft.embed_tokens.forward(input_ids),
+                self.verify_hidden[:n],
+                output_rows=picked_idx,
+            )
+        else:
+            hidden = self.draft.forward_hidden(self.draft.embed_tokens.forward(input_ids), self.verify_hidden[:n])
+            picked = hidden[picked_idx]
         tok, prob = self._draft_token_and_prob(picked)
         return picked, tok, prob
 
@@ -462,6 +487,19 @@ class MTPProposer(Proposer):
         if not views:
             return
         draft = self._draft_batch(views, "prefill", None, self.extend_backend)
+        if self._use_row_select:
+            if finals:
+                idx = make_device_tensor([i for i, _ in finals], torch.int64, self.device)
+                picked = self._forward(draft, self.extend_backend, torch.cat(emb), torch.cat(prev), output_rows=idx)
+                table = make_device_tensor([r for _, r in finals], torch.int64, self.device)
+                d1, p1 = self._draft_token_and_prob(picked)
+                self.relay.hidden[table] = picked
+                self.relay.d1[table] = d1
+                self.relay.p1[table] = p1
+            else:
+                empty_idx = torch.empty((0,), dtype=torch.int64, device=self.device)
+                self._forward(draft, self.extend_backend, torch.cat(emb), torch.cat(prev), output_rows=empty_idx)
+            return
         out = self._forward(draft, self.extend_backend, torch.cat(emb), torch.cat(prev))
         if finals:
             idx = make_device_tensor([i for i, _ in finals], torch.int64, self.device)
