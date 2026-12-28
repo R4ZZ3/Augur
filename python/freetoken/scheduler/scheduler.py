@@ -945,34 +945,37 @@ class Scheduler(SchedulerIOMixin):
         self.send_result([FlushCacheResultMsg(request_id=request_id, status=status, error=error)])
 
     def _handle_release_session(self, msg: ReleaseSessionBackendMsg) -> None:
-        """Evict cached per-session EMA state in decode_hooks (ETP v1, idempotent)."""
+        """Evict cached per-session EMA state in decode_hooks (ETP v1, point-in-time, TP-safe)."""
         evicted = False
+        error: str | None = None
         hooks = getattr(self.engine, "decode_hooks", None)
         release_fn = getattr(hooks, "release_session", None) if hooks is not None else None
         if callable(release_fn):
             try:
                 evicted = bool(release_fn(msg.session_id))
             except Exception as exc:  # noqa: BLE001
-                logger.warning_rank0(f"release_session({msg.session_id!r}) failed: {exc!r}")
-                self.send_result(
-                    [
-                        ReleaseSessionResultMsg(
-                            request_id=msg.request_id,
-                            session_id=msg.session_id,
-                            evicted=False,
-                            status="failed",
-                            error=str(exc),
-                        )
-                    ]
-                )
-                return
+                logger.warning(f"release_session({msg.session_id!r}) failed: {exc!r}")
+                error = str(exc)
+        tp_info = getattr(getattr(self, "config", None), "tp_info", None)
+        if tp_info is not None and int(getattr(tp_info, "size", 1)) > 1:
+            import torch.distributed as dist
+
+            flags = torch.tensor([int(evicted), int(error is not None)], dtype=torch.int32)
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.tp_cpu_group)
+            evicted = bool(flags[0].item())
+            any_failed = bool(flags[1].item())
+            if any_failed and error is None:
+                error = "release_session failed on a TP worker rank"
+        else:
+            any_failed = error is not None
         self.send_result(
             [
                 ReleaseSessionResultMsg(
                     request_id=msg.request_id,
                     session_id=msg.session_id,
-                    evicted=evicted,
-                    status="ok",
+                    evicted=False if any_failed else evicted,
+                    status="failed" if any_failed else "ok",
+                    error=error if any_failed else None,
                 )
             ]
         )

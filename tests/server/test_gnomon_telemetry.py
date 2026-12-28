@@ -1259,3 +1259,241 @@ def test_etp_v1_session_headers_flow_end_to_end_to_decode_hooks():
     assert "sess-e2e" in hooks._session_ema
     assert wrapped.release_session("sess-e2e") is True
     assert wrapped.release_session("sess-e2e") is False
+
+
+def test_session_id_exact_identity_slash_collision_and_length():
+    """Exact identity contract shared by admission and DELETE: slash IDs work; invalid/overlong IDs never alias."""
+    from freetoken.message import UserReply
+
+    released: list[str] = []
+    sent_msgs: list = []
+    state = _TelemetryFakeState([UserReply(uid=77, incremental_output="ok", finished=True, finish_reason="stop", timings=None)])
+    orig_send = state.send_one
+
+    async def _cap_send(msg):
+        sent_msgs.append(msg)
+        await orig_send(msg)
+
+    state.send_one = _cap_send  # type: ignore[method-assign]
+    state.release_session = lambda sid: (released.append(sid) or True)  # type: ignore[attr-defined]
+    client = _build_client(state)
+
+    # 1. Real slash ID works at admission AND DELETE (both literal slash and %2F)
+    r_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": "repo/sess-42"},
+    )
+    assert r_admit.status_code == 200
+    assert sent_msgs[-1].session_id == "repo/sess-42"
+
+    r_del_slash = client.delete("/v1/sessions/repo/sess-42")
+    assert r_del_slash.status_code == 200
+    assert r_del_slash.json() == {"released": True, "session_id": "repo/sess-42", "evicted": True}
+
+    r_del_pct = client.delete("/v1/sessions/repo%2Fsess-42")
+    assert r_del_pct.status_code == 200
+    assert r_del_pct.json() == {"released": True, "session_id": "repo/sess-42", "evicted": True}
+    assert released == ["repo/sess-42", "repo/sess-42"]
+
+    # 2. Invalid/colliding inputs (sess@42 vs sess42) are rejected BEFORE state lookup and never alias at admission
+    r_bad_del = client.delete("/v1/sessions/sess%4042")
+    assert r_bad_del.status_code == 400
+    assert r_bad_del.json()["released"] is False
+    assert released == ["repo/sess-42", "repo/sess-42"]  # state untouched!
+
+    r_bad_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": "sess@42"},
+    )
+    assert r_bad_admit.status_code == 200
+    assert sent_msgs[-1].session_id is None  # never aliased into "sess42"
+
+    # 3. Overlong 129-char inputs (a*128 + X / Y) never truncate/collide with a*128
+    long_x = "a" * 128 + "X"
+    long_y = "a" * 128 + "Y"
+    assert client.delete(f"/v1/sessions/{long_x}").status_code == 400
+    assert client.delete(f"/v1/sessions/{long_y}").status_code == 400
+    assert released == ["repo/sess-42", "repo/sess-42"]
+
+    r_long_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": long_x},
+    )
+    assert r_long_admit.status_code == 200
+    assert sent_msgs[-1].session_id is None
+
+
+def test_release_session_blocked_put_fatal_wake_and_missing_ack_504():
+    """Single deadline bounds send+reply; backend death wakes blocked put; missing ack yields 504 and ignores late replies."""
+    import asyncio
+    import time
+    from freetoken.message import ReleaseSessionReply
+    from freetoken.server.api_server import FrontendManager
+
+    # 1. Blocked put respects 15 ms deadline (does not hang past timeout) and cancels send task cleanly
+    async def _check_blocked_put():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        cancelled = False
+
+        class _BlockedSend:
+            async def put(self, msg):
+                nonlocal cancelled
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_BlockedSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        t0 = time.monotonic()
+        res = await asyncio.wait_for(st.release_session("sess-blocked", timeout=0.015), timeout=0.25)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.15
+        assert res["released"] is False
+        assert res["status"] == "timeout"
+        assert cancelled is True
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_blocked_put())
+
+    # 2. Backend death (fail_pending_rebuilds) immediately wakes a blocked put
+    async def _check_fatal_during_put():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        put_started = asyncio.Event()
+        cancelled = False
+
+        class _BlockedSend:
+            async def put(self, msg):
+                nonlocal cancelled
+                put_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_BlockedSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        t0 = time.monotonic()
+        task = asyncio.create_task(st.release_session("sess-die", timeout=10.0))
+        await asyncio.wait_for(put_started.wait(), timeout=0.5)
+        st.fail_pending_rebuilds("worker died during put")
+        res = await asyncio.wait_for(task, timeout=0.5)
+        assert (time.monotonic() - t0) < 0.5
+        assert res["released"] is False
+        assert res["status"] == "failed"
+        assert "worker died during put" in (res["error"] or "")
+        assert cancelled is True
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_fatal_during_put())
+
+    # 3. Missing ack -> HTTP 504, waiter cleaned up, and late reply ignored cleanly
+    async def _check_missing_ack_and_late_reply():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        sent_ids: list[str] = []
+
+        class _NoAckSend:
+            async def put(self, msg):
+                sent_ids.append(msg.request_id)
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_NoAckSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        res = await st.release_session("sess-noack", timeout=0.015)
+        assert res["released"] is False
+        assert res["status"] == "timeout"
+        assert st.session_release_futures == {}
+        assert len(sent_ids) == 1
+        # Late reply arrives after timeout: listen() must ignore it cleanly without raising
+        await reply_q.put(ReleaseSessionReply(request_id=sent_ids[0], session_id="sess-noack", evicted=True))
+        await asyncio.sleep(0.02)
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_missing_ack_and_late_reply())
+
+    # HTTP route maps timeout dict to 504 Gateway Timeout
+    st_http = _TelemetryFakeState([])
+
+    async def _timeout_release(sid: str):
+        return {"released": False, "evicted": False, "status": "timeout", "error": "timed out"}
+
+    st_http.release_session = _timeout_release  # type: ignore[attr-defined]
+    r_504 = _build_client(st_http).delete("/v1/sessions/sess-timeout")
+    assert r_504.status_code == 504
+    assert r_504.json()["released"] is False
+
+
+def test_scheduler_release_session_tp_rank1_only_failure_reports_failed(monkeypatch):
+    """Under TP > 1, a rank-1-only exception must propagate via CPU all_reduce so rank 0 replies failed."""
+    import torch.distributed as dist
+    from freetoken.message import ReleaseSessionBackendMsg, ReleaseSessionResultMsg
+    from freetoken.scheduler.scheduler import Scheduler
+
+    msg = ReleaseSessionBackendMsg(request_id="req-tp", session_id="sess-tp")
+    rank0_replies: list = []
+    rank1_replies: list = []
+
+    def _boom(_sid: str) -> bool:
+        raise RuntimeError("rank-1 hook exploded")
+
+    sched0 = SimpleNamespace(
+        config=SimpleNamespace(tp_info=SimpleNamespace(size=2, rank=0)),
+        tp_cpu_group="fake-gloo-group",
+        engine=SimpleNamespace(decode_hooks=SimpleNamespace(release_session=lambda _sid: True)),
+        send_result=lambda res: rank0_replies.extend(res),
+    )
+    sched1 = SimpleNamespace(
+        config=SimpleNamespace(tp_info=SimpleNamespace(size=2, rank=1)),
+        tp_cpu_group="fake-gloo-group",
+        engine=SimpleNamespace(decode_hooks=SimpleNamespace(release_session=_boom)),
+        send_result=lambda res: rank1_replies.extend(res),  # rank 1 drops in real SchedulerIOMixin
+    )
+
+    # Simulate exact elementwise MAX reduction across rank 0 ([1, 0]) and rank 1 ([0, 1]) -> [1, 1].
+    captured_inputs: list[list[int]] = []
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group == "fake-gloo-group"
+        captured_inputs.append(tensor.tolist())
+        # Joint MAX of rank 0 [evicted=1, failed=0] and rank 1 [evicted=0, failed=1] is [1, 1].
+        tensor.copy_(torch.tensor([1, 1], dtype=tensor.dtype))
+
+    monkeypatch.setattr(dist, "all_reduce", _fake_all_reduce)
+    Scheduler._handle_release_session(sched0, msg)
+    Scheduler._handle_release_session(sched1, msg)
+
+    assert captured_inputs == [[1, 0], [0, 1]]
+    assert len(rank0_replies) == 1
+    rep = rank0_replies[0]
+    assert isinstance(rep, ReleaseSessionResultMsg)
+    assert rep.status == "failed"
+    assert rep.evicted is False
+    assert rep.error is not None and "TP worker rank" in rep.error

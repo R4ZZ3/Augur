@@ -52,6 +52,7 @@ from .generation import (
 #: effort_toggle_kwargs has always honored.
 _ACCEPTED_EFFORTS = (*KNOWN_REASONING_EFFORTS, "off")
 _SESSION_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._:/-]")
+_SESSION_ID_VALID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SSE_KEEPALIVE_FRAME = b": keep-alive\n\n"
 
 
@@ -64,10 +65,25 @@ def _sse_keepalive_interval() -> float:
 
 
 def _sanitize_session_id(raw: str | None) -> str | None:
+    """Telemetry-safe header sanitization (never used as a session-state identity key)."""
     if not raw or not isinstance(raw, str):
         return None
     cleaned = _SESSION_ID_UNSAFE_RE.sub("", raw.strip())[:128]
     return cleaned or None
+
+
+def _validate_session_id(raw: str | None) -> str | None:
+    """Strict exact session-state identity contract shared by admission and DELETE.
+
+    Rejects empty, overlong (>128 chars), or out-of-charset keys instead of stripping or
+    truncating them into another session's key.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not _SESSION_ID_VALID_RE.fullmatch(val):
+        return None
+    return val
 
 
 def _kv_thresholds() -> tuple[float, float]:
@@ -113,6 +129,22 @@ def _extract_session_id(request: Request | None) -> str | None:
         or _sanitize_session_id(headers.get("x-augur-session-id"))
         or _sanitize_session_id(headers.get("x-opencode-session"))
     )
+
+
+def _extract_session_state_id(request: Request | None) -> str | None:
+    """Extract an exact validated session-state key for DecodeHooks (no aliasing)."""
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    for header_name in ("x-session-id", "x-engine-session-id", "x-augur-session-id", "x-opencode-session"):
+        raw = headers.get(header_name)
+        if isinstance(raw, str) and raw.strip():
+            # First non-blank session header decides: if invalid/overlong, return None
+            # rather than silently falling back to or aliasing another key.
+            return _validate_session_id(raw)
+    return None
 
 
 def _extract_cache_priority(request: Request | None) -> str | None:
@@ -435,10 +467,10 @@ def register_openai_routes(
             default_reasoning_effort=default_effort,
         )])
 
-    @app.delete("/v1/sessions/{session_id}")
+    @app.delete("/v1/sessions/{session_id:path}")
     async def v1_release_session(session_id: str):
-        """ETP v1 deterministic session release (idempotent; safe in client finally blocks)."""
-        sid = _sanitize_session_id(session_id)
+        """ETP v1 point-in-time session EMA eviction (idempotent; drain in-flight session turns first)."""
+        sid = _validate_session_id(session_id)
         if sid is None:
             return JSONResponse({"released": False, "error": "invalid session_id"}, status_code=400)
         state = get_state()
@@ -529,9 +561,10 @@ async def handle_chat_completion(
             return create_error_response(str(err), code=err.code)
 
     session_id = _extract_session_id(request)
+    session_state_id = _extract_session_state_id(request)
     cache_priority = _extract_cache_priority(request)
     agent_phase = _extract_agent_phase(request)
-    spec.session_id = session_id
+    spec.session_id = session_state_id
     spec.cache_priority = cache_priority
     spec.agent_phase = agent_phase
     start_headers = _augur_start_headers(state, request)
@@ -845,7 +878,7 @@ async def handle_completion(
     assert isinstance(prompts, list)
     if not prompts:
         return create_error_response("prompt must not be empty", param="prompt")
-    session_id = _extract_session_id(request)
+    session_id = _extract_session_state_id(request)
     cache_priority = _extract_cache_priority(request)
     agent_phase = _extract_agent_phase(request)
     if req.stream:

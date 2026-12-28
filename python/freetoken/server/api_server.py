@@ -381,7 +381,12 @@ class FrontendManager:
         await self.send_tokenizer.put(msg)
 
     async def release_session(self, session_id: str, timeout: float = 5.0) -> Dict[str, Any]:
-        """Dispatch an ETP v1 session EMA release across ZMQ to the backend scheduler."""
+        """Dispatch an ETP v1 point-in-time session EMA eviction across ZMQ under one deadline.
+
+        Bounds both ``send_one`` and the reply wait by a single ``timeout`` deadline and races
+        dispatch against ``fail_pending_rebuilds`` so a blocked send can neither hang past the
+        deadline nor stall when a backend worker dies.
+        """
         if self.fatal_error is not None or self.maintenance_state != "serving":
             return {
                 "released": False,
@@ -389,18 +394,42 @@ class FrontendManager:
                 "status": "unavailable",
                 "error": self.fatal_error or f"server unavailable: engine is {self.maintenance_state}",
             }
+        self._create_listener_once()
         request_id = str(uuid.uuid4())
-        fut = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[ReleaseSessionReply] = loop.create_future()
         self.session_release_futures[request_id] = fut
+        deadline = loop.time() + max(0.0, float(timeout))
+        send_task = asyncio.create_task(
+            self.send_one(ReleaseSessionMsg(request_id=request_id, session_id=session_id))
+        )
         try:
-            await self.send_one(ReleaseSessionMsg(request_id=request_id, session_id=session_id))
-            reply: ReleaseSessionReply = await asyncio.wait_for(fut, timeout=timeout)
+            remaining = max(0.0, deadline - loop.time())
+            done, _ = await asyncio.wait(
+                {send_task, fut},
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                return {
+                    "released": False,
+                    "evicted": False,
+                    "status": "timeout",
+                    "error": f"release_session timed out after {timeout:.3g}s",
+                }
+            if fut in done:
+                reply = fut.result()
+            else:
+                # Propagate any dispatch failure from send_task before awaiting the reply.
+                send_task.result()
+                remaining = max(0.0, deadline - loop.time())
+                reply = await asyncio.wait_for(fut, timeout=remaining)
         except asyncio.TimeoutError:
             return {
                 "released": False,
                 "evicted": False,
                 "status": "timeout",
-                "error": f"release_session timed out after {timeout:.1f}s",
+                "error": f"release_session timed out after {timeout:.3g}s",
             }
         except Exception as exc:  # noqa: BLE001
             return {
@@ -411,6 +440,10 @@ class FrontendManager:
             }
         finally:
             self.session_release_futures.pop(request_id, None)
+            if not send_task.done():
+                send_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await send_task
         return {
             "released": reply.status == "ok",
             "evicted": bool(reply.evicted),
