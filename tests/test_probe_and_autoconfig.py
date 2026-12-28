@@ -979,7 +979,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["disable_moe_prefill_overlap"] is False
     assert doc16["settings"]["moe_strategy"] == "hybrid"
     assert doc16["settings"]["moe_hybrid_max_fetch"] == 2
-    assert doc16["settings"]["max_prefill_length"] == 1024
+    assert doc16["settings"]["max_prefill_length"] == 1536
     assert doc16["settings"]["mm_disable"] == "vision"
     assert doc16["settings"]["pin_budget_gb"] == 47
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPARSE_PREFILL"] == "1"
@@ -1074,7 +1074,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert "--disable-moe-prefill-overlap" not in base_cmd
     assert "--moe-demand-copy-stripes" not in base_cmd
     assert "--moe-hybrid-max-fetch" in base_cmd and base_cmd[base_cmd.index("--moe-hybrid-max-fetch") + 1] == "2"
-    assert "--max-prefill-length" in base_cmd and "1024" in base_cmd
+    assert "--max-prefill-length" in base_cmd and "1536" in base_cmd
     assert "--num-pages" in base_cmd and base_cmd[base_cmd.index("--num-pages") + 1] == "16384"
     assert "--max-seq-len-override" in base_cmd and base_cmd[base_cmd.index("--max-seq-len-override") + 1] == "16384"
     assert "--tool-call-parser" in base_cmd and "mistral_large5" in base_cmd
@@ -1806,7 +1806,7 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     )
     assert any("NemoChonk-Nano-95B" in w for w in doc5090_auto["warnings"])
 
-    # 2. bench_ab.py uses --max-prefill-length 1024 on 16 GB, 4096 on 32 GB, and honors --max-fetch / --max-prefill-length
+    # 2. bench_ab.py uses --max-prefill-length 1536 on 16 GB, 4096 on 32 GB, and honors --max-fetch / --max-prefill-length
     bench_ab = _load_bench_ab()
     base_args = dict(
         preset="nemochonk-nano-95b",
@@ -1826,7 +1826,7 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
         ple_cache_mb=None,
     )
     cmd16, _, _ = bench_ab.build_preset(SimpleNamespace(**base_args), 16376)
-    assert cmd16[cmd16.index("--max-prefill-length") + 1] == "1024"
+    assert cmd16[cmd16.index("--max-prefill-length") + 1] == "1536"
     assert cmd16[cmd16.index("--moe-hybrid-max-fetch") + 1] == "2"
 
     cmd32, _, _ = bench_ab.build_preset(SimpleNamespace(**base_args), 32607)
@@ -1881,13 +1881,13 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     doc30_nc = recommend_profile(_hw(vram_gib=30.0, ram_total_gib=64.0, ram_avail_gib=54.0), preset="nemochonk-nano-95b")
     assert "serve-config --model nemochonk-nano-95b --vram 32" in _format_human(doc30_nc)
 
-    # 3. serve-config --model nemochonk-nano-95b emits 1024 on 16 GB and 4096 on 24/32 GB
+    # 3. serve-config --model nemochonk-nano-95b emits 1536 on 16 GB and 4096 on 24/32 GB
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
     spec = importlib.util.spec_from_file_location("predictor_cli_5090_test", cli_path)
     assert spec is not None and spec.loader is not None
     cli_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli_mod)
-    for vram, exp_mpl in ((16, "1024"), (24, "4096"), (32, "4096")):
+    for vram, exp_mpl in ((16, "1536"), (24, "4096"), (32, "4096")):
         rc = cli_mod.cmd_serve_config(
             SimpleNamespace(
                 model="nemochonk-nano-95b", vram=vram, port=8000, collect="", record_dir="", state_dir=".", profile="auto"

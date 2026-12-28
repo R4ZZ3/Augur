@@ -226,11 +226,18 @@ class GatedDeltaProduct(BaseOP):
             qkvg, [self.q_dim + self.k_dim + self.v_dim, self.gate_dim], dim=-1
         )
         verify = not batch.is_prefill and batch.phase == "verify"
+        track_conv_win: torch.Tensor | None = None
         if batch.is_prefill:
+            if fla.track_dst is not None:
+                track_conv_win = mixed_full[fla.track_conv_src].transpose(-1, -2).contiguous()
+            gate = gate.clone()
+            conv_in = mixed_full.transpose(0, 1).contiguous()
+            del qkvg, mixed_full
             mixed = causal_conv1d_varlen(
-                mixed_full.transpose(0, 1).contiguous(), self._conv_w, pool.conv_states[li],
+                conv_in, self._conv_w, pool.conv_states[li],
                 fla.cu_seqlens, fla.cache_indices, fla.has_initial_state,
             ).transpose(0, 1)
+            del conv_in
         elif verify:
             bs = fla.cu_seqlens.numel() - 1
             x_conv = mixed_full.reshape(bs, total // bs, -1).transpose(1, 2)
@@ -256,8 +263,13 @@ class GatedDeltaProduct(BaseOP):
         # last step reads the state with q, only the first step applies the decay.
         q_e = q.new_zeros(total, nh, hk, dk)
         q_e[:, -1] = q
-        k_e = k.transpose(1, 2)  # [total, nh, hk, dk]: one key per step
-        v_e = v.transpose(1, 2)  # [total, nh, hv, dv]
+        if batch.is_prefill:
+            k_e = k.transpose(1, 2).contiguous()  # [total, nh, hk, dk]
+            v_e = v.transpose(1, 2).contiguous()  # [total, nh, hv, dv]
+            del mixed, qf, kf, vf, q, k, v
+        else:
+            k_e = k.transpose(1, 2)  # [total, nh, hk, dk]: one key per step
+            v_e = v.transpose(1, 2)  # [total, nh, hv, dv]
         g_e = torch.zeros(total, nh, hv, dtype=torch.float32, device=device)
         g_e[:, 0] = g
         b_e = beta.transpose(1, 2)  # [total, nh, hv]
@@ -278,14 +290,16 @@ class GatedDeltaProduct(BaseOP):
                 head_first=False,
                 use_qk_l2norm_in_kernel=True,
             )
-            core = o[0].reshape(total, nh, hv, dv)[:, -1]
+            del q_e, k_e, v_e, g_e, b_e
+            core = o[0].reshape(total, nh, hv, dv)[:, -1].contiguous()
             if fla.track_dst is not None:
                 rec = pool.recurrent_states[li]
                 rec.index_copy_(0, fla.track_dst, h[0, fla.track_h_row].to(rec.dtype))
-                conv_win = mixed_full[fla.track_conv_src].transpose(-1, -2).contiguous()
+                assert track_conv_win is not None
                 pool.conv_states[li].index_copy_(
-                    0, fla.track_dst, conv_win.to(pool.conv_states[li].dtype)
+                    0, fla.track_dst, track_conv_win.to(pool.conv_states[li].dtype)
                 )
+            del o, h, track_conv_win
         else:
             if verify:
                 bs = fla.cu_seqlens.numel() - 1
