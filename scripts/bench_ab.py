@@ -67,6 +67,7 @@ OFF_TRACK1_ENV = {
     "FREETOKEN_SPEC_ROW_WEIGHT": "0",
     "FREETOKEN_SPEC_FETCH_SCRATCH": "0",
     "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "0",
+    "FREETOKEN_SPEC_SCAN_ALL_MISSES": "0",
     "FREETOKEN_SPEC_MAX_FETCH": "0",
     "FREETOKEN_SPEC_FETCH_FRAC": "0",
     "FREETOKEN_DFLASH_PRUNE_VOCAB": "0",
@@ -966,6 +967,20 @@ def main() -> int:
     print("\n### Augur Local Benchmark Share Card")
     print(f"- **GPU / OS:** {gpu_name} ({gpu_tot / 1024:.1f} GB, {sm}) | {plat}")
     print(f"- **Model / Preset:** `{model_label}` (`{args.preset}`) | Workload: {len(prompts)} prompts, greedy `temperature=0.0`")
+    if args.preset == "nemochonk-nano-95b":
+        ew = base_cmd[base_cmd.index("--embed-weights") + 1] if "--embed-weights" in base_cmd else "host"
+        mpl = base_cmd[base_cmd.index("--max-prefill-length") + 1] if "--max-prefill-length" in base_cmd else "?"
+        mf = base_cmd[base_cmd.index("--moe-hybrid-max-fetch") + 1] if "--moe-hybrid-max-fetch" in base_cmd else "?"
+        print(
+            f"- **Resolved Config:** `embed={ew}`, `max_prefill={mpl}`, `max_fetch={mf}`, "
+            f"`GP={common_env.get('FREETOKEN_CRELU2_GROUPED_PREFILL', '0')}`, "
+            f"`TILE={common_env.get('FREETOKEN_ML5_PREFILL_TILE', '0')}`, "
+            f"`ROW_SELECT={common_env.get('FREETOKEN_MTP_ROW_SELECT', '0')}` | "
+            f"Arm B: `SCRATCH={augur_env.get('FREETOKEN_SPEC_FETCH_SCRATCH', '4')}`, "
+            f"`MIN_ROWS={augur_env.get('FREETOKEN_SPEC_SCRATCH_MIN_ROWS', '2')}`, "
+            f"`SCAN_ALL={augur_env.get('FREETOKEN_SPEC_SCAN_ALL_MISSES', '0')}`, "
+            f"`AUTO_SPLIT={augur_env.get('FREETOKEN_SPEC_AUTO_SPLIT', '0')}`"
+        )
     print(f"- **Completion & Agreement:** valid pairs `{ci['valid_pairs']}` | text+tool+finish SHA-256 `{ci['exact_full_hash']}` | exact token count `{ci['exact_tokens']}`")
     print()
     print("| Arm | Slots | VRAM (MiB) | Med Decode (tok/s) | Tot Decode (tok/s) | E2E (tok/s) | Wall (s) | Aggregate Delta vs. LRU |")

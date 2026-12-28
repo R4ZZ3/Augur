@@ -28,7 +28,7 @@ import numpy as np
 import pytest
 import torch
 
-from freetoken.moe.learned_evict import COUNTERS, LearnedEvict, learned_ensure
+from freetoken.moe.learned_evict import COUNTERS, HYBRID_COUNTERS, LearnedEvict, learned_ensure, learned_ensure_hybrid
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel needs a GPU")
 
@@ -102,10 +102,13 @@ class ReplayRef:
 def make_cache(S: int, L: int, E: int, dev) -> SimpleNamespace:
     """The fields of OffloadMoeCache that ensure_experts reads, with the same dtypes and shapes."""
     plan = max(E, S)
+    id_of_slot = torch.full((S,), -1, dtype=torch.int32, device=dev)
+    usage = torch.zeros((S,), dtype=torch.int64, device=dev)
     return SimpleNamespace(
         slot_for_id=torch.full((L, E), -1, dtype=torch.int32, device=dev),
-        id_of_slot=torch.full((S,), -1, dtype=torch.int32, device=dev),
-        usage=torch.zeros((S,), dtype=torch.int64, device=dev),
+        id_of_slot=id_of_slot,
+        usage=usage,
+        pool_state=lambda _layer_id, _ids=id_of_slot, _u=usage: (_ids, _u),
         step=torch.zeros((), dtype=torch.int64, device=dev),
         src_indices=torch.empty((plan,), dtype=torch.int32, device=dev),
         evict_slots=torch.empty((plan,), dtype=torch.int32, device=dev),
@@ -445,3 +448,207 @@ def test_global_rule_matches_reference(case, seed):
             assert cache.id_of_slot.tolist() == owners, (t, layer)
             assert cache.usage.tolist() == ages, (t, layer)
     assert other_layer > 0
+
+
+@pytest.mark.parametrize("use_queue", [True, False])
+def test_hybrid_scan_all_misses_and_diagnostic_counters(use_queue: bool):
+    """Verify SCAN_ALL_MISSES unlocks blocked fetch slots behind rejected 2-row misses and counters match exact ground truth.
+
+    Scenario (fixed-cap max_fetch=2, scratch_slots=1, scratch_min_rows=2, row_weight=1.0, admit_gate=True):
+      - Resident victims in layer 0 all have keep >= 0.60 (coldest victim = 0.60).
+      - Misses in layer 0:
+          * e=10: 2 rows, keep=0.10 -> prio=1.10 (rank 1: fails perm_ok, takes the ONLY scratch slot -> scratch_admit)
+          * e=11: 2 rows, keep=0.05 -> prio=1.05 (rank 2: fails perm_ok, scratch full -> rejected_mrow_miss)
+          * e=12: 1 row,  keep=0.95 -> prio=0.95 (rank 3: PASSES perm_ok > 0.60!)
+          * e=13: 1 row,  keep=0.10 -> prio=0.10 (rank 4: fails perm_ok & scratch_min_rows -> rejected_1row_miss)
+    With scan_all_misses=False:
+      - Fixed-cap loop stops after ranking top 2 misses (e=10, e=11), leaving 1 fetch slot unused (unused_fetch_slots=1),
+        sending e=12 and e=13 to CPU (cpu_overflow_misses=2)!
+    With scan_all_misses=True (max_fetch=2):
+      - Scans past rejected e=11 to admit hot 1-row miss e=12 into permanent slot (perm_admits=1, scratch_admits=1),
+        using both fetch slots (unused_fetch_slots=0, num_indices=2 <= eff_fetch), rejecting e=11 (rejected_mrow_misses=1),
+        and leaving e=13 as cap overflow (cpu_overflow_misses=1, rejected_1row_misses=0).
+    With scan_all_misses=True (max_fetch=3):
+      - Also evaluates cold 1-row miss e=13 and records rejected_1row_misses=1, cpu_overflow_misses=0, unused_fetch_slots=1.
+    """
+    dev = torch.device("cuda")
+    L, E = 2, 32
+    scratch_slots = 1
+    num_cached = 16
+    pool_size = num_cached + scratch_slots
+
+    def _run(scan_all: bool, max_fetch: int = 2):
+        cache = SimpleNamespace(
+            num_layers=L,
+            num_experts=E,
+            pool_sizes=[pool_size],
+            pool_of_layer=[0] * L,
+            slot_for_id=torch.full((L, E), -1, dtype=torch.int32, device=dev),
+            id_of_slot=torch.full((pool_size,), -1, dtype=torch.int32, device=dev),
+            usage=torch.zeros((pool_size,), dtype=torch.int64, device=dev),
+            step=torch.zeros((), dtype=torch.int64, device=dev),
+            src_indices=torch.zeros((E,), dtype=torch.int32, device=dev),
+            evict_slots=torch.zeros((E,), dtype=torch.int32, device=dev),
+            num_indices=torch.zeros((1,), dtype=torch.int64, device=dev),
+            collect_stats=False,
+            hybrid_fetch_fraction=None,
+        )
+        cache.pool_state = lambda layer_id: (cache.id_of_slot, cache.usage)
+        for s in range(8):
+            cache.id_of_slot[s] = s
+            cache.slot_for_id[0, s] = s
+            cache.usage[s] = 10 + s
+            cache.id_of_slot[8 + s] = E + s
+            cache.slot_for_id[1, s] = 8 + s
+            cache.usage[8 + s] = 10 + s
+
+        keep = torch.full((L, E), 0.70, dtype=torch.float32, device=dev)
+        keep[0, 0] = 0.60  # coldest resident victim
+        keep[0, 10] = 0.10
+        keep[0, 11] = 0.05
+        keep[0, 12] = 0.95
+        keep[0, 13] = 0.10
+
+        hc = torch.zeros((len(HYBRID_COUNTERS),), dtype=torch.int64, device=dev)
+        rule = LearnedEvict(
+            keep=keep,
+            valid=torch.tensor([1], dtype=torch.int32, device=dev),
+            target_of_layer=torch.arange(L, dtype=torch.int32, device=dev),
+            start_layer=0,
+            counters=torch.zeros((len(COUNTERS),), dtype=torch.int64, device=dev),
+            global_rule=True,
+            admit_gate=True,
+            admit_margin=0.0,
+            use_victim_queue=use_queue,
+            row_weight=1.0,
+            scratch_slots=scratch_slots,
+            scratch_min_rows=2,
+            fetch_frac=0.0,
+            max_fetch_override=0,
+            scan_all_misses=scan_all,
+            hybrid_counters=hc,
+        )
+        rule.bind_cache(cache, queue_size=16)
+        rule.refresh_victims(cache)
+
+        q = torch.tensor([[10, 11], [10, 11], [12, 13]], dtype=torch.int32, device=dev)
+        w = torch.full_like(q, 0.5, dtype=torch.float32)
+        gs, gw, ci = learned_ensure_hybrid(cache, 0, q.clone(), w, rule, max_fetch=max_fetch, clamp=False)
+        n_copy = int(cache.num_indices.item())
+        fetched = sorted(cache.src_indices[:n_copy].cpu().tolist())
+        counts = dict(zip(HYBRID_COUNTERS, hc.cpu().tolist()))
+        return fetched, counts, gs.cpu(), ci.cpu(), cache
+
+    fetched_off, cnt_off, gs_off, ci_off, cache_off = _run(scan_all=False, max_fetch=2)
+    assert fetched_off == [10]
+    assert cnt_off == {
+        "perm_admits": 0,
+        "scratch_admits": 1,
+        "rejected_1row_misses": 0,
+        "rejected_mrow_misses": 1,
+        "cpu_overflow_misses": 2,
+        "unused_fetch_slots": 1,
+    }
+    # Expert 12 was left on CPU despite being hotter than victim 0 (0.95 > 0.60).
+    assert int(ci_off[2, 0].item()) == 12
+    assert int(cache_off.slot_for_id[0, 12].item()) == -1
+
+    fetched_on, cnt_on, gs_on, ci_on, cache_on = _run(scan_all=True, max_fetch=2)
+    assert fetched_on == [10, 12]
+    assert cnt_on == {
+        "perm_admits": 1,
+        "scratch_admits": 1,
+        "rejected_1row_misses": 0,
+        "rejected_mrow_misses": 1,
+        "cpu_overflow_misses": 1,
+        "unused_fetch_slots": 0,
+    }
+    # Expert 12 evicted coldest victim 0 (slot 0) and ran on GPU; e=11 (rejected) and e=13 (cap overflow) ran on CPU.
+    assert int(cache_on.slot_for_id[0, 12].item()) == 0
+    assert int(cache_on.slot_for_id[0, 0].item()) == -1
+    assert int(gs_on[2, 0].item()) == 0
+    assert int(ci_on[2, 0].item()) == -1
+    assert int(ci_on[2, 1].item()) == 13
+    assert ci_on[:2, 1].tolist() == [11, 11]
+
+    # At max_fetch=3, scan_all=True also evaluates cold 1-row miss e=13 and records rejected_1row_misses=1.
+    fetched_mf3, cnt_mf3, _, _, _ = _run(scan_all=True, max_fetch=3)
+    assert fetched_mf3 == [10, 12]
+    assert cnt_mf3 == {
+        "perm_admits": 1,
+        "scratch_admits": 1,
+        "rejected_1row_misses": 1,
+        "rejected_mrow_misses": 1,
+        "cpu_overflow_misses": 0,
+        "unused_fetch_slots": 1,
+    }
+
+
+def test_hybrid_diagnostic_counters_unscored_protected_victims_scratch_exhausted():
+    """Verify valid=0 unscored LRU branch mirrors rejection counters when all victims are protected and scratch fills."""
+    dev = torch.device("cuda")
+    L, E = 2, 32
+    scratch_slots = 1
+    num_cached = 16
+    pool_size = num_cached + scratch_slots
+    cache = SimpleNamespace(
+        num_layers=L,
+        num_experts=E,
+        pool_sizes=[pool_size],
+        pool_of_layer=[0] * L,
+        slot_for_id=torch.full((L, E), -1, dtype=torch.int32, device=dev),
+        id_of_slot=torch.full((pool_size,), -1, dtype=torch.int32, device=dev),
+        usage=torch.zeros((pool_size,), dtype=torch.int64, device=dev),
+        step=torch.zeros((), dtype=torch.int64, device=dev),
+        src_indices=torch.zeros((E,), dtype=torch.int32, device=dev),
+        evict_slots=torch.zeros((E,), dtype=torch.int32, device=dev),
+        num_indices=torch.zeros((1,), dtype=torch.int64, device=dev),
+        collect_stats=False,
+        hybrid_fetch_fraction=None,
+    )
+    cache.pool_state = lambda layer_id: (cache.id_of_slot, cache.usage)
+    for s in range(8):
+        cache.id_of_slot[s] = s
+        cache.slot_for_id[0, s] = s
+        cache.usage[s] = 10 + s
+        cache.id_of_slot[8 + s] = E + s
+        cache.slot_for_id[1, s] = 8 + s
+        cache.usage[8 + s] = 10 + s
+
+    hc = torch.zeros((len(HYBRID_COUNTERS),), dtype=torch.int64, device=dev)
+    rule = LearnedEvict(
+        keep=torch.full((L, E), 0.70, dtype=torch.float32, device=dev),
+        valid=torch.tensor([0], dtype=torch.int32, device=dev),
+        target_of_layer=torch.arange(L, dtype=torch.int32, device=dev),
+        start_layer=0,
+        counters=torch.zeros((len(COUNTERS),), dtype=torch.int64, device=dev),
+        global_rule=True,
+        admit_gate=True,
+        use_victim_queue=False,
+        row_weight=1.0,
+        scratch_slots=scratch_slots,
+        scratch_min_rows=2,
+        scan_all_misses=True,
+        hybrid_counters=hc,
+    )
+    rule.bind_cache(cache, queue_size=16)
+    # Protect every permanent resident slot (usage in 10..17 -> inside (0, 1000]).
+    rule.protect[0].fill_(0)
+    rule.protect[1].fill_(1000)
+
+    # Three unique misses: e=10 (2 rows -> takes only scratch slot), e=11 (2 rows -> scratch full -> rejected_mrow),
+    # e=12 (1 row -> fails perm & scratch_min_rows -> rejected_1row).
+    q = torch.tensor([[10, 11], [10, 11], [12, 0]], dtype=torch.int32, device=dev)
+    w = torch.full_like(q, 0.5, dtype=torch.float32)
+    learned_ensure_hybrid(cache, 0, q.clone(), w, rule, max_fetch=3, clamp=False)
+    n_copy = int(cache.num_indices.item())
+    assert cache.src_indices[:n_copy].cpu().tolist() == [10]
+    counts = dict(zip(HYBRID_COUNTERS, hc.cpu().tolist()))
+    assert counts == {
+        "perm_admits": 0,
+        "scratch_admits": 1,
+        "rejected_1row_misses": 1,
+        "rejected_mrow_misses": 1,
+        "cpu_overflow_misses": 0,
+        "unused_fetch_slots": 2,
+    }

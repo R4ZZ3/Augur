@@ -51,6 +51,15 @@ import triton.language as tl
 
 # Columns of LearnedEvict.counters (cumulative; zeroed by the hook per request).
 COUNTERS = ('events_scored', 'target_batches_reranked', 'slots_rescued')
+# Columns of LearnedEvict.hybrid_counters (cumulative per request when FREETOKEN_SPEC_LOG_STATS=1).
+HYBRID_COUNTERS = (
+    'perm_admits',
+    'scratch_admits',
+    'rejected_1row_misses',
+    'rejected_mrow_misses',
+    'cpu_overflow_misses',
+    'unused_fetch_slots',
+)
 
 
 @dataclass
@@ -81,6 +90,11 @@ class LearnedEvict:
     scratch_min_rows: int = 2
     fetch_frac: float = 0.0
     max_fetch_override: int = 0
+    # Opt-in PCIe Gen5 fix: rank all unique misses before admission (still bounded by eff_fetch)
+    # so rejected early misses cannot leave fetch capacity idle while eligible misses wait behind them.
+    scan_all_misses: bool = False
+    # Optional device int64[len(HYBRID_COUNTERS)] diagnostic counters (enabled only when LOG_STATS=1).
+    hybrid_counters: torch.Tensor | None = None
     # Patch E: opt-in auto-calibrated deadline-aware CPU/PCIe split (per-layer AutoSplitTable | None)
     auto_split_tables: list | None = None
     active_rows: torch.Tensor | None = None
@@ -385,13 +399,14 @@ def _learned_ensure_hybrid_kernel(
     out_ptr, gpu_w_ptr, cpu_ids_ptr, src_ptr, dst_ptr, num_copy_ptr,
     keep_ptr, valid_ptr, target_of_layer_ptr, counters_ptr, protect_ptr,
     v_slots_ptr, v_scores_ptr, v_cursor_ptr,
-    p_lut_ptr, c_lut_ptr, active_rows_ptr,
+    p_lut_ptr, c_lut_ptr, active_rows_ptr, hybrid_counters_ptr,
     K, num_cached, id_base, layer_id, gate, E, M, max_fetch, Q, admit_margin,
     row_weight, scratch_slots, scratch_min_rows, fetch_frac,
     top_k, auto_max_f, auto_max_u, auto_max_r, c_stride_u,
     BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, SLOT_BITS: tl.constexpr,
     USAGE_MAX: tl.constexpr, USE_QUEUE: tl.constexpr = False, ADMIT_GATE: tl.constexpr = True,
     CLAMP: tl.constexpr = True, AUTO_SPLIT: tl.constexpr = False, HAS_ACTIVE_ROWS: tl.constexpr = False,
+    SCAN_ALL_MISSES: tl.constexpr = False, TRACK_HYBRID_STATS: tl.constexpr = False,
 ):
     """3-way learned-hybrid ensure with O(1) victim queue, row-aware priority, and non-evicting fetch_scratch.
 
@@ -477,8 +492,8 @@ def _learned_ensure_hybrid_kernel(
                 prio = m_score + (row_cnt - 1).to(tl.float32) * row_weight
             else:
                 prio = (row_cnt - 1).to(tl.float32) * row_weight
-            for i in tl.range(max_fetch):
-                if (i < eff_fetch) & (tl.sum(cand_k.to(tl.int32)) > 0):
+            if SCAN_ALL_MISSES:
+                for i in tl.range(n_unique_miss):
                     sc = tl.where(cand_k, prio, -float('inf'))
                     hi = tl.max(sc)
                     best_q = tl.min(tl.where(cand_k & (sc == hi), q, 0x7FFFFFFF))
@@ -486,20 +501,32 @@ def _learned_ensure_hybrid_kernel(
                     pick_rank = tl.where(pick, i, pick_rank)
                     cand_k = cand_k & ~pick
                     num_cand += 1
+            else:
+                for i in tl.range(max_fetch):
+                    if (i < eff_fetch) & (tl.sum(cand_k.to(tl.int32)) > 0):
+                        sc = tl.where(cand_k, prio, -float('inf'))
+                        hi = tl.max(sc)
+                        best_q = tl.min(tl.where(cand_k & (sc == hi), q, 0x7FFFFFFF))
+                        pick = cand_k & (q == best_q)
+                        pick_rank = tl.where(pick, i, pick_rank)
+                        cand_k = cand_k & ~pick
+                        num_cand += 1
 
     admitted_mask = tl.zeros([BLOCK_K], dtype=tl.int1)
     num_gpu_miss = tl.full((), 0, tl.int32)
     scratch_used = tl.full((), 0, tl.int32)
+    rej_1row = tl.full((), 0, tl.int32)
+    rej_mrow = tl.full((), 0, tl.int32)
     rem_u = n_unique_miss
     rem_r = total_miss_rows
-    loop_iters = num_cand if AUTO_SPLIT else tl.minimum(num_cand, max_fetch)
+    loop_iters = num_cand if (AUTO_SPLIT or SCAN_ALL_MISSES) else tl.minimum(num_cand, max_fetch)
 
     if num_cand > 0:
         tl.debug_barrier()
         p0 = tl.load(protect_ptr)
         p1 = tl.load(protect_ptr + 1)
         used_fast = tl.full((), 0, tl.int32)
-        can_stop_early = (not AUTO_SPLIT) & (row_weight == 0.0) & (scratch_slots <= 0)
+        can_stop_early = (not AUTO_SPLIT) & (not SCAN_ALL_MISSES) & (row_weight == 0.0) & (scratch_slots <= 0)
 
         if USE_QUEUE and use_scores:
             cur = tl.load(v_cursor_ptr)
@@ -568,9 +595,13 @@ def _learned_ensure_hybrid_kernel(
                             scratch_used += 1
                             rem_u -= 1
                             rem_r -= miss_rows
-                        elif (not AUTO_SPLIT) and (can_stop_early | (v_idx >= 16)):
-                            if scratch_slots <= 0:
-                                stopped = tl.full((), 1, tl.int32)
+                        else:
+                            if TRACK_HYBRID_STATS:
+                                rej_1row += (miss_rows == 1).to(tl.int32)
+                                rej_mrow += (miss_rows > 1).to(tl.int32)
+                            if (not AUTO_SPLIT) and (can_stop_early | (v_idx >= 16)):
+                                if scratch_slots <= 0:
+                                    stopped = tl.full((), 1, tl.int32)
                 tl.store(v_cursor_ptr, cur + cur_adv)
                 tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
                 tl.debug_barrier()
@@ -643,8 +674,12 @@ def _learned_ensure_hybrid_kernel(
                             scratch_used += 1
                             rem_u -= 1
                             rem_r -= miss_rows
-                        elif (not AUTO_SPLIT) and can_stop_early:
-                            stopped = tl.full((), 1, tl.int32)
+                        else:
+                            if TRACK_HYBRID_STATS:
+                                rej_1row += (miss_rows == 1).to(tl.int32)
+                                rej_mrow += (miss_rows > 1).to(tl.int32)
+                            if (not AUTO_SPLIT) and can_stop_early:
+                                stopped = tl.full((), 1, tl.int32)
                 tl.atomic_add(counters_ptr, tl.full((), 1, tl.int64))
                 tl.debug_barrier()
             else:
@@ -702,8 +737,24 @@ def _learned_ensure_hybrid_kernel(
                             scratch_used += 1
                             rem_u -= 1
                             rem_r -= miss_rows
+                        else:
+                            if TRACK_HYBRID_STATS:
+                                rej_1row += (miss_rows == 1).to(tl.int32)
+                                rej_mrow += (miss_rows > 1).to(tl.int32)
 
     tl.store(num_copy_ptr, num_gpu_miss.to(tl.int64))
+    if TRACK_HYBRID_STATS:
+        perm_cnt = (num_gpu_miss - scratch_used).to(tl.int64)
+        scr_cnt = scratch_used.to(tl.int64)
+        cpu_ovf = tl.maximum(0, n_unique_miss - num_gpu_miss - rej_1row - rej_mrow).to(tl.int64)
+        cap_avail = tl.minimum(eff_fetch, n_unique_miss)
+        unused_cap = tl.maximum(0, cap_avail - num_gpu_miss).to(tl.int64)
+        tl.atomic_add(hybrid_counters_ptr + 0, perm_cnt)
+        tl.atomic_add(hybrid_counters_ptr + 1, scr_cnt)
+        tl.atomic_add(hybrid_counters_ptr + 2, rej_1row.to(tl.int64))
+        tl.atomic_add(hybrid_counters_ptr + 3, rej_mrow.to(tl.int64))
+        tl.atomic_add(hybrid_counters_ptr + 4, cpu_ovf)
+        tl.atomic_add(hybrid_counters_ptr + 5, unused_cap)
     gpu_miss = miss & (tl.sum(((q[:, None] == q[None, :]) & admitted_mask[None, :]).to(tl.int32), axis=1) > 0)
     is_cpu_route = (miss & active_k) & ~gpu_miss
     if AUTO_SPLIT:
@@ -803,12 +854,14 @@ def learned_ensure_hybrid(
         v_scores = rule.keep
         v_cursor = rule.valid
         q_len = 0
+    track_hstats = rule.hybrid_counters is not None
+    hstats_ptr = rule.hybrid_counters if track_hstats else rule.counters
     _learned_ensure_hybrid_kernel[(1,)](
         query, w_flat, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step,
         query, gpu_w, cpu_ids, cache.src_indices, cache.evict_slots, cache.num_indices,
         rule.keep, rule.valid, rule.target_of_layer, rule.counters, rule.protect,
         v_slots, v_scores, v_cursor,
-        p_lut, c_lut, active_rows_ptr,
+        p_lut, c_lut, active_rows_ptr, hstats_ptr,
         k, num_cached, layer_id * cache.num_experts, layer_id, int(layer_id >= rule.start_layer),
         cache.num_experts, rule.keep.shape[0], int(eff_max_fetch), q_len, float(rule.admit_margin),
         float(rule.row_weight), int(scratch_slots), int(rule.scratch_min_rows), float(rule.fetch_frac),
@@ -817,6 +870,7 @@ def learned_ensure_hybrid(
         USAGE_MAX=torch.iinfo(torch.int64).max,
         USE_QUEUE=use_q, ADMIT_GATE=bool(rule.admit_gate), CLAMP=bool(clamp),
         AUTO_SPLIT=use_auto, HAS_ACTIVE_ROWS=has_active_rows,
+        SCAN_ALL_MISSES=bool(rule.scan_all_misses), TRACK_HYBRID_STATS=track_hstats,
         num_warps=4 if use_q else (8 if block_c >= 2048 else 4),
     )
     return expert_ids, gpu_w.view_as(weights), cpu_ids.view_as(expert_ids)

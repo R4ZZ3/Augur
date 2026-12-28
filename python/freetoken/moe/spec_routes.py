@@ -47,7 +47,7 @@ from pathlib import Path
 
 import torch
 
-from freetoken.moe.learned_evict import LearnedEvict
+from freetoken.moe.learned_evict import HYBRID_COUNTERS, LearnedEvict
 from freetoken.moe.striped_demand import StripedDemand, StripedDemandHooks
 from freetoken.utils import init_logger
 
@@ -203,6 +203,12 @@ class SpecRouteHooks(StripedDemandHooks):
                 admit_gate=os.environ.get("FREETOKEN_SPEC_ADMIT_GATE", "1") == "1",
                 admit_margin=float(os.environ.get("FREETOKEN_SPEC_ADMIT_MARGIN", "0.0")),
                 use_victim_queue=os.environ.get("FREETOKEN_SPEC_VICTIM_QUEUE", "1") == "1",
+                scan_all_misses=os.environ.get("FREETOKEN_SPEC_SCAN_ALL_MISSES", "0") == "1",
+                hybrid_counters=(
+                    z(len(HYBRID_COUNTERS), dtype=torch.int64)
+                    if os.environ.get("FREETOKEN_SPEC_LOG_STATS", "0") == "1"
+                    else None
+                ),
             )
             logger.info(
                 "spec routes: pure committed EMA eviction enabled (decay=%.3f, global_rule=%s, graph_after=%s)",
@@ -401,6 +407,12 @@ class SpecRouteHooks(StripedDemandHooks):
                 scratch_min_rows=int(os.environ.get("FREETOKEN_SPEC_SCRATCH_MIN_ROWS", "2")),
                 fetch_frac=float(os.environ.get("FREETOKEN_SPEC_FETCH_FRAC", "0.0")),
                 max_fetch_override=int(os.environ.get("FREETOKEN_SPEC_MAX_FETCH", "0")),
+                scan_all_misses=os.environ.get("FREETOKEN_SPEC_SCAN_ALL_MISSES", "0") == "1",
+                hybrid_counters=(
+                    z(len(HYBRID_COUNTERS), dtype=torch.int64)
+                    if os.environ.get("FREETOKEN_SPEC_LOG_STATS", "0") == "1"
+                    else None
+                ),
             )
         logger.info("spec routes: predictor %s, prefetch %s (p >= %.2f, at most %d per layer), learned eviction %s",
                     self.predictor_path, self.prefetch, self.threshold, M, self.evict)
@@ -639,6 +651,8 @@ class SpecRouteHooks(StripedDemandHooks):
             if self.learned is not None:
                 self.learned.valid.zero_()
                 self.learned.counters.zero_()
+                if self.learned.hybrid_counters is not None:
+                    self.learned.hybrid_counters.zero_()
         super().begin_request(uid)
 
     def before_verify(self, batch, proposer) -> None:
@@ -791,8 +805,21 @@ class SpecRouteHooks(StripedDemandHooks):
             stats.update(zip(("pump_" + name for name in self.kernels.STATS_FIELDS), self.pump_stats.tolist()))
             stats["demand_from_stage"] = int(self.demand.counters[:, 0].sum())
         learned = None if self.learned is None else self.learned.counters.tolist()
-        logger.info("spec routes: request %s, %d verify steps, demand copies %d, stats %s, learned eviction %s",
-                    self.uid, self.rounds, misses, stats, learned)
+        hstats = (
+            dict(zip(HYBRID_COUNTERS, self.learned.hybrid_counters.tolist()))
+            if (self.learned is not None and self.learned.hybrid_counters is not None)
+            else None
+        )
+        if hstats is not None:
+            logger.info(
+                "spec routes: request %s, %d verify steps, demand copies %d, stats %s, learned eviction %s, hybrid_stats %s",
+                self.uid, self.rounds, misses, stats, learned, hstats,
+            )
+        else:
+            logger.info(
+                "spec routes: request %s, %d verify steps, demand copies %d, stats %s, learned eviction %s",
+                self.uid, self.rounds, misses, stats, learned,
+            )
         rec = self.rec
         if rec is None:
             return
