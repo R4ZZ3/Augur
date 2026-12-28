@@ -1,0 +1,158 @@
+"""Unit tests for opt-in grouped Tensor-Core MXFP4 clamped-ReLU^2 prefill (Mistral Large 5)."""
+from __future__ import annotations
+
+import pytest
+import torch
+
+if not torch.cuda.is_available():
+    pytest.skip("CUDA required for Triton MXFP4 grouped prefill tests", allow_module_level=True)
+
+from freetoken.moe.fused_crelu2 import (
+    _CRELU2_GROUPED_MIN_ROUTES,
+    routed_experts_crelu2,
+    routed_experts_crelu2_prefill,
+)
+
+_E2M1_TABLE = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def _dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Independent pure-PyTorch OCP MXFP4 (E2M1 + E8M0 per-32) reference dequantizer."""
+    lut = _E2M1_TABLE.to(packed.device)
+    lo = lut[(packed & 0x0F).long()]
+    hi = lut[((packed >> 4) & 0x0F).long()]
+    w = torch.stack([lo, hi], dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    exp = scale.view(torch.uint8).to(torch.int32) - 127
+    sc = torch.pow(2.0, exp.float()).repeat_interleave(32, dim=-1)
+    return w * sc
+
+
+def _ref_crelu2_dequant(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gu: torch.Tensor,
+    gus: torch.Tensor,
+    dn: torch.Tensor,
+    dns: torch.Tensor,
+    limit: float,
+) -> torch.Tensor:
+    """Independent FP32 reference using pure-PyTorch dequantization."""
+    T, top_k = topk_ids.shape
+    H = x.shape[1]
+    out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
+    xf = x.float()
+    uniq = torch.unique(topk_ids[topk_ids >= 0]).tolist()
+    gu_dq = {e: _dequant_mxfp4(gu[e], gus[e]) for e in uniq}
+    dn_dq = {e: _dequant_mxfp4(dn[e], dns[e]) for e in uniq}
+    for t in range(T):
+        for r in range(top_k):
+            e = int(topk_ids[t, r].item())
+            if e < 0:
+                continue
+            h = torch.clamp(xf[t] @ gu_dq[e].t(), 0.0, limit).square()
+            out[t] += (h @ dn_dq[e].t()) * float(topk_weights[t, r].item())
+    return out
+
+
+def _make_banks(E: int, H: int, I: int, seed: int = 0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    gu = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device="cuda", generator=g)
+    gus = torch.randint(120, 127, (E, I, H // 32), dtype=torch.uint8, device="cuda", generator=g).view(torch.float8_e8m0fnu)
+    dn = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device="cuda", generator=g)
+    dns = torch.randint(120, 127, (E, H, I // 32), dtype=torch.uint8, device="cuda", generator=g).view(torch.float8_e8m0fnu)
+    return gu, gus, dn, dns
+
+
+@pytest.mark.parametrize("T", [127, 128, 129, 256])
+def test_crelu2_prefill_threshold_and_accuracy(T: int, monkeypatch):
+    """Verify threshold +/-1, 128/129, real scales, nonuniform weights, and independent dequant ref."""
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", str(_CRELU2_GROUPED_MIN_ROUTES))
+    E, H, I, top_k = 64, 256, 512, 10
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=T)
+    g = torch.Generator(device="cuda").manual_seed(100 + T)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda", generator=g) * 0.2
+    ids = torch.randint(0, E, (T, top_k), dtype=torch.int32, device="cuda", generator=g)
+    # Force boundary IDs 0 and E-1
+    ids[0, 0] = 0
+    ids[-1, -1] = E - 1
+    w = (torch.rand((T, top_k), dtype=torch.float32, device="cuda", generator=g) * 0.8 + 0.05) * 3.16
+
+    cand = routed_experts_crelu2_prefill(x, ids, w, gu, gus, dn, dns, 16.0, E)
+    gemv = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    assert cand.dtype == torch.bfloat16
+    assert torch.isfinite(cand).all()
+
+    rel_gemv = (cand.float() - gemv.float()).abs().max().item() / max(gemv.float().abs().max().item(), 1e-6)
+    assert rel_gemv < 0.02, f"T={T} rel_gemv={rel_gemv}"
+
+    if T <= 129:
+        ref = _ref_crelu2_dequant(x, ids, w, gu, gus, dn, dns, 16.0)
+        rel_ref = (cand.float() - ref).abs().max().item() / max(ref.abs().max().item(), 1e-6)
+        assert rel_ref < 0.03, f"T={T} rel_ref={rel_ref}"
+
+
+def test_crelu2_prefill_skewed_and_boundary_512(monkeypatch):
+    """Verify skewed routes (all tokens -> expert 0 & 511) at exact NemoChonk E=512, H=768, I=4096."""
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", "1280")
+    E, H, I, top_k, T = 512, 768, 4096, 10, 160
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=7)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda") * 0.15
+    ids = torch.zeros((T, top_k), dtype=torch.int32, device="cuda")
+    ids[:, 1::2] = E - 1  # heavily skewed across only 0 and 511!
+    w = torch.linspace(0.05, 0.5, top_k, device="cuda").unsqueeze(0).expand(T, top_k).contiguous()
+
+    cand = routed_experts_crelu2_prefill(x, ids, w, gu, gus, dn, dns, 16.0, E)
+    gemv = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    assert torch.isfinite(cand).all()
+    rel = (cand.float() - gemv.float()).abs().max().item() / max(gemv.float().abs().max().item(), 1e-6)
+    assert rel < 0.02, f"Skewed E=512 rel={rel}"
+
+
+@pytest.mark.parametrize("T", [1024, 1025])
+def test_crelu2_prefill_subchunk_1024_1025(T: int, monkeypatch):
+    """Verify exact 1024/1025 sub-chunk boundary with one sort per <=1024 chunk."""
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", "1280")
+    E, H, I, top_k = 32, 256, 256, 10
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=T)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda") * 0.15
+    ids = torch.randint(0, E, (T, top_k), dtype=torch.int32, device="cuda")
+    w = torch.rand((T, top_k), dtype=torch.float32, device="cuda") * 0.5
+
+    cand = routed_experts_crelu2_prefill(x, ids, w, gu, gus, dn, dns, 16.0, E)
+    gemv = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    assert cand.shape == (T, H) and torch.isfinite(cand).all()
+    rel = (cand.float() - gemv.float()).abs().max().item() / max(gemv.float().abs().max().item(), 1e-6)
+    assert rel < 0.02, f"T={T} rel={rel}"
+
+
+def test_crelu2_prefill_negative_slot_fallback(monkeypatch):
+    """Verify negative/inactive slots (-1) cleanly fall back to GEMV without garbage writes."""
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_MIN_ROUTES", "100")
+    E, H, I, top_k, T = 32, 256, 256, 10, 32
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=99)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda") * 0.15
+    ids = torch.randint(0, E, (T, top_k), dtype=torch.int32, device="cuda")
+    ids[:, -2:] = -1
+    w = torch.rand((T, top_k), dtype=torch.float32, device="cuda") * 0.5
+
+    cand = routed_experts_crelu2_prefill(x, ids, w, gu, gus, dn, dns, 16.0, E)
+    gemv = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    assert torch.equal(cand, gemv)
+
+
+def test_crelu2_gemv_subchunk_512_bit_exact():
+    """Verify 512-token sub-chunking in routed_experts_crelu2 is bit-identical to unchunked slices."""
+    E, H, I, top_k, T = 32, 256, 256, 10, 520
+    gu, gus, dn, dns = _make_banks(E, H, I, seed=512)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device="cuda") * 0.2
+    ids = torch.randint(0, E, (T, top_k), dtype=torch.int32, device="cuda")
+    w = torch.rand((T, top_k), dtype=torch.float32, device="cuda") * 0.5
+
+    full = routed_experts_crelu2(x, ids, w, gu, gus, dn, dns, 16.0)
+    part1 = routed_experts_crelu2(x[:512], ids[:512], w[:512], gu, gus, dn, dns, 16.0)
+    part2 = routed_experts_crelu2(x[512:], ids[512:], w[512:], gu, gus, dn, dns, 16.0)
+    assert torch.equal(full, torch.cat([part1, part2], dim=0))

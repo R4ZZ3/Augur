@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from ..registry import LayerKind, register_method
@@ -147,8 +149,21 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
         return {}
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
-        from freetoken.moe.fused_crelu2 import routed_experts_crelu2
         t = view.tensors
+        if (
+            is_prefill
+            and view.n is not None
+            and os.environ.get("FREETOKEN_CRELU2_GROUPED_PREFILL", "0") == "1"
+        ):
+            from freetoken.moe.fused_crelu2 import routed_experts_crelu2_prefill
+
+            return routed_experts_crelu2_prefill(
+                x, topk_ids, topk_weights,
+                t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                limit_or_inf(layer), view.n,
+            )
+        from freetoken.moe.fused_crelu2 import routed_experts_crelu2
+
         return routed_experts_crelu2(
             x, topk_ids, topk_weights,
             t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],

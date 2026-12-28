@@ -754,7 +754,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "--pretouch-host-banks",
             "--moe-strategy", "hybrid",
             "--moe-hybrid-max-fetch", "2",
-            "--max-prefill-length", "1024",
+            "--max-prefill-length", "1536",
             "--moe-cache-scope", "unified",
             "--speculative-algorithm", "mtp",
             "--speculative-num-steps", "3",
@@ -768,14 +768,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "admission_gate": "on (Track 1 3-way hybrid + admit_margin=0.0 + fetch_scratch=4 + overlap_resident=1: +4.48% [+2.34, +6.71] vs Track 1 OFF on 40-prompt Coding+General guardrail, 40/40 B1/B2 repeat)",
             "prefetch": "off (eviction-only sep_v10 checkpoint)",
             "hybrid_cpu_moe": "on (4-row AVX-512 mxfp4_crelu2 CPU MoE; 16 GB tier uses FREETOKEN_MTP_EXPERTS_CPU=1 freeing 1.64 GiB VRAM for 1,216 slots + double-buffered prefill overlap + max_fetch=2; 24/32 GB tiers keep resident GPU MTP + --moe-cache-auto + max_fetch=3)",
-            "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 for T<=128 with double-buffered prefill overlap for T>128; 1024-tok prefill chunking on 16 GB, 4096-tok on 24/32 GB)",
+            "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 for T<=128 with double-buffered prefill overlap for T>128; 1536-tok prefill chunking on 16 GB with prefill GDP/crelu2 peak-VRAM trimming, 4096-tok on 24/32 GB)",
         },
         vram_tiers={
             16: VramTierSpec(
                 16, 16384, 16384, 0.86,
-                extra_cli_flags=("--moe-cache-size", "1216", "--moe-hybrid-max-fetch", "2", "--max-prefill-length", "1024", "--num-pages", "16384", "--max-seq-len-override", "16384"),
+                extra_cli_flags=("--moe-cache-size", "1216", "--moe-hybrid-max-fetch", "2", "--max-prefill-length", "1536", "--num-pages", "16384", "--max-seq-len-override", "16384"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "1"},
-                note="RTX 4080 16 GB + 64 GB RAM (FREETOKEN_MTP_EXPERTS_CPU=1 + 1,216 slots + double-buffered prefill overlap + max_fetch=2; set FREETOKEN_BANK_CUDA_ALLOC=1 on Windows for 21.5 GB/s PCIe): 28.64 tok/s on 24 multi-turn Gnomon v0.6.22 prompts (+19.27% vs 512-slot Track 1, TTFT -24.4%, E2E -18.2%) and 27.96 tok/s on 40-prompt Coding+General guardrail (14,715 MiB loaded / 15,475 MiB peak).",
+                note="RTX 4080 16 GB + 64 GB RAM (FREETOKEN_MTP_EXPERTS_CPU=1 + 1,216 slots + double-buffered prefill overlap + 1536-tok chunking + max_fetch=2; set FREETOKEN_BANK_CUDA_ALLOC=1 on Windows for 21.5 GB/s PCIe): 1536-tok prefill with GDP/crelu2 peak-VRAM trim cuts TTFT -15.97% and E2E -7.08% on 40-prompt guardrail (Coding TTFT -20.19%, E2E -12.08%; General TTFT -0.15%, peak 15,576 MiB, 40/40 repeat) and TTFT -20.53% / E2E -13.19% on 24 held-out Gnomon v0.6.22 turns (peak 15,574 MiB, 24/24 repeat).",
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,

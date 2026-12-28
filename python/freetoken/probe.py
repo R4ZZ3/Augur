@@ -669,7 +669,7 @@ def recommend_profile(
                     "disable_moe_prefill_overlap": False,
                     "moe_strategy": "hybrid",
                     "moe_hybrid_max_fetch": (2 if vram_gib < 22.0 else 3),
-                    "max_prefill_length": (1024 if vram_gib < 22.0 else 4096),
+                    "max_prefill_length": (1536 if vram_gib < 22.0 else 4096),
                     "mm_disable": "vision",
                 }
                 if spec.preset == "nemochonk-nano-95b"

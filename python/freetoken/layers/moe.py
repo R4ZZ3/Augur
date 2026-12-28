@@ -423,6 +423,7 @@ class OffloadMoELayer(MoELayer):
         cache = self.offload_cache
         assert cache is not None
         sparse_env = os.environ.get("FREETOKEN_SPARSE_PREFILL", "1") != "0"
+        sparse_max_t = int(os.environ.get("FREETOKEN_SPARSE_PREFILL_MAX_T", "128"))
         if (
             cache.prefill_overlap
             and sparse_env
@@ -430,7 +431,7 @@ class OffloadMoELayer(MoELayer):
             and self.layer_id not in cache._unpinned_layers
             and len(getattr(cache, "pool_sizes", [cache.cache_size])) == 1
             and cache.cache_size >= self.num_experts
-            and hidden_states.shape[0] <= 128
+            and hidden_states.shape[0] <= sparse_max_t
         ):
             # Single-pool only: all layers share the same batch token count T and pool capacity
             # (>= num_experts), so T <= 128 routes cleanly through sparse prefill without touching
