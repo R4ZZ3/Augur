@@ -172,7 +172,14 @@ class StripedDemandHooks(DecodeHooks):
         if self.positions is not None:
             logger.info("striped demand: position counters to %s", self.positions.folder)
 
-    def begin_request(self, uid: int) -> None:
+    def begin_request(
+        self,
+        uid: int,
+        session_id: str | None = None,
+        *,
+        ephemeral: bool = False,
+        phase: str | None = None,
+    ) -> None:
         # The same rule as PrefetchHooks: a long prompt starts one prefill per chunk with one uid, so only a new uid
         # with decode steps ends a request. The counters then hold the last prefill chunk and the decode steps.
         if self.log_misses and uid != self.uid and self.steps:

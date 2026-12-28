@@ -969,3 +969,548 @@ def test_spec_route_hooks_ephemeral_preserves_session_ema():
     assert hooks._active_ephemeral is False
     assert torch.allclose(hooks.ema, torch.full((4,), 3.25))
     assert torch.allclose(hooks._session_ema["sess-primary"][0], torch.full((4,), 3.25))
+
+
+def test_delete_session_route_and_cache_priority_fallback():
+    from freetoken.server.openai_api import _extract_cache_priority
+    from starlette.requests import Request
+
+    req_fallback = Request({"type": "http", "headers": [(b"x-cache-priority", b"ephemeral")]})
+    assert _extract_cache_priority(req_fallback) == "ephemeral"
+
+    released: list[str] = []
+    state = _TelemetryFakeState([])
+    state.release_session = lambda sid: (released.append(sid) or len(released) == 1)  # type: ignore[attr-defined]
+    client = _build_client(state)
+
+    r1 = client.delete("/v1/sessions/gnm-sess-42")
+    assert r1.status_code == 200
+    assert r1.json() == {"released": True, "session_id": "gnm-sess-42", "evicted": True}
+
+    # Idempotent: already-evicted session still returns 200 with evicted=False
+    r2 = client.delete("/v1/sessions/gnm-sess-42")
+    assert r2.status_code == 200
+    assert r2.json() == {"released": True, "session_id": "gnm-sess-42", "evicted": False}
+    assert released == ["gnm-sess-42", "gnm-sess-42"]
+
+    # Falls back to spec_route_hooks.release_session when state has no direct method
+    hook_released: list[str] = []
+    state_hook = _TelemetryFakeState([])
+    state_hook.spec_route_hooks = SimpleNamespace(release_session=lambda sid: (hook_released.append(sid) or True))  # type: ignore[attr-defined]
+    client_hook = _build_client(state_hook)
+    r3 = client_hook.delete("/v1/sessions/hook-sess-7")
+    assert r3.status_code == 200
+    assert r3.json() == {"released": True, "session_id": "hook-sess-7", "evicted": True}
+    assert hook_released == ["hook-sess-7"]
+
+    # Whitespace-only x-gnomon-cache-priority falls back cleanly to x-cache-priority
+    req_ws = Request({"type": "http", "headers": [(b"x-gnomon-cache-priority", b"   "), (b"x-cache-priority", b"ephemeral")]})
+    assert _extract_cache_priority(req_ws) == "ephemeral"
+
+
+def test_release_session_zmq_ipc_roundtrip_and_failure_modes():
+    """End-to-end test of DELETE /v1/sessions/{id} across FrontendManager -> Tokenizer -> Scheduler -> SpecRouteHooks."""
+    import asyncio
+    from freetoken.message import (
+        BaseBackendMsg,
+        BaseFrontendMsg,
+        BaseTokenizerMsg,
+        ReleaseSessionBackendMsg,
+        ReleaseSessionMsg,
+        ReleaseSessionReply,
+        ReleaseSessionResultMsg,
+        TokenizeMsg,
+        UserMsg,
+    )
+    from freetoken.core import SamplingParams
+    from freetoken.moe.spec_routes import SpecRouteHooks
+    from freetoken.scheduler.scheduler import Scheduler
+    from freetoken.server.api_server import FrontendManager
+
+    # 1. Wire serialization round-trip for all new ETP v1 message types & metadata fields
+    for base_cls, msg in (
+        (BaseTokenizerMsg, ReleaseSessionMsg(request_id="r1", session_id="s-1")),
+        (BaseTokenizerMsg, ReleaseSessionResultMsg(request_id="r1", session_id="s-1", evicted=True)),
+        (BaseBackendMsg, ReleaseSessionBackendMsg(request_id="r1", session_id="s-1")),
+        (BaseFrontendMsg, ReleaseSessionReply(request_id="r1", session_id="s-1", evicted=True)),
+        (
+            BaseTokenizerMsg,
+            TokenizeMsg(
+                uid=7, text="hi", sampling_params=SamplingParams(),
+                session_id="s-1", cache_priority="ephemeral", agent_phase="verify",
+            ),
+        ),
+        (
+            BaseBackendMsg,
+            UserMsg(
+                uid=7, input_ids=torch.tensor([1, 2], dtype=torch.int32), sampling_params=SamplingParams(),
+                session_id="s-1", cache_priority="ephemeral", agent_phase="verify",
+            ),
+        ),
+    ):
+        decoded = base_cls.decoder(base_cls.encoder(msg))
+        assert type(decoded) is type(msg)
+        if isinstance(msg, UserMsg):
+            assert torch.equal(decoded.input_ids, msg.input_ids)
+            assert (decoded.session_id, decoded.cache_priority, decoded.agent_phase) == ("s-1", "ephemeral", "verify")
+        else:
+            assert decoded == msg
+
+    # 2. Live FrontendManager + Tokenizer passthrough + Scheduler._handle_release_session + SpecRouteHooks
+    hooks = SpecRouteHooks(num_layers=1, num_experts=4, stripes=1, top_k=1, rows=1, record_dir=None, predictor_path=None)
+    hooks.ema = torch.full((4,), 2.5)
+    hooks.last = torch.zeros(4)
+    hooks.anchor = torch.zeros(4)
+    hooks.target_hidden = torch.zeros(1)
+    hooks.stats = torch.zeros(1)
+    hooks.uid = 1
+    hooks.rounds = 2
+    hooks.stage = False
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(1, 2, dtype=torch.int64))
+    hooks.positions = None
+    hooks.log_misses = False
+    hooks.miss_base = 0
+    hooks._finish_request = lambda: None
+    hooks._active_session_id = "sess-live"
+    hooks._save_session_ema()
+    hooks._active_session_id = None
+    assert "sess-live" in hooks._session_ema
+
+    reply_q: asyncio.Queue = asyncio.Queue()
+
+    class _FakeScheduler:
+        def __init__(self):
+            self.engine = SimpleNamespace(decode_hooks=hooks)
+
+        def send_result(self, results):
+            for r in results:
+                assert isinstance(r, ReleaseSessionResultMsg)
+                # Mirror tokenizer/server.py passthrough
+                reply_q.put_nowait(
+                    ReleaseSessionReply(
+                        request_id=r.request_id,
+                        session_id=r.session_id,
+                        evicted=r.evicted,
+                        status=r.status,
+                        error=r.error,
+                    )
+                )
+
+    fake_sched = _FakeScheduler()
+
+    class _FakeSend:
+        async def put(self, msg):
+            assert isinstance(msg, ReleaseSessionMsg)
+            # Mirror tokenizer/server.py passthrough -> Scheduler._handle_release_session
+            backend_msg = ReleaseSessionBackendMsg(request_id=msg.request_id, session_id=msg.session_id)
+            Scheduler._handle_release_session(fake_sched, backend_msg)
+
+    class _FakeRecv:
+        async def get(self):
+            return await reply_q.get()
+
+    state = FrontendManager(
+        config=SimpleNamespace(model_path="dummy", served_model_name="dummy"),
+        send_tokenizer=_FakeSend(),  # type: ignore[arg-type]
+        recv_tokenizer=_FakeRecv(),  # type: ignore[arg-type]
+        maintenance_state="serving",
+    )
+    with _build_client(state) as client:
+        r1 = client.delete("/v1/sessions/sess-live")
+        assert r1.status_code == 200
+        assert r1.json() == {"released": True, "session_id": "sess-live", "evicted": True}
+        assert "sess-live" not in hooks._session_ema
+
+        # Second DELETE is idempotent and reports evicted=False
+        r2 = client.delete("/v1/sessions/sess-live")
+        assert r2.status_code == 200
+        assert r2.json() == {"released": True, "session_id": "sess-live", "evicted": False}
+
+        # Non-serving backend returns 503 with released=False (never falsely claims released=True)
+        state.maintenance_state = "failed"
+        state.fatal_error = "worker died"
+        r3 = client.delete("/v1/sessions/sess-live")
+        assert r3.status_code == 503
+        assert r3.json()["released"] is False
+        assert r3.json()["evicted"] is False
+
+    # Pending release_session future fails promptly on fail_pending_rebuilds (no hang!)
+    async def _check_fail_pending():
+        stuck_q: asyncio.Queue = asyncio.Queue()
+
+        class _StuckSend:
+            async def put(self, msg):
+                pass
+
+        class _StuckRecv:
+            async def get(self):
+                return await stuck_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_StuckSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_StuckRecv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        task = asyncio.create_task(st.release_session("sess-hang", timeout=10.0))
+        await asyncio.sleep(0.02)
+        st.fail_pending_rebuilds("backend crashed")
+        res = await task
+        assert res["released"] is False
+        assert res["status"] == "failed"
+        assert "backend crashed" in (res["error"] or "")
+
+    asyncio.run(_check_fail_pending())
+
+
+def test_etp_v1_session_headers_flow_end_to_end_to_decode_hooks():
+    """Verify x-session-id / x-cache-priority / x-gnomon-phase flow from HTTP -> TokenizeMsg -> UserMsg -> Req -> DecodeHooks."""
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.engine.engine import Engine
+    from freetoken.moe.routing_recorder import ProfileWindow
+    from freetoken.moe.spec_routes import SpecRouteHooks
+    from freetoken.message import UserReply
+    from freetoken.scheduler.prefill import PrefillManager
+    from freetoken.tokenizer.tokenize import TokenizeManager
+
+    # 1. HTTP submission captures session_id, cache_priority (via x-cache-priority fallback), and agent_phase in TokenizeMsg
+    captured_msgs: list = []
+    state = _TelemetryFakeState([UserReply(uid=77, incremental_output="ok", finished=True, finish_reason="stop", timings=None)])
+    orig_send = state.send_one
+
+    async def _cap_send(msg):
+        captured_msgs.append(msg)
+        await orig_send(msg)
+
+    state.send_one = _cap_send  # type: ignore[method-assign]
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={
+            "x-session-id": "sess-e2e",
+            "x-cache-priority": "ephemeral",
+            "x-gnomon-phase": "verify",
+        },
+    )
+    assert resp.status_code == 200
+    assert len(captured_msgs) == 1
+    tmsg = captured_msgs[0]
+    assert tmsg.session_id == "sess-e2e"
+    assert tmsg.cache_priority == "ephemeral"
+    assert tmsg.agent_phase == "verify"
+
+    # 2. TokenizeManager preserves metadata onto UserMsg
+    class _FakeTok:
+        def apply_chat_template(self, messages, **kwargs):
+            return "hi"
+
+        def encode(self, text, return_tensors=None, add_special_tokens=True):
+            return torch.tensor([[10, 11, 12]], dtype=torch.int32)
+
+    tm = TokenizeManager(_FakeTok())  # type: ignore[arg-type]
+    umsg = tm.tokenize([tmsg])[0]
+    assert umsg.session_id == "sess-e2e"
+    assert umsg.cache_priority == "ephemeral"
+    assert umsg.agent_phase == "verify"
+
+    # 3. PrefillManager preserves metadata onto PendingReq
+    pm = PrefillManager(cache_manager=None, table_manager=None, decode_manager=None)  # type: ignore[arg-type]
+    pm.add_one_req(umsg)
+    preq = pm.pending_list[0]
+    assert (preq.session_id, preq.cache_priority, preq.agent_phase) == ("sess-e2e", "ephemeral", "verify")
+
+    # 4. Engine._hooks_before_forward passes metadata through ProfileWindow wrapper into SpecRouteHooks.begin_request
+    hooks = SpecRouteHooks(num_layers=1, num_experts=4, stripes=1, top_k=1, rows=1, record_dir=None, predictor_path=None)
+    hooks.ema = torch.full((4,), 4.0)
+    hooks.last = torch.zeros(4)
+    hooks.anchor = torch.zeros(4)
+    hooks.target_hidden = torch.zeros(1)
+    hooks.stats = torch.zeros(1)
+    hooks.uid = 99
+    hooks.rounds = 2
+    hooks.stage = False
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(1, 2, dtype=torch.int64))
+    hooks.positions = None
+    hooks.log_misses = False
+    hooks.miss_base = 0
+    hooks._finish_request = lambda: None
+    hooks._active_session_id = "sess-e2e"
+
+    wrapped = ProfileWindow(hooks, requests=frozenset())
+    fake_eng = SimpleNamespace(_hooks_uid=-1, _hooks_step=0)
+    req = Req(
+        input_ids=torch.tensor([10, 11, 12], dtype=torch.int32),
+        table_idx=0,
+        cached_len=0,
+        output_len=4,
+        uid=100,
+        cache_handle=SimpleNamespace(cached_len=0),  # type: ignore[arg-type]
+        sampling_params=SamplingParams(),
+        session_id="sess-e2e",
+        cache_priority="ephemeral",
+        agent_phase="verify",
+    )
+    batch = Batch(reqs=[req], phase="prefill")
+    Engine._hooks_before_forward(fake_eng, wrapped, batch)
+    assert hooks._active_ephemeral is True
+    assert hooks._active_session_id is None
+    assert hooks._active_phase == "verify"
+    assert "sess-e2e" in hooks._session_ema
+    assert wrapped.release_session("sess-e2e") is True
+    assert wrapped.release_session("sess-e2e") is False
+
+
+def test_session_id_exact_identity_slash_collision_and_length():
+    """Exact identity contract shared by admission and DELETE: slash IDs work; invalid/overlong IDs never alias."""
+    from freetoken.message import UserReply
+
+    released: list[str] = []
+    sent_msgs: list = []
+    state = _TelemetryFakeState([UserReply(uid=77, incremental_output="ok", finished=True, finish_reason="stop", timings=None)])
+    orig_send = state.send_one
+
+    async def _cap_send(msg):
+        sent_msgs.append(msg)
+        await orig_send(msg)
+
+    state.send_one = _cap_send  # type: ignore[method-assign]
+    state.release_session = lambda sid: (released.append(sid) or True)  # type: ignore[attr-defined]
+    client = _build_client(state)
+
+    # 1. Real slash ID works at admission AND DELETE (both literal slash and %2F)
+    r_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": "repo/sess-42"},
+    )
+    assert r_admit.status_code == 200
+    assert sent_msgs[-1].session_id == "repo/sess-42"
+
+    r_del_slash = client.delete("/v1/sessions/repo/sess-42")
+    assert r_del_slash.status_code == 200
+    assert r_del_slash.json() == {"released": True, "session_id": "repo/sess-42", "evicted": True}
+
+    r_del_pct = client.delete("/v1/sessions/repo%2Fsess-42")
+    assert r_del_pct.status_code == 200
+    assert r_del_pct.json() == {"released": True, "session_id": "repo/sess-42", "evicted": True}
+    assert released == ["repo/sess-42", "repo/sess-42"]
+
+    # 2. Invalid/colliding inputs (sess@42 vs sess42) are rejected BEFORE state lookup and never alias at admission
+    r_bad_del = client.delete("/v1/sessions/sess%4042")
+    assert r_bad_del.status_code == 400
+    assert r_bad_del.json()["released"] is False
+    assert released == ["repo/sess-42", "repo/sess-42"]  # state untouched!
+
+    r_bad_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": "sess@42"},
+    )
+    assert r_bad_admit.status_code == 200
+    assert sent_msgs[-1].session_id is None  # never aliased into "sess42"
+
+    # 3. Exact 128-char ID succeeds; padded and 129-char inputs never strip/truncate/collide
+    exact_128 = "a" * 128
+    r_128_admit = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={"x-session-id": exact_128},
+    )
+    assert r_128_admit.status_code == 200
+    assert sent_msgs[-1].session_id == exact_128
+    r_128_del = client.delete(f"/v1/sessions/{exact_128}")
+    assert r_128_del.status_code == 200
+    assert r_128_del.json() == {"released": True, "session_id": exact_128, "evicted": True}
+
+    expected_released = ["repo/sess-42", "repo/sess-42", exact_128]
+    assert released == expected_released
+
+    long_x = "a" * 128 + "X"
+    long_y = "a" * 128 + "Y"
+    for bad_path in (long_x, long_y, "%20sess42%20", "sess42%09", f"{exact_128}%20"):
+        r_bad = client.delete(f"/v1/sessions/{bad_path}")
+        assert r_bad.status_code == 400, f"expected 400 for {bad_path!r}, got {r_bad.status_code}"
+    assert released == expected_released  # state untouched by padded/overlong DELETEs!
+
+    for bad_hdr in (long_x, " sess42 ", "sess42\t", f"{exact_128} "):
+        r_hdr = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+            headers={"x-session-id": bad_hdr},
+        )
+        assert r_hdr.status_code == 200
+        assert sent_msgs[-1].session_id is None
+
+
+def test_release_session_blocked_put_fatal_wake_and_missing_ack_504():
+    """Single deadline bounds send+reply; backend death wakes blocked put; missing ack yields 504 and ignores late replies."""
+    import asyncio
+    import time
+    from freetoken.message import ReleaseSessionReply
+    from freetoken.server.api_server import FrontendManager
+
+    # 1. Blocked put respects 15 ms deadline (does not hang past timeout) and cancels send task cleanly
+    async def _check_blocked_put():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        cancelled = False
+
+        class _BlockedSend:
+            async def put(self, msg):
+                nonlocal cancelled
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_BlockedSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        t0 = time.monotonic()
+        res = await asyncio.wait_for(st.release_session("sess-blocked", timeout=0.015), timeout=0.25)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.15
+        assert res["released"] is False
+        assert res["status"] == "timeout"
+        assert cancelled is True
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_blocked_put())
+
+    # 2. Backend death (fail_pending_rebuilds) immediately wakes a blocked put
+    async def _check_fatal_during_put():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        put_started = asyncio.Event()
+        cancelled = False
+
+        class _BlockedSend:
+            async def put(self, msg):
+                nonlocal cancelled
+                put_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_BlockedSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        t0 = time.monotonic()
+        task = asyncio.create_task(st.release_session("sess-die", timeout=10.0))
+        await asyncio.wait_for(put_started.wait(), timeout=0.5)
+        st.fail_pending_rebuilds("worker died during put")
+        res = await asyncio.wait_for(task, timeout=0.5)
+        assert (time.monotonic() - t0) < 0.5
+        assert res["released"] is False
+        assert res["status"] == "failed"
+        assert "worker died during put" in (res["error"] or "")
+        assert cancelled is True
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_fatal_during_put())
+
+    # 3. Missing ack -> HTTP 504, waiter cleaned up, and late reply ignored cleanly
+    async def _check_missing_ack_and_late_reply():
+        reply_q: asyncio.Queue = asyncio.Queue()
+        sent_ids: list[str] = []
+
+        class _NoAckSend:
+            async def put(self, msg):
+                sent_ids.append(msg.request_id)
+
+        class _Recv:
+            async def get(self):
+                return await reply_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_NoAckSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_Recv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        res = await st.release_session("sess-noack", timeout=0.015)
+        assert res["released"] is False
+        assert res["status"] == "timeout"
+        assert st.session_release_futures == {}
+        assert len(sent_ids) == 1
+        # Late reply arrives after timeout: listen() must ignore it cleanly without raising
+        await reply_q.put(ReleaseSessionReply(request_id=sent_ids[0], session_id="sess-noack", evicted=True))
+        await asyncio.sleep(0.02)
+        assert st.session_release_futures == {}
+
+    asyncio.run(_check_missing_ack_and_late_reply())
+
+    # HTTP route maps timeout dict to 504 Gateway Timeout
+    st_http = _TelemetryFakeState([])
+
+    async def _timeout_release(sid: str):
+        return {"released": False, "evicted": False, "status": "timeout", "error": "timed out"}
+
+    st_http.release_session = _timeout_release  # type: ignore[attr-defined]
+    r_504 = _build_client(st_http).delete("/v1/sessions/sess-timeout")
+    assert r_504.status_code == 504
+    assert r_504.json()["released"] is False
+
+
+def test_scheduler_release_session_tp_rank1_only_failure_reports_failed(monkeypatch):
+    """Under TP > 1, a rank-1-only exception must propagate via CPU all_reduce so rank 0 replies failed."""
+    import torch.distributed as dist
+    from freetoken.message import ReleaseSessionBackendMsg, ReleaseSessionResultMsg
+    from freetoken.scheduler.scheduler import Scheduler
+
+    msg = ReleaseSessionBackendMsg(request_id="req-tp", session_id="sess-tp")
+    rank0_replies: list = []
+    rank1_replies: list = []
+
+    def _boom(_sid: str) -> bool:
+        raise RuntimeError("rank-1 hook exploded")
+
+    sched0 = SimpleNamespace(
+        config=SimpleNamespace(tp_info=SimpleNamespace(size=2, rank=0)),
+        tp_cpu_group="fake-gloo-group",
+        engine=SimpleNamespace(decode_hooks=SimpleNamespace(release_session=lambda _sid: True)),
+        send_result=lambda res: rank0_replies.extend(res),
+    )
+    sched1 = SimpleNamespace(
+        config=SimpleNamespace(tp_info=SimpleNamespace(size=2, rank=1)),
+        tp_cpu_group="fake-gloo-group",
+        engine=SimpleNamespace(decode_hooks=SimpleNamespace(release_session=_boom)),
+        send_result=lambda res: rank1_replies.extend(res),  # rank 1 drops in real SchedulerIOMixin
+    )
+
+    # Simulate exact elementwise MAX reduction across rank 0 ([1, 0]) and rank 1 ([0, 1]) -> [1, 1].
+    captured_inputs: list[list[int]] = []
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group == "fake-gloo-group"
+        captured_inputs.append(tensor.tolist())
+        # Joint MAX of rank 0 [evicted=1, failed=0] and rank 1 [evicted=0, failed=1] is [1, 1].
+        tensor.copy_(torch.tensor([1, 1], dtype=tensor.dtype))
+
+    monkeypatch.setattr(dist, "all_reduce", _fake_all_reduce)
+    Scheduler._handle_release_session(sched0, msg)
+    Scheduler._handle_release_session(sched1, msg)
+
+    assert captured_inputs == [[1, 0], [0, 1]]
+    assert len(rank0_replies) == 1
+    rep = rank0_replies[0]
+    assert isinstance(rep, ReleaseSessionResultMsg)
+    assert rep.status == "failed"
+    assert rep.evicted is False
+    assert rep.error is not None and "TP worker rank" in rep.error

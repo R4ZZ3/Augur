@@ -34,8 +34,19 @@ class DecodeHooks:
         (after any cache rebuild), each time before the capture. Graph warmup and capture call ``observe`` and ``copy_missing``
         without any request or step callback, so bind must leave all device state valid."""
 
-    def begin_request(self, uid: int) -> None:
+    def begin_request(
+        self,
+        uid: int,
+        session_id: str | None = None,
+        *,
+        ephemeral: bool = False,
+        phase: str | None = None,
+    ) -> None:
         """Called before every prefill forward (one per chunk) and when the decoding request changes."""
+
+    def release_session(self, session_id: str) -> bool:
+        """Evict any per-session cached state for ``session_id``; returns True if state was present."""
+        return False
 
     def before_decode(self, step: int) -> None:
         """Called before decode step ``step`` (0 = the first decoded token) runs its forward."""

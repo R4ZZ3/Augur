@@ -224,6 +224,9 @@ class PrefillAdder:
         req.mm_items = pending_req.mm_items
         req.mrope_positions_full = pending_req.mrope_positions_full
         req.mrope_delta = pending_req.mrope_delta
+        req.session_id = getattr(pending_req, "session_id", None)
+        req.cache_priority = getattr(pending_req, "cache_priority", None)
+        req.agent_phase = getattr(pending_req, "agent_phase", None)
         # one ReqStats across all chunk Reqs of the request: the stamps the scheduler
         # takes on the final chunk's Req must survive the intermediate ones
         req.stats = pending_req.stats
@@ -299,6 +302,9 @@ class PrefillManager:
                 mm_items=req.mm_items,
                 mrope_positions_full=req.mrope_positions,
                 mrope_delta=req.mrope_delta,
+                session_id=getattr(req, "session_id", None),
+                cache_priority=getattr(req, "cache_priority", None),
+                agent_phase=getattr(req, "agent_phase", None),
                 stats=stats,
             )
         )

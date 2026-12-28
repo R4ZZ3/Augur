@@ -1673,10 +1673,17 @@ class Engine:
             if hooks.single_request:
                 raise RuntimeError(f"--expert-predictor serves one request at a time, got a batch of {batch.size}")
             return None
-        uid = batch.reqs[0].uid
+        req = batch.reqs[0]
+        uid = req.uid
         if batch.is_prefill or uid != self._hooks_uid:
             self._hooks_uid, self._hooks_step = uid, 0
-            hooks.begin_request(uid)
+            sid = getattr(req, "session_id", None)
+            ephemeral = getattr(req, "cache_priority", None) == "ephemeral"
+            phase = getattr(req, "agent_phase", None)
+            if sid is not None or ephemeral or phase is not None:
+                hooks.begin_request(uid, session_id=sid, ephemeral=ephemeral, phase=phase)
+            else:
+                hooks.begin_request(uid)
         if not batch.is_decode:
             return None
         hooks.before_decode(self._hooks_step)

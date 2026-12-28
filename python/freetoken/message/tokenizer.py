@@ -79,6 +79,9 @@ class TokenizeMsg(BaseTokenizerMsg):
     tools: List[Dict[str, Any]] | None = None
     images: List[bytes] | None = None
     inline_system_policy: str | None = None
+    session_id: str | None = None
+    cache_priority: str | None = None
+    agent_phase: str | None = None
 
 
 @dataclass
@@ -121,6 +124,23 @@ class FlushCacheResultMsg(BaseTokenizerMsg):
     # scheduler -> detokenizer worker (passthrough to FlushCacheReply).
     request_id: str
     status: str  # "ok" | "busy" | "timeout" | "unsupported"
+    error: str | None = None
+
+
+@dataclass
+class ReleaseSessionMsg(BaseTokenizerMsg):
+    # api server -> tokenizer worker (pure passthrough to ReleaseSessionBackendMsg).
+    request_id: str
+    session_id: str
+
+
+@dataclass
+class ReleaseSessionResultMsg(BaseTokenizerMsg):
+    # scheduler -> detokenizer worker (passthrough to ReleaseSessionReply).
+    request_id: str
+    session_id: str
+    evicted: bool = False
+    status: str = "ok"  # "ok" | "failed"
     error: str | None = None
 
 
