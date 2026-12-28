@@ -95,6 +95,7 @@ class MistralLarge5MTPDraft(BaseOP):
 
     # the draft MTPProposer picks from the target's backends
     attention_backend = None
+    supports_output_rows = True
     draft_config = staticmethod(draft_config)
 
     @staticmethod
@@ -246,8 +247,18 @@ class MistralLarge5MTPDraft(BaseOP):
     def embed_tokens(self) -> VocabParallelEmbedding:
         return self._embed_tokens
 
-    def forward_hidden(self, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
-        """Draft hidden of each row from the embedding of its token and the hidden of the position before it."""
+    def forward_hidden(
+        self,
+        embeds: torch.Tensor,
+        prev_hidden: torch.Tensor,
+        output_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Draft hidden of each row from the embedding of its token and the hidden of the position before it.
+
+        When ``output_rows`` (1-D int64 device indices into ``0..T-1``) is provided, attention still
+        runs on all ``T`` rows so every shifted KV entry is written, then the strictly tokenwise
+        FFN/MoE and final norm execute only on ``output_rows``.
+        """
         x = self.mtp_linear.forward(
             torch.cat([self.mtp_norm_e.forward(embeds), self.mtp_norm_h.forward(prev_hidden)], dim=-1)
         )
@@ -256,6 +267,10 @@ class MistralLarge5MTPDraft(BaseOP):
         # the reference single-stream pre-norm path: attn residual, then the
         # latent-moe reads its shortcut from the post-attention residual
         s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+        if output_rows is not None:
+            if output_rows.numel() == 0:
+                return s.new_empty((0, s.shape[-1]))
+            s = s.index_select(0, output_rows)
         ffn_in = layer.ffn_norm.forward(s)
         shortcut_in = layer.shortcut_moe_pre_norm.forward(s)
         routed, shared = layer._moe_forward(ffn_in, shortcut_in)

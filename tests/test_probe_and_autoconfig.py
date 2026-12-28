@@ -39,6 +39,9 @@ def _parse_bench_argv(bench_argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None)
     ap.add_argument("--ple-cache-mb", type=int, default=None)
+    ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None)
+    ap.add_argument("--max-fetch", type=int, default=None)
+    ap.add_argument("--max-prefill-length", type=int, default=None)
     assert bench_argv[:2] == ["python", "scripts/bench_ab.py"]
     return ap.parse_args(bench_argv[2:])
 
@@ -1106,7 +1109,8 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert common32["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
     assert cmd32[cmd32.index("--moe-hybrid-max-fetch") + 1] == "3"
 
-    # Verify actual child environments neutralize every hostile inherited env var on BOTH arms
+    # Verify actual child environments neutralize every hostile inherited env var on Arm A,
+    # while Arm B honors validated FREETOKEN_SPEC_AUTO_SPLIT=1 (still zeroed on Arm A via OFF_TRACK1_ENV).
     arm_a_env = {**os.environ, **common_env, **bench_ab.OFF_TRACK1_ENV}
     arm_b_env = {**os.environ, **common_env, **augur_env}
     for env_dict in (arm_a_env, arm_b_env):
@@ -1114,9 +1118,10 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         assert env_dict["FREETOKEN_SPEC_PREFETCH"] == "0"
         assert env_dict["FREETOKEN_SPEC_STAGE"] == "0"
         assert env_dict["FREETOKEN_HYBRID_FETCH"] == "recency"
-        assert env_dict["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
         assert env_dict["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
         assert env_dict["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+    assert arm_a_env["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
+    assert arm_b_env["FREETOKEN_SPEC_AUTO_SPLIT"] == "1"
     # Arm A (Plain LRU) disables all Track 1 flags even under hostile inherited env
     assert arm_a_env["FREETOKEN_SPEC_HYBRID_3WAY"] == "0"
     assert arm_a_env["FREETOKEN_SPEC_ADMIT_GATE"] == "0"
@@ -1695,31 +1700,36 @@ def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, cap
     assert "--disable-moe-prefill-overlap" in cmd_b_matched_768
 
     # 2. Mocked platform rows for FREETOKEN_BANK_CUDA_ALLOC in probe.py and bench_ab.py
-    for plat_name, is_wddm, expect_cuda_alloc in (
-        ("Windows Native", True, True),
-        ("WSL2", True, False),
-        ("Linux", False, False),
+    #    (16 GB WSL2 on 64 GB RAM cannot full-pin host embeds -> tested separately; 32 GB WSL2 uses GPU embeds + 45)
+    for plat_name, is_wddm, vram_gib, gpu_mib, expect_cuda_alloc, expect_embed in (
+        ("Windows Native", True, 16.0, 16376, True, "host"),
+        ("WSL2", True, 32.0, 32607, False, "gpu"),
+        ("Linux", False, 16.0, 16376, False, "host"),
     ):
+        monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
+        monkeypatch.delenv("FREETOKEN_PIN_BUDGET_GB", raising=False)
+        monkeypatch.delenv("FREETOKEN_EMBED_WEIGHTS", raising=False)
         doc = recommend_profile(
             _hw(
                 platform_name=plat_name,
                 is_wddm=is_wddm,
-                gpu_name="RTX 4080",
-                vram_gib=16.0,
+                gpu_name="RTX 5090" if vram_gib >= 30.0 else "RTX 4080",
+                vram_gib=vram_gib,
                 ram_total_gib=64.0,
                 ram_avail_gib=54.0,
             ),
             preset="nemochonk-nano-95b",
         )
-        assert doc["status"] == "ok"
+        assert doc["status"] == "ok", (plat_name, doc["warnings"])
+        assert doc["settings"]["embed_weights"] == expect_embed
         if expect_cuda_alloc:
             assert doc["settings"]["recommended_env"].get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
         else:
             assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc["settings"]["recommended_env"]
 
         monkeypatch.setattr(bench_ab, "detect_platform", lambda p=plat_name: p)
-        monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
-        _, cenv, _ = bench_ab.build_preset(args16, 16376)
+        cmd_p, cenv, _ = bench_ab.build_preset(args16, gpu_mib)
+        assert cmd_p[cmd_p.index("--embed-weights") + 1] == expect_embed
         if expect_cuda_alloc:
             assert cenv.get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
         else:
@@ -1939,3 +1949,345 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     monkeypatch.setenv("FREETOKEN_MTP_EXPERTS_CPU", "invalid_val")
     with pytest.raises(ValueError, match="must be 0, 1, or auto"):
         _resolve_mtp_placement(wrapped_hyb, target_model=target_hyb)
+
+
+def test_nemochonk_unified_resolver_thresholds_feasibility_and_hostile_env(monkeypatch, capsys):
+    """Verify single NemoChonk resolver across probe, bench_ab, and serve-config:
+    - 22 vs 30 GiB cutoffs (WSL2 offers GPU embeds + 45 ONLY at >=30 GiB, never inferred at 16/22/24 GiB)
+    - Insufficient pin budget & RAM headroom fail closed with Plain LRU --moe-cpu-layers auto fallback
+    - Plain Linux omits FREETOKEN_PIN_BUDGET_GB unless explicitly supplied
+    - Hostile inherited env: Arm A zeroed by OFF_TRACK1_ENV; Arm B honors AUTO_SPLIT/FETCH_SCRATCH/SCRATCH_MIN_ROWS;
+      shared grouped/tile/row/embed apply equally to both arms; MAX_FETCH/FETCH_FRAC neutralized on both.
+    """
+    import importlib.util
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from freetoken.probe import _format_human
+
+    bench_ab = _load_bench_ab()
+    cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
+    spec = importlib.util.spec_from_file_location("predictor_cli_unified_test", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    for k in (
+        "FREETOKEN_PIN_BUDGET_GB",
+        "FREETOKEN_EMBED_WEIGHTS",
+        "FREETOKEN_BANK_CUDA_ALLOC",
+        "FREETOKEN_CRELU2_GROUPED_PREFILL",
+        "FREETOKEN_ML5_PREFILL_TILE",
+        "FREETOKEN_MTP_ROW_SELECT",
+        "FREETOKEN_MTP_EXPERTS_CPU",
+        "FREETOKEN_SPEC_AUTO_SPLIT",
+        "FREETOKEN_SPEC_FETCH_SCRATCH",
+        "FREETOKEN_SPEC_SCRATCH_MIN_ROWS",
+        "FREETOKEN_SPEC_MAX_FETCH",
+        "FREETOKEN_SPEC_FETCH_FRAC",
+        "FREETOKEN_PROFILE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Native Windows 64 GB with ONLY 48.0 GiB avail MUST NOT return OK with pin_gb=43!
+    doc_win_tight = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=48.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_win_tight["status"] == "insufficient"
+    assert doc_win_tight["bench_command"] is None
+    assert doc_win_tight["fallback_lru_command"] is not None
+    assert "--moe-cpu-layers auto" in doc_win_tight["fallback_lru_command"]
+    assert "$env:FREETOKEN_SPEC_EVICT='0'" in doc_win_tight["fallback_lru_command"]
+    assert "Plain LRU Fallback" in _format_human(doc_win_tight)
+
+    # 2. Explicit --pin-budget-gb 44 on Native Windows host embeds fails closed (44 < 46.13 required)
+    doc_low_pin = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=55.0),
+        preset="nemochonk-nano-95b",
+        pin_budget_gb=44.0,
+    )
+    assert doc_low_pin["status"] == "insufficient"
+    assert doc_low_pin["bench_command"] is None
+
+    # 3. Plain Linux omits FREETOKEN_PIN_BUDGET_GB everywhere unless explicitly supplied
+    doc_linux = recommend_profile(
+        _hw(platform_name="Linux", is_wddm=False, vram_gib=32.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_linux["status"] == "ok"
+    assert doc_linux["settings"]["pin_budget_gb"] is None
+    assert "FREETOKEN_PIN_BUDGET_GB" not in doc_linux["settings"]["recommended_env"]
+    assert "--pin-budget-gb" not in (doc_linux["bench_command"] or "")
+
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Linux")
+    base_args = dict(
+        preset="nemochonk-nano-95b",
+        model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        draft=None, predictor="auto", profile=None, slots=0, auto_slots_b=False,
+        memory_ratio=None, num_pages=None, max_seq_len=None, max_fetch=None,
+        max_prefill_length=None, embed_weights=None, pin_budget_gb=None,
+        ple_backend=None, ple_cache_mb=None,
+    )
+    _, cenv_lin, _ = bench_ab.build_preset(SimpleNamespace(**base_args), 32607, ram_gib=(64.0, 54.0))
+    assert "FREETOKEN_PIN_BUDGET_GB" not in cenv_lin
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("platform.release", lambda: "6.8.0-generic")
+    sc_args_32 = SimpleNamespace(
+        model="nemochonk-nano-95b", vram=32, port=8000, collect="", record_dir="", state_dir=".", profile="auto",
+        embed_weights=None, pin_budget_gb=None,
+    )
+    assert cli_mod.cmd_serve_config(sc_args_32) == 0
+    doc_sc_lin = json.loads(capsys.readouterr().out)
+    assert doc_sc_lin["status"] == "ok"
+    assert "FREETOKEN_PIN_BUDGET_GB" not in doc_sc_lin["env"]
+
+    # 4. WSL2 22/24/16 GiB NEVER infers --embed-weights gpu; 64 GB WSL2 suppresses Track 1 & gives Plain LRU fallback
+    for vram_small in (16.0, 22.0, 24.0):
+        doc_wsl_small = recommend_profile(
+            _hw(platform_name="WSL2", is_wddm=True, vram_gib=vram_small, ram_total_gib=64.0, ram_avail_gib=54.0),
+            preset="nemochonk-nano-95b",
+        )
+        assert doc_wsl_small["settings"]["embed_weights"] == "host"
+        assert doc_wsl_small["status"] == "insufficient"
+        assert doc_wsl_small["bench_command"] is None
+        assert doc_wsl_small["fallback_lru_command"] is not None
+        assert "--moe-cpu-layers auto" in doc_wsl_small["fallback_lru_command"]
+
+    # 128 GB WSL2 16 GB CAN full-pin host embeds (0.45 * 128 = 57.6 >= 47)
+    doc_wsl_128 = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, vram_gib=16.0, ram_total_gib=128.0, ram_avail_gib=96.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_wsl_128["status"] == "ok"
+    assert doc_wsl_128["settings"]["embed_weights"] == "host"
+    assert doc_wsl_128["settings"]["pin_budget_gb"] == 47
+
+    # 5. WSL2 >=30 GiB with 64 GB guest RAM offers Elja's GPU embeds + 45 recipe; 32 GB guest RAM fails closed
+    doc_wsl_5090 = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, gpu_name="RTX 5090", vram_gib=30.0, compute_major=12, compute_minor=0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_wsl_5090["status"] == "ok"
+    assert doc_wsl_5090["settings"]["embed_weights"] == "gpu"
+    assert doc_wsl_5090["settings"]["pin_budget_gb"] == 45
+    assert "--embed-weights gpu" in _format_human(doc_wsl_5090)
+    assert "--embed-weights gpu" in (doc_wsl_5090["bench_command"] or "")
+    assert "--pin-budget-gb 45" in (doc_wsl_5090["bench_command"] or "")
+
+    doc_wsl_32g_ram = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, gpu_name="RTX 5090", vram_gib=32.0, compute_major=12, compute_minor=0, ram_total_gib=32.0, ram_avail_gib=28.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_wsl_32g_ram["status"] == "insufficient"
+    assert doc_wsl_32g_ram["bench_command"] is None
+
+    # serve-config on WSL2 32 GB vs 16 GB
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("platform.release", lambda: "5.15.153.1-microsoft-standard-WSL2")
+    assert cli_mod.cmd_serve_config(sc_args_32) == 0
+    doc_sc_wsl32 = json.loads(capsys.readouterr().out)
+    assert doc_sc_wsl32["status"] == "ok"
+    assert doc_sc_wsl32["env"]["FREETOKEN_PIN_BUDGET_GB"] == "45"
+    assert "--embed-weights gpu" in doc_sc_wsl32["server_flags"]
+    assert "--moe-hybrid-max-fetch 3" in doc_sc_wsl32["server_flags"]
+    assert doc_sc_wsl32["env"]["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "0"
+    assert doc_sc_wsl32["env"]["FREETOKEN_MTP_ROW_SELECT"] == "0"
+
+    sc_args_16 = SimpleNamespace(**{**vars(sc_args_32), "vram": 16})
+    assert cli_mod.cmd_serve_config(sc_args_16) == 0
+    doc_sc_wsl16 = json.loads(capsys.readouterr().out)
+    assert doc_sc_wsl16["status"] == "insufficient_pin_budget"
+    assert doc_sc_wsl16["server_flags"] is None
+    assert "--moe-cpu-layers auto" in (doc_sc_wsl16["fallback_lru_command"] or "")
+
+    # bench_ab fails closed on 16 GB WSL2 with Plain LRU fallback hint
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "WSL2")
+    with pytest.raises(SystemExit, match="--moe-cpu-layers auto"):
+        bench_ab.build_preset(SimpleNamespace(**base_args), 16376, ram_gib=(64.0, 54.0))
+
+    # 6. Hostile inherited env across ALL launchers (bench_ab Arm A vs Arm B, probe, serve-config)
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("FREETOKEN_SPEC_AUTO_SPLIT", "1")
+    monkeypatch.setenv("FREETOKEN_SPEC_FETCH_SCRATCH", "8")
+    monkeypatch.setenv("FREETOKEN_SPEC_SCRATCH_MIN_ROWS", "1")
+    monkeypatch.setenv("FREETOKEN_SPEC_MAX_FETCH", "4")
+    monkeypatch.setenv("FREETOKEN_SPEC_FETCH_FRAC", "0.30")
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", "1")
+    monkeypatch.setenv("FREETOKEN_ML5_PREFILL_TILE", "1024")
+    monkeypatch.setenv("FREETOKEN_MTP_ROW_SELECT", "1")
+    monkeypatch.setenv("FREETOKEN_EMBED_WEIGHTS", "gpu")
+    monkeypatch.setenv("FREETOKEN_BANK_CUDA_ALLOC", "0")
+
+    # Explicit CLI --embed-weights host overrides env FREETOKEN_EMBED_WEIGHTS=gpu!
+    cmd_h, cenv_h, aenv_h = bench_ab.build_preset(
+        SimpleNamespace(**{**base_args, "embed_weights": "host", "max_prefill_length": 3072}),
+        16376,
+        ram_gib=(64.0, 54.0),
+    )
+    assert cmd_h[cmd_h.index("--embed-weights") + 1] == "host"
+    assert cmd_h[cmd_h.index("--max-prefill-length") + 1] == "3072"
+    env_a_eff = {**os.environ, **cenv_h, **bench_ab.OFF_TRACK1_ENV}
+    env_b_eff = {**os.environ, **cenv_h, **aenv_h}
+
+    # Equal on both arms: grouped, tile, row_select, BANK_CUDA_ALLOC=0 opt-out, neutralized MAX_FETCH/FETCH_FRAC
+    for e_arm in (env_a_eff, env_b_eff):
+        assert e_arm["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
+        assert e_arm["FREETOKEN_ML5_PREFILL_TILE"] == "1024"
+        assert e_arm["FREETOKEN_MTP_ROW_SELECT"] == "1"
+        assert e_arm["FREETOKEN_BANK_CUDA_ALLOC"] == "0"
+        assert e_arm["FREETOKEN_SPEC_MAX_FETCH"] == "0"
+        assert e_arm["FREETOKEN_SPEC_FETCH_FRAC"] == "0"
+
+    # Arm A zeroes Track-1 knobs; Arm B honors validated AUTO_SPLIT / FETCH_SCRATCH / SCRATCH_MIN_ROWS
+    assert env_a_eff["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
+    assert env_a_eff["FREETOKEN_SPEC_FETCH_SCRATCH"] == "0"
+    assert env_a_eff["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "0"
+    assert env_b_eff["FREETOKEN_SPEC_AUTO_SPLIT"] == "1"
+    assert env_b_eff["FREETOKEN_SPEC_FETCH_SCRATCH"] == "8"
+    assert env_b_eff["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+
+    # probe & serve-config honor validated env and respect BANK_CUDA_ALLOC=0 opt-out
+    doc_hostile = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=32.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_hostile["status"] == "ok"
+    assert doc_hostile["settings"]["embed_weights"] == "gpu"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "1"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_SPEC_FETCH_SCRATCH"] == "8"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_ML5_PREFILL_TILE"] == "1024"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_MTP_ROW_SELECT"] == "1"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_SPEC_MAX_FETCH"] == "0"
+    assert doc_hostile["settings"]["recommended_env"]["FREETOKEN_SPEC_FETCH_FRAC"] == "0"
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc_hostile["settings"]["recommended_env"]
+
+    assert cli_mod.cmd_serve_config(sc_args_32) == 0
+    doc_sc_h = json.loads(capsys.readouterr().out)
+    assert doc_sc_h["status"] == "ok"
+    assert "--embed-weights gpu" in doc_sc_h["server_flags"]
+    assert doc_sc_h["env"]["FREETOKEN_SPEC_AUTO_SPLIT"] == "1"
+    assert doc_sc_h["env"]["FREETOKEN_SPEC_FETCH_SCRATCH"] == "8"
+    assert doc_sc_h["env"]["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc_sc_h["env"]
+
+    # Invalid env values fail fast
+    monkeypatch.setenv("FREETOKEN_ML5_PREFILL_TILE", "100")
+    with pytest.raises(SystemExit, match="multiple of 64"):
+        bench_ab.build_preset(SimpleNamespace(**base_args), 16376, ram_gib=(64.0, 54.0))
+
+    # 7. Astra round-trip & fail-closed checks:
+    #    (a) probe --embed-weights host under conflicting FREETOKEN_EMBED_WEIGHTS=gpu forwards --embed-weights host
+    #        in BOTH bench_argv and Serve Config hint, and round-trips through bench_ab as host (never reverting to gpu!)
+    for k in (
+        "FREETOKEN_ML5_PREFILL_TILE", "FREETOKEN_CRELU2_GROUPED_PREFILL", "FREETOKEN_MTP_ROW_SELECT",
+        "FREETOKEN_SPEC_AUTO_SPLIT", "FREETOKEN_SPEC_FETCH_SCRATCH", "FREETOKEN_SPEC_SCRATCH_MIN_ROWS",
+        "FREETOKEN_SPEC_MAX_FETCH", "FREETOKEN_SPEC_FETCH_FRAC", "FREETOKEN_BANK_CUDA_ALLOC", "FREETOKEN_PIN_BUDGET_GB",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("FREETOKEN_EMBED_WEIGHTS", "gpu")
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    doc_rt16 = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+        embed_weights="host",
+    )
+    assert doc_rt16["status"] == "ok"
+    assert doc_rt16["settings"]["embed_weights"] == "host"
+    assert "--embed-weights" in doc_rt16["bench_argv"]
+    assert doc_rt16["bench_argv"][doc_rt16["bench_argv"].index("--embed-weights") + 1] == "host"
+    assert "--embed-weights host --pin-budget-gb 47" in _format_human(doc_rt16)
+    rt_args = _parse_bench_argv(doc_rt16["bench_argv"])
+    rt_cmd, _, _ = bench_ab.build_preset(rt_args, 16376, ram_gib=(64.0, 54.0))
+    assert rt_cmd[rt_cmd.index("--embed-weights") + 1] == "host"
+
+    #    (b) WSL2 32 GB (128 GB RAM) with explicit embed_weights=host forwards --embed-weights host & round-trips as host
+    monkeypatch.delenv("FREETOKEN_EMBED_WEIGHTS", raising=False)
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "WSL2")
+    doc_rt_wsl = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, vram_gib=32.0, ram_total_gib=128.0, ram_avail_gib=96.0),
+        preset="nemochonk-nano-95b",
+        embed_weights="host",
+    )
+    assert doc_rt_wsl["status"] == "ok"
+    assert doc_rt_wsl["bench_argv"][doc_rt_wsl["bench_argv"].index("--embed-weights") + 1] == "host"
+    rt_wsl_cmd, _, _ = bench_ab.build_preset(_parse_bench_argv(doc_rt_wsl["bench_argv"]), 32607, ram_gib=(128.0, 96.0))
+    assert rt_wsl_cmd[rt_wsl_cmd.index("--embed-weights") + 1] == "host"
+
+    #    (c) bench_ab rejects !plan.full_pin_ok even when ram_gib=None and low budget came ONLY from env
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    monkeypatch.setenv("FREETOKEN_PIN_BUDGET_GB", "44")
+    with pytest.raises(SystemExit, match="below required"):
+        bench_ab.build_preset(SimpleNamespace(**base_args), 16376, ram_gib=None)
+    monkeypatch.delenv("FREETOKEN_PIN_BUDGET_GB", raising=False)
+
+    #    (d) Inadequate RAM (32 GiB WSL guest / 28 avail) or missing nvcc MUST suppress fallback_lru_command;
+    #        52 total / 50 avail MUST stay blocked even with explicit pin_budget_gb=45!
+    assert doc_wsl_32g_ram["fallback_lru_command"] is None
+    assert doc_wsl_32g_ram["fallback_lru_argv"] is None
+    doc_wsl_52g = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, vram_gib=32.0, ram_total_gib=52.0, ram_avail_gib=50.0),
+        preset="nemochonk-nano-95b",
+        pin_budget_gb=45.0,
+    )
+    assert doc_wsl_52g["status"] == "insufficient"
+    assert doc_wsl_52g["bench_command"] is None
+    assert doc_wsl_52g["fallback_lru_command"] is None
+
+    doc_no_nvcc = recommend_profile(
+        _hw(platform_name="WSL2", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0, nvcc_version=None, nvcc_ok=False),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_no_nvcc["status"] == "insufficient"
+    assert doc_no_nvcc["fallback_lru_command"] is None
+
+    #    (e) Native Windows fallback uses PowerShell syntax, preserves explicit --pin-budget-gb, and serve-config preserves --port
+    doc_win_lowpin = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+        pin_budget_gb=40.0,
+    )
+    assert doc_win_lowpin["status"] == "insufficient"
+    assert doc_win_lowpin["fallback_lru_command"] is not None
+    assert "$env:FREETOKEN_PIN_BUDGET_GB='40'" in doc_win_lowpin["fallback_lru_command"]
+    assert "$env:FREETOKEN_SPEC_RECORD_DIR=''" in doc_win_lowpin["fallback_lru_command"]
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("platform.release", lambda: "5.15.153.1-microsoft-standard-WSL2")
+    sc_port_args = SimpleNamespace(**{**vars(sc_args_16), "port": 31234})
+    assert cli_mod.cmd_serve_config(sc_port_args) == 0
+    doc_sc_port = json.loads(capsys.readouterr().out)
+    assert doc_sc_port["plan_basis"] == "static_tier_estimate"
+    assert "--port 31234" in (doc_sc_port["fallback_lru_command"] or "")
+
+    #    (f) Verify real engine._build_decode_hooks returns None under hostile inherited env for BOTH fallback_lru_env and OFF_TRACK1_ENV!
+    from freetoken.engine.engine import _build_decode_hooks
+
+    fake_cfg = SimpleNamespace(
+        expert_predictor=None,
+        profile="default",
+        spec_predictor=None,
+        decode_rows_per_req=4,
+        moe_demand_copy_stripes=0,
+        model_config=SimpleNamespace(num_moe_layers=28, num_experts=512, num_experts_per_tok=10),
+    )
+    hostile = {
+        "FREETOKEN_SPEC_RECORD_DIR": "/tmp/hostile_rec",
+        "FREETOKEN_SPEC_EMA_ONLY": "1",
+        "FREETOKEN_SPEC_LOG_STATS": "1",
+        "FREETOKEN_PROFILE": "gnomon",
+        "FREETOKEN_SPEC_PREDICTOR": "auto",
+    }
+    for clear_env in (doc_win_lowpin["fallback_lru_env"], bench_ab.OFF_TRACK1_ENV):
+        assert clear_env is not None
+        for k, v in hostile.items():
+            monkeypatch.setenv(k, v)
+        for k, v in clear_env.items():
+            monkeypatch.setenv(k, v)
+        assert _build_decode_hooks(fake_cfg) is None

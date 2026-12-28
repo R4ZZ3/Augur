@@ -240,23 +240,60 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
         reg = _import_registry()
         spec = reg.resolve_model_spec(args.model)
         tier = reg.select_vram_tier(spec, args.vram)
-        env = dict(spec.default_env)
-        if getattr(tier, "extra_env", None):
-            env.update(tier.extra_env)
-        if (
-            spec.key == "nemochonk-nano-95b"
-            and sys.platform == "win32"
-            and os.environ.get("FREETOKEN_BANK_CUDA_ALLOC") != "0"
-        ):
-            env["FREETOKEN_BANK_CUDA_ALLOC"] = "1"
-        if spec.default_predictor_file:
-            env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
-        if spec.default_accept_head_file:
-            env.setdefault("FREETOKEN_SPEC_ACCEPT_HEAD", "auto")
         warnings: list[str] = []
+        fallback_lru_env: dict[str, str] | None = None
+        fallback_lru_argv: list[str] | None = None
+        fallback_lru_command: str | None = None
+        full_pin_ok = True
+        plan_basis = "static_tier_estimate"
+        if spec.key == "nemochonk-nano-95b":
+            from freetoken.moe.nemochonk_config import detect_host_platform, resolve_nemochonk_launch
+
+            plat, is_wddm = detect_host_platform()
+            plan = resolve_nemochonk_launch(
+                platform_name=plat,
+                is_wddm=is_wddm,
+                vram_gib=float(args.vram),
+                env=os.environ,
+                model_ref=spec.hf_id,
+                port=int(args.port),
+                cli_embed_weights=getattr(args, "embed_weights", None),
+                cli_pin_budget_gb=getattr(args, "pin_budget_gb", None),
+            )
+            full_pin_ok = plan.full_pin_ok
+            fallback_lru_env = plan.fallback_lru_env
+            fallback_lru_argv = plan.fallback_lru_argv
+            fallback_lru_command = plan.fallback_lru_command
+            warnings.append(
+                "Static tier estimate (live host RAM not probed); run `python -m freetoken.cli probe --preset nemochonk-nano-95b` to validate live RAM headroom."
+            )
+            warnings.extend(plan.notes)
+            warnings.extend(plan.blocking)
+            env = {**plan.common_env, **plan.track1_env}
+            if spec.default_predictor_file:
+                env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
+            extra_nemo_flags = [
+                "--memory-ratio", f"{plan.memory_ratio:.2f}",
+                "--num-pages", str(plan.num_pages),
+                "--max-seq-len-override", str(plan.max_seq_len),
+                "--max-prefill-length", str(plan.max_prefill_length),
+                "--embed-weights", plan.embed_weights,
+                "--moe-hybrid-max-fetch", str(plan.max_fetch),
+                *(["--moe-cache-auto"] if plan.moe_cache_auto else ["--moe-cache-size", str(plan.moe_cache_size)]),
+            ]
+        else:
+            env = dict(spec.default_env)
+            if getattr(tier, "extra_env", None):
+                env.update(tier.extra_env)
+            if spec.default_predictor_file:
+                env.setdefault("FREETOKEN_SPEC_PREDICTOR", "auto")
+            if spec.default_accept_head_file:
+                env.setdefault("FREETOKEN_SPEC_ACCEPT_HEAD", "auto")
+            extra_nemo_flags = []
         collect_list = [c.strip() for c in args.collect.split(",") if c.strip()] if args.collect else []
         if collect_list:
-            selected, warnings = reg.validate_trace_selection(spec, collect_list)
+            selected, trace_warnings = reg.validate_trace_selection(spec, collect_list)
+            warnings.extend(trace_warnings)
             rec_dir = args.record_dir or str(Path(args.state_dir) / f"traces_{spec.key}")
             if any(t.name in ("routing", "accept") for t in selected):
                 env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(rec_dir) / "requests")
@@ -271,9 +308,12 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 "--max-seq-len-override", str(tier.context_tokens),
             ],
             spec.default_cli_flags,
-            tier.extra_cli_flags,
+            (() if spec.key == "nemochonk-nano-95b" else tier.extra_cli_flags),
+            extra_nemo_flags,
         )
         out = {
+            "status": "ok" if full_pin_ok else "insufficient_pin_budget",
+            "plan_basis": plan_basis,
             "model": spec.key,
             "hf_id": spec.hf_id,
             "vram_tier_gb": tier.vram_gb,
@@ -281,8 +321,11 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
             "policies": spec.policy_summary,
             "collect_traces": collect_list,
             "warnings": warnings,
-            "env": env,
-            "server_flags": " ".join(flags),
+            "env": env if full_pin_ok else {},
+            "server_flags": (" ".join(flags) if full_pin_ok else None),
+            "fallback_lru_env": fallback_lru_env,
+            "fallback_lru_argv": fallback_lru_argv,
+            "fallback_lru_command": fallback_lru_command,
             "openai_client_config": {
                 "baseURL": f"http://127.0.0.1:{args.port}/v1",
                 "apiKey": "local-augur",
@@ -487,6 +530,8 @@ def main() -> int:
     ps = sub.add_parser("serve-config", help="Print server & OpenAI client config for a model/VRAM tier or harness profile")
     ps.add_argument("--model", default="", help="Model key or HF id (e.g. inkling2, qwen36)")
     ps.add_argument("--vram", type=int, default=16, help="NVIDIA GPU VRAM in GB (8, 12, 16, 24, 32)")
+    ps.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="Optional NemoChonk embedding placement override")
+    ps.add_argument("--pin-budget-gb", type=float, default=None, help="Optional explicit host pinned-RAM budget override in GiB (NemoChonk)")
     ps.add_argument("--collect", default="", help="Comma-separated trace types to enable (see `traces --model <name>`)")
     ps.add_argument("--profile", choices=sorted(PROFILES), default="auto")
     ps.add_argument("--port", type=int, default=8000)
