@@ -1002,3 +1002,260 @@ def test_delete_session_route_and_cache_priority_fallback():
     assert r3.status_code == 200
     assert r3.json() == {"released": True, "session_id": "hook-sess-7", "evicted": True}
     assert hook_released == ["hook-sess-7"]
+
+    # Whitespace-only x-gnomon-cache-priority falls back cleanly to x-cache-priority
+    req_ws = Request({"type": "http", "headers": [(b"x-gnomon-cache-priority", b"   "), (b"x-cache-priority", b"ephemeral")]})
+    assert _extract_cache_priority(req_ws) == "ephemeral"
+
+
+def test_release_session_zmq_ipc_roundtrip_and_failure_modes():
+    """End-to-end test of DELETE /v1/sessions/{id} across FrontendManager -> Tokenizer -> Scheduler -> SpecRouteHooks."""
+    import asyncio
+    from freetoken.message import (
+        BaseBackendMsg,
+        BaseFrontendMsg,
+        BaseTokenizerMsg,
+        ReleaseSessionBackendMsg,
+        ReleaseSessionMsg,
+        ReleaseSessionReply,
+        ReleaseSessionResultMsg,
+        TokenizeMsg,
+        UserMsg,
+    )
+    from freetoken.core import SamplingParams
+    from freetoken.moe.spec_routes import SpecRouteHooks
+    from freetoken.scheduler.scheduler import Scheduler
+    from freetoken.server.api_server import FrontendManager
+
+    # 1. Wire serialization round-trip for all new ETP v1 message types & metadata fields
+    for base_cls, msg in (
+        (BaseTokenizerMsg, ReleaseSessionMsg(request_id="r1", session_id="s-1")),
+        (BaseTokenizerMsg, ReleaseSessionResultMsg(request_id="r1", session_id="s-1", evicted=True)),
+        (BaseBackendMsg, ReleaseSessionBackendMsg(request_id="r1", session_id="s-1")),
+        (BaseFrontendMsg, ReleaseSessionReply(request_id="r1", session_id="s-1", evicted=True)),
+        (
+            BaseTokenizerMsg,
+            TokenizeMsg(
+                uid=7, text="hi", sampling_params=SamplingParams(),
+                session_id="s-1", cache_priority="ephemeral", agent_phase="verify",
+            ),
+        ),
+        (
+            BaseBackendMsg,
+            UserMsg(
+                uid=7, input_ids=torch.tensor([1, 2], dtype=torch.int32), sampling_params=SamplingParams(),
+                session_id="s-1", cache_priority="ephemeral", agent_phase="verify",
+            ),
+        ),
+    ):
+        decoded = base_cls.decoder(base_cls.encoder(msg))
+        assert type(decoded) is type(msg)
+        if isinstance(msg, UserMsg):
+            assert torch.equal(decoded.input_ids, msg.input_ids)
+            assert (decoded.session_id, decoded.cache_priority, decoded.agent_phase) == ("s-1", "ephemeral", "verify")
+        else:
+            assert decoded == msg
+
+    # 2. Live FrontendManager + Tokenizer passthrough + Scheduler._handle_release_session + SpecRouteHooks
+    hooks = SpecRouteHooks(num_layers=1, num_experts=4, stripes=1, top_k=1, rows=1, record_dir=None, predictor_path=None)
+    hooks.ema = torch.full((4,), 2.5)
+    hooks.last = torch.zeros(4)
+    hooks.anchor = torch.zeros(4)
+    hooks.target_hidden = torch.zeros(1)
+    hooks.stats = torch.zeros(1)
+    hooks.uid = 1
+    hooks.rounds = 2
+    hooks.stage = False
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(1, 2, dtype=torch.int64))
+    hooks.positions = None
+    hooks.log_misses = False
+    hooks.miss_base = 0
+    hooks._finish_request = lambda: None
+    hooks._active_session_id = "sess-live"
+    hooks._save_session_ema()
+    hooks._active_session_id = None
+    assert "sess-live" in hooks._session_ema
+
+    reply_q: asyncio.Queue = asyncio.Queue()
+
+    class _FakeScheduler:
+        def __init__(self):
+            self.engine = SimpleNamespace(decode_hooks=hooks)
+
+        def send_result(self, results):
+            for r in results:
+                assert isinstance(r, ReleaseSessionResultMsg)
+                # Mirror tokenizer/server.py passthrough
+                reply_q.put_nowait(
+                    ReleaseSessionReply(
+                        request_id=r.request_id,
+                        session_id=r.session_id,
+                        evicted=r.evicted,
+                        status=r.status,
+                        error=r.error,
+                    )
+                )
+
+    fake_sched = _FakeScheduler()
+
+    class _FakeSend:
+        async def put(self, msg):
+            assert isinstance(msg, ReleaseSessionMsg)
+            # Mirror tokenizer/server.py passthrough -> Scheduler._handle_release_session
+            backend_msg = ReleaseSessionBackendMsg(request_id=msg.request_id, session_id=msg.session_id)
+            Scheduler._handle_release_session(fake_sched, backend_msg)
+
+    class _FakeRecv:
+        async def get(self):
+            return await reply_q.get()
+
+    state = FrontendManager(
+        config=SimpleNamespace(model_path="dummy", served_model_name="dummy"),
+        send_tokenizer=_FakeSend(),  # type: ignore[arg-type]
+        recv_tokenizer=_FakeRecv(),  # type: ignore[arg-type]
+        maintenance_state="serving",
+    )
+    with _build_client(state) as client:
+        r1 = client.delete("/v1/sessions/sess-live")
+        assert r1.status_code == 200
+        assert r1.json() == {"released": True, "session_id": "sess-live", "evicted": True}
+        assert "sess-live" not in hooks._session_ema
+
+        # Second DELETE is idempotent and reports evicted=False
+        r2 = client.delete("/v1/sessions/sess-live")
+        assert r2.status_code == 200
+        assert r2.json() == {"released": True, "session_id": "sess-live", "evicted": False}
+
+        # Non-serving backend returns 503 with released=False (never falsely claims released=True)
+        state.maintenance_state = "failed"
+        state.fatal_error = "worker died"
+        r3 = client.delete("/v1/sessions/sess-live")
+        assert r3.status_code == 503
+        assert r3.json()["released"] is False
+        assert r3.json()["evicted"] is False
+
+    # Pending release_session future fails promptly on fail_pending_rebuilds (no hang!)
+    async def _check_fail_pending():
+        stuck_q: asyncio.Queue = asyncio.Queue()
+
+        class _StuckSend:
+            async def put(self, msg):
+                pass
+
+        class _StuckRecv:
+            async def get(self):
+                return await stuck_q.get()
+
+        st = FrontendManager(
+            config=SimpleNamespace(model_path="dummy"),
+            send_tokenizer=_StuckSend(),  # type: ignore[arg-type]
+            recv_tokenizer=_StuckRecv(),  # type: ignore[arg-type]
+            maintenance_state="serving",
+        )
+        task = asyncio.create_task(st.release_session("sess-hang", timeout=10.0))
+        await asyncio.sleep(0.02)
+        st.fail_pending_rebuilds("backend crashed")
+        res = await task
+        assert res["released"] is False
+        assert res["status"] == "failed"
+        assert "backend crashed" in (res["error"] or "")
+
+    asyncio.run(_check_fail_pending())
+
+
+def test_etp_v1_session_headers_flow_end_to_end_to_decode_hooks():
+    """Verify x-session-id / x-cache-priority / x-gnomon-phase flow from HTTP -> TokenizeMsg -> UserMsg -> Req -> DecodeHooks."""
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.engine.engine import Engine
+    from freetoken.moe.routing_recorder import ProfileWindow
+    from freetoken.moe.spec_routes import SpecRouteHooks
+    from freetoken.message import UserReply
+    from freetoken.scheduler.prefill import PrefillManager
+    from freetoken.tokenizer.tokenize import TokenizeManager
+
+    # 1. HTTP submission captures session_id, cache_priority (via x-cache-priority fallback), and agent_phase in TokenizeMsg
+    captured_msgs: list = []
+    state = _TelemetryFakeState([UserReply(uid=77, incremental_output="ok", finished=True, finish_reason="stop", timings=None)])
+    orig_send = state.send_one
+
+    async def _cap_send(msg):
+        captured_msgs.append(msg)
+        await orig_send(msg)
+
+    state.send_one = _cap_send  # type: ignore[method-assign]
+    client = _build_client(state)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+        headers={
+            "x-session-id": "sess-e2e",
+            "x-cache-priority": "ephemeral",
+            "x-gnomon-phase": "verify",
+        },
+    )
+    assert resp.status_code == 200
+    assert len(captured_msgs) == 1
+    tmsg = captured_msgs[0]
+    assert tmsg.session_id == "sess-e2e"
+    assert tmsg.cache_priority == "ephemeral"
+    assert tmsg.agent_phase == "verify"
+
+    # 2. TokenizeManager preserves metadata onto UserMsg
+    class _FakeTok:
+        def apply_chat_template(self, messages, **kwargs):
+            return "hi"
+
+        def encode(self, text, return_tensors=None, add_special_tokens=True):
+            return torch.tensor([[10, 11, 12]], dtype=torch.int32)
+
+    tm = TokenizeManager(_FakeTok())  # type: ignore[arg-type]
+    umsg = tm.tokenize([tmsg])[0]
+    assert umsg.session_id == "sess-e2e"
+    assert umsg.cache_priority == "ephemeral"
+    assert umsg.agent_phase == "verify"
+
+    # 3. PrefillManager preserves metadata onto PendingReq
+    pm = PrefillManager(cache_manager=None, table_manager=None, decode_manager=None)  # type: ignore[arg-type]
+    pm.add_one_req(umsg)
+    preq = pm.pending_list[0]
+    assert (preq.session_id, preq.cache_priority, preq.agent_phase) == ("sess-e2e", "ephemeral", "verify")
+
+    # 4. Engine._hooks_before_forward passes metadata through ProfileWindow wrapper into SpecRouteHooks.begin_request
+    hooks = SpecRouteHooks(num_layers=1, num_experts=4, stripes=1, top_k=1, rows=1, record_dir=None, predictor_path=None)
+    hooks.ema = torch.full((4,), 4.0)
+    hooks.last = torch.zeros(4)
+    hooks.anchor = torch.zeros(4)
+    hooks.target_hidden = torch.zeros(1)
+    hooks.stats = torch.zeros(1)
+    hooks.uid = 99
+    hooks.rounds = 2
+    hooks.stage = False
+    hooks.demand = SimpleNamespace(reset=lambda: None, counters=torch.zeros(1, 2, dtype=torch.int64))
+    hooks.positions = None
+    hooks.log_misses = False
+    hooks.miss_base = 0
+    hooks._finish_request = lambda: None
+    hooks._active_session_id = "sess-e2e"
+
+    wrapped = ProfileWindow(hooks, requests=frozenset())
+    fake_eng = SimpleNamespace(_hooks_uid=-1, _hooks_step=0)
+    req = Req(
+        input_ids=torch.tensor([10, 11, 12], dtype=torch.int32),
+        table_idx=0,
+        cached_len=0,
+        output_len=4,
+        uid=100,
+        cache_handle=SimpleNamespace(cached_len=0),  # type: ignore[arg-type]
+        sampling_params=SamplingParams(),
+        session_id="sess-e2e",
+        cache_priority="ephemeral",
+        agent_phase="verify",
+    )
+    batch = Batch(reqs=[req], phase="prefill")
+    Engine._hooks_before_forward(fake_eng, wrapped, batch)
+    assert hooks._active_ephemeral is True
+    assert hooks._active_session_id is None
+    assert hooks._active_phase == "verify"
+    assert "sess-e2e" in hooks._session_ema
+    assert wrapped.release_session("sess-e2e") is True
+    assert wrapped.release_session("sess-e2e") is False

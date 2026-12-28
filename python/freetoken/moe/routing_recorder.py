@@ -148,7 +148,14 @@ class RoutingRecorder(DecodeHooks):
                     tid=z(C, dtype=torch.int64), upcoming_tid=z(C, dtype=torch.int64), pos=z(C, dtype=torch.float32),
                     consumed=z(C, dtype=torch.int64), sampled=z(C, dtype=torch.int64))
 
-    def begin_request(self, uid: int) -> None:
+    def begin_request(
+        self,
+        uid: int,
+        session_id: str | None = None,
+        *,
+        ephemeral: bool = False,
+        phase: str | None = None,
+    ) -> None:
         if uid != self.uid:
             if self.steps:
                 self._export()  # before inner.begin_request resets the live counters
@@ -165,7 +172,10 @@ class RoutingRecorder(DecodeHooks):
             for rows in (self.p4 or {}).values():
                 rows.zero_()
         self.row.fill_(self.capacity)
-        self.inner.begin_request(uid)
+        self.inner.begin_request(uid, session_id=session_id, ephemeral=ephemeral, phase=phase)
+
+    def release_session(self, session_id: str) -> bool:
+        return bool(self.inner.release_session(session_id))
 
     def before_decode(self, step: int) -> None:
         if step == 0:
@@ -335,14 +345,24 @@ class ProfileWindow(DecodeHooks):
     def bind(self, engine, cache) -> None:
         self.inner.bind(engine, cache)
 
-    def begin_request(self, uid: int) -> None:
+    def begin_request(
+        self,
+        uid: int,
+        session_id: str | None = None,
+        *,
+        ephemeral: bool = False,
+        phase: str | None = None,
+    ) -> None:
         if uid != self.uid:
             self.uid = uid
             if self.open:
                 torch.cuda.synchronize()
                 torch.cuda.profiler.stop()
                 self.open = False
-        self.inner.begin_request(uid)
+        self.inner.begin_request(uid, session_id=session_id, ephemeral=ephemeral, phase=phase)
+
+    def release_session(self, session_id: str) -> bool:
+        return bool(self.inner.release_session(session_id))
 
     def before_decode(self, step: int) -> None:
         if step == 0:

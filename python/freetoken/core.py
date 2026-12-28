@@ -91,6 +91,10 @@ class Req:
     mm_items: list | None = None
     mrope_positions_full: torch.Tensor | None = None  # [3, prompt_len] int32, CPU
     mrope_delta: int = 0
+    # Optional ETP v1 / Augur session metadata forwarded to DecodeHooks.begin_request
+    session_id: str | None = None
+    cache_priority: str | None = None
+    agent_phase: str | None = None
     # The whole prompt's length; 0 = this request's input_ids (a ChunkedReq's end at its chunk).
     prompt_len: int = 0
 

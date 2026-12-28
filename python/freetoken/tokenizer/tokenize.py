@@ -93,11 +93,21 @@ class TokenizeManager:
                         mm_items=mm.mm_items,
                         mrope_positions=mm.mrope_positions,
                         mrope_delta=mm.mrope_delta,
+                        session_id=msg.session_id,
+                        cache_priority=msg.cache_priority,
+                        agent_phase=msg.agent_phase,
                     )
                 )
             else:
                 results.append(
-                    UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
+                    UserMsg(
+                        uid=msg.uid,
+                        input_ids=input_ids,
+                        sampling_params=msg.sampling_params,
+                        session_id=msg.session_id,
+                        cache_priority=msg.cache_priority,
+                        agent_phase=msg.agent_phase,
+                    )
                 )
         return results
 

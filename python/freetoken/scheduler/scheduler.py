@@ -21,6 +21,8 @@ from freetoken.message import (
     FlushCacheBackendMsg,
     FlushCacheResultMsg,
     PromptAdmittedMsg,
+    ReleaseSessionBackendMsg,
+    ReleaseSessionResultMsg,
     UserMsg,
 )
 from freetoken.utils import (
@@ -780,6 +782,8 @@ class Scheduler(SchedulerIOMixin):
                 self._pending_rebuild = msg
         elif isinstance(msg, FlushCacheBackendMsg):
             self._handle_flush(msg)
+        elif isinstance(msg, ReleaseSessionBackendMsg):
+            self._handle_release_session(msg)
         else:
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
@@ -939,6 +943,39 @@ class Scheduler(SchedulerIOMixin):
 
     def _reply_flush(self, request_id: str, status: str, error: str | None = None) -> None:
         self.send_result([FlushCacheResultMsg(request_id=request_id, status=status, error=error)])
+
+    def _handle_release_session(self, msg: ReleaseSessionBackendMsg) -> None:
+        """Evict cached per-session EMA state in decode_hooks (ETP v1, idempotent)."""
+        evicted = False
+        hooks = getattr(self.engine, "decode_hooks", None)
+        release_fn = getattr(hooks, "release_session", None) if hooks is not None else None
+        if callable(release_fn):
+            try:
+                evicted = bool(release_fn(msg.session_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning_rank0(f"release_session({msg.session_id!r}) failed: {exc!r}")
+                self.send_result(
+                    [
+                        ReleaseSessionResultMsg(
+                            request_id=msg.request_id,
+                            session_id=msg.session_id,
+                            evicted=False,
+                            status="failed",
+                            error=str(exc),
+                        )
+                    ]
+                )
+                return
+        self.send_result(
+            [
+                ReleaseSessionResultMsg(
+                    request_id=msg.request_id,
+                    session_id=msg.session_id,
+                    evicted=evicted,
+                    status="ok",
+                )
+            ]
+        )
 
     def _current_cache_geometry(self) -> dict:
         """The pools' current (serving) sizes as rebuild_cache kwargs — the rollback snapshot and

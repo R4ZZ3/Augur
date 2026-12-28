@@ -28,6 +28,8 @@ from freetoken.message import (
     CacheRebuildReply,
     FlushCacheMsg,
     FlushCacheReply,
+    ReleaseSessionMsg,
+    ReleaseSessionReply,
     TokenizeMsg,
     UserReply,
 )
@@ -151,6 +153,8 @@ class FrontendManager:
     rebuild_futures: Dict[str, asyncio.Future] = field(default_factory=dict)
     # /v1/cache/flush waiters by request_id; the scheduler owns the deadline, so there is no HTTP timeout.
     flush_futures: Dict[str, asyncio.Future] = field(default_factory=dict)
+    # DELETE /v1/sessions/{session_id} waiters by request_id (ETP v1 session EMA release).
+    session_release_futures: Dict[str, asyncio.Future] = field(default_factory=dict)
     # Lifecycle gate. Starts "loading" (uvicorn binds before weights finish; the three
     # API adapters 503 until this flips) -> "serving" once all workers ack ready ->
     # "rebuilding"/"failed" for runtime cache rebuilds.
@@ -262,6 +266,11 @@ class FrontendManager:
                 if fut is not None and not fut.done():
                     fut.set_result(msg)
                 continue
+            if isinstance(msg, ReleaseSessionReply):
+                fut = self.session_release_futures.pop(msg.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(msg)
+                continue
             for msg in _unwrap_msg(msg):
                 # Global accounting follows actual admitted/sampled work even after the HTTP
                 # client disconnects and abort_user removes its ack queue. Delivery to a live
@@ -326,6 +335,14 @@ class FrontendManager:
                 fut = self.flush_futures.pop(request_id, None)
                 if fut is not None and not fut.done():
                     fut.set_result(FlushCacheReply(request_id=request_id, status="failed", error=message))
+            for request_id in list(self.session_release_futures):
+                fut = self.session_release_futures.pop(request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        ReleaseSessionReply(
+                            request_id=request_id, session_id="", evicted=False, status="failed", error=message
+                        )
+                    )
 
         try:
             loop.call_soon_threadsafe(_resolve_all)
@@ -362,6 +379,44 @@ class FrontendManager:
     async def send_one(self, msg: BaseTokenizerMsg):
         self._create_listener_once()
         await self.send_tokenizer.put(msg)
+
+    async def release_session(self, session_id: str, timeout: float = 5.0) -> Dict[str, Any]:
+        """Dispatch an ETP v1 session EMA release across ZMQ to the backend scheduler."""
+        if self.fatal_error is not None or self.maintenance_state != "serving":
+            return {
+                "released": False,
+                "evicted": False,
+                "status": "unavailable",
+                "error": self.fatal_error or f"server unavailable: engine is {self.maintenance_state}",
+            }
+        request_id = str(uuid.uuid4())
+        fut = asyncio.get_running_loop().create_future()
+        self.session_release_futures[request_id] = fut
+        try:
+            await self.send_one(ReleaseSessionMsg(request_id=request_id, session_id=session_id))
+            reply: ReleaseSessionReply = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {
+                "released": False,
+                "evicted": False,
+                "status": "timeout",
+                "error": f"release_session timed out after {timeout:.1f}s",
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "released": False,
+                "evicted": False,
+                "status": "failed",
+                "error": f"failed to dispatch release_session: {exc!r}",
+            }
+        finally:
+            self.session_release_futures.pop(request_id, None)
+        return {
+            "released": reply.status == "ok",
+            "evicted": bool(reply.evicted),
+            "status": reply.status,
+            "error": reply.error,
+        }
 
     async def wait_for_ack(self, uid: int):
         event = self.event_map[uid]

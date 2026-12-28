@@ -24,6 +24,10 @@ from freetoken.message import (
     FlushCacheReply,
     FlushCacheResultMsg,
     PromptAdmittedMsg,
+    ReleaseSessionBackendMsg,
+    ReleaseSessionMsg,
+    ReleaseSessionReply,
+    ReleaseSessionResultMsg,
     TokenizeMsg,
     UserMsg,
     UserReply,
@@ -208,6 +212,20 @@ def tokenize_worker(
                     send_frontend.put(
                         FlushCacheReply(request_id=m.request_id, status=m.status, error=m.error)
                     )
+                elif isinstance(m, ReleaseSessionMsg):
+                    send_backend.put(
+                        ReleaseSessionBackendMsg(request_id=m.request_id, session_id=m.session_id)
+                    )
+                elif isinstance(m, ReleaseSessionResultMsg):
+                    send_frontend.put(
+                        ReleaseSessionReply(
+                            request_id=m.request_id,
+                            session_id=m.session_id,
+                            evicted=m.evicted,
+                            status=m.status,
+                            error=m.error,
+                        )
+                    )
             n_control = sum(
                 isinstance(
                     m,
@@ -216,6 +234,8 @@ def tokenize_worker(
                         CacheRebuildResultMsg,
                         FlushCacheMsg,
                         FlushCacheResultMsg,
+                        ReleaseSessionMsg,
+                        ReleaseSessionResultMsg,
                         ErrorReplyMsg,
                         PromptAdmittedMsg,
                     ),

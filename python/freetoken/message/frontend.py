@@ -81,3 +81,13 @@ class FlushCacheReply(BaseFrontendMsg):
     request_id: str
     status: str  # "ok" | "busy" | "timeout" | "unsupported" | "failed"
     error: str | None = None
+
+
+@dataclass
+class ReleaseSessionReply(BaseFrontendMsg):
+    # detokenizer worker -> api server: result of a DELETE /v1/sessions/{session_id} request.
+    request_id: str
+    session_id: str
+    evicted: bool = False
+    status: str = "ok"  # "ok" | "failed"
+    error: str | None = None

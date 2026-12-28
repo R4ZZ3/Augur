@@ -79,6 +79,9 @@ class UserMsg(BaseBackendMsg):
     # precomputed [3, len(input_ids)] mrope positions and decode delta; None for text-only requests and 1-D rope models
     mrope_positions: torch.Tensor | None = None
     mrope_delta: int = 0
+    session_id: str | None = None
+    cache_priority: str | None = None
+    agent_phase: str | None = None
 
 
 @dataclass
@@ -102,3 +105,10 @@ class FlushCacheBackendMsg(BaseBackendMsg):
     # tokenizer worker -> scheduler: drop every unlocked prefix-cache entry. timeout > 0 waits that many seconds for the scheduler to go idle.
     request_id: str
     timeout: float = 0.0
+
+
+@dataclass
+class ReleaseSessionBackendMsg(BaseBackendMsg):
+    # tokenizer worker -> scheduler: evict cached session EMA state in decode hooks (ETP v1).
+    request_id: str
+    session_id: str

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -120,11 +121,13 @@ def _extract_cache_priority(request: Request | None) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("x-gnomon-cache-priority") or headers.get("x-cache-priority")
-    if not raw or not isinstance(raw, str):
-        return None
-    val = raw.strip().lower()
-    return val if val in _VALID_CACHE_PRIORITIES else None
+    for header_name in ("x-gnomon-cache-priority", "x-cache-priority"):
+        raw = headers.get(header_name)
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val in _VALID_CACHE_PRIORITIES:
+                return val
+    return None
 
 
 def _extract_agent_phase(request: Request | None) -> str | None:
@@ -443,8 +446,18 @@ def register_openai_routes(
         release_fn = getattr(state, "release_session", None)
         if callable(release_fn):
             res = release_fn(sid)
+            if inspect.isawaitable(res):
+                res = await res
             if isinstance(res, dict):
+                status = str(res.get("status", "ok"))
+                released = bool(res.get("released", status == "ok"))
                 evicted = bool(res.get("evicted", False))
+                if not released:
+                    body: dict[str, Any] = {"released": False, "session_id": sid, "evicted": False}
+                    if res.get("error") is not None:
+                        body["error"] = str(res["error"])
+                    code = 504 if status == "timeout" else 503
+                    return JSONResponse(body, status_code=code)
             else:
                 evicted = bool(res)
         else:
@@ -515,15 +528,18 @@ async def handle_chat_completion(
         if err is not None:
             return create_error_response(str(err), code=err.code)
 
+    session_id = _extract_session_id(request)
+    cache_priority = _extract_cache_priority(request)
+    agent_phase = _extract_agent_phase(request)
+    spec.session_id = session_id
+    spec.cache_priority = cache_priority
+    spec.agent_phase = agent_phase
+    start_headers = _augur_start_headers(state, request)
+
     try:
         uid = await submit_generation(spec, state)
     except GenerationError as exc:
         return create_error_response(str(exc), code=exc.code)
-
-    session_id = _extract_session_id(request)
-    cache_priority = _extract_cache_priority(request)
-    agent_phase = _extract_agent_phase(request)
-    start_headers = _augur_start_headers(state, request)
 
     if req.stream:
         chunks = stream_chat_completion_chunks(
@@ -829,15 +845,25 @@ async def handle_completion(
     assert isinstance(prompts, list)
     if not prompts:
         return create_error_response("prompt must not be empty", param="prompt")
+    session_id = _extract_session_id(request)
+    cache_priority = _extract_cache_priority(request)
+    agent_phase = _extract_agent_phase(request)
     if req.stream:
         if len(prompts) != 1:
             return create_error_response("Streaming completions only support a single text prompt")
         uid = state.new_user()
         await state.send_one(
-            TokenizeMsg(uid=uid, text=prompts[0], sampling_params=_resolve_sampling(
-                req, model_sampling, default_max_tokens=default_max_tokens,
-                timings_per_token=timings_pt,
-            ))
+            TokenizeMsg(
+                uid=uid,
+                text=prompts[0],
+                sampling_params=_resolve_sampling(
+                    req, model_sampling, default_max_tokens=default_max_tokens,
+                    timings_per_token=timings_pt,
+                ),
+                session_id=session_id,
+                cache_priority=cache_priority,
+                agent_phase=agent_phase,
+            )
         )
         chunks = stream_completion_chunks(uid, req, state)
         if request is not None:
@@ -862,6 +888,9 @@ async def handle_completion(
                     req, model_sampling, default_max_tokens=default_max_tokens,
                     timings_per_token=timings_pt,
                 ),
+                session_id=session_id,
+                cache_priority=cache_priority,
+                agent_phase=agent_phase,
             )
         )
         text = ""

@@ -22,6 +22,9 @@ class PendingReq:
     mm_items: list | None = None
     mrope_positions_full: torch.Tensor | None = None
     mrope_delta: int = 0
+    session_id: str | None = None
+    cache_priority: str | None = None
+    agent_phase: str | None = None
     # timing/draft counters; add_one_req stamps enqueued_at on it, and every chunk
     # Req built from this pending request shares the same instance
     stats: ReqStats = field(default_factory=ReqStats)

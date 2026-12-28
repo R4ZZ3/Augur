@@ -209,6 +209,9 @@ class GenSpec:
     template_tools: list[dict[str, Any]] | None = None   # tools the model sees (TokenizeMsg.tools)
     parser_tools: list[dict[str, Any]] | None = None     # tools for FunctionCallParser; None disables parsing
     inline_system_policy: str | None = None
+    session_id: str | None = None
+    cache_priority: str | None = None
+    agent_phase: str | None = None
 
     @property
     def parse_tools(self) -> bool:
@@ -378,6 +381,9 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             tools=spec.template_tools,
             images=images,
             inline_system_policy=spec.inline_system_policy,
+            session_id=spec.session_id,
+            cache_priority=spec.cache_priority,
+            agent_phase=spec.agent_phase,
         )
     )
     return uid
