@@ -27,7 +27,7 @@ NEMO_OS_HEADROOM_GIB = 5.0   # Minimum live available RAM headroom above require
 
 NEMO_WIN_PIN_DEFAULT_GIB = 47
 NEMO_WSL2_GPU_PIN_DEFAULT_GIB = 45
-NEMO_MIN_HOST_RAM_TOTAL_GIB = 56.0  # Rejects 32 GB hosts / default unconfigured 32 GB WSL2 guest cap
+NEMO_MIN_HOST_RAM_TOTAL_GIB = 54.0  # Rejects 32 GB hosts / unconfigured WSL2 caps while allowing .wslconfig memory=56GB (~54.9 GiB MemTotal)
 NEMO_MIN_HOST_RAM_AVAIL_GIB = 46.5  # Minimum live RAM to even hold 44.63 GiB banks + host buffers (Plain LRU)
 
 NEMO_VRAM_24_CUTOFF_GIB = 22.0

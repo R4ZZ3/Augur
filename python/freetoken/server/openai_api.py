@@ -120,7 +120,7 @@ def _extract_cache_priority(request: Request | None) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("x-gnomon-cache-priority")
+    raw = headers.get("x-gnomon-cache-priority") or headers.get("x-cache-priority")
     if not raw or not isinstance(raw, str):
         return None
     val = raw.strip().lower()
@@ -431,6 +431,28 @@ def register_openai_routes(
             supported_reasoning_efforts=efforts,
             default_reasoning_effort=default_effort,
         )])
+
+    @app.delete("/v1/sessions/{session_id}")
+    async def v1_release_session(session_id: str):
+        """ETP v1 deterministic session release (idempotent; safe in client finally blocks)."""
+        sid = _sanitize_session_id(session_id)
+        if sid is None:
+            return JSONResponse({"released": False, "error": "invalid session_id"}, status_code=400)
+        state = get_state()
+        evicted = False
+        release_fn = getattr(state, "release_session", None)
+        if callable(release_fn):
+            res = release_fn(sid)
+            if isinstance(res, dict):
+                evicted = bool(res.get("evicted", False))
+            else:
+                evicted = bool(res)
+        else:
+            hooks = getattr(state, "spec_route_hooks", None)
+            hook_release = getattr(hooks, "release_session", None) if hooks is not None else None
+            if callable(hook_release):
+                evicted = bool(hook_release(sid))
+        return {"released": True, "session_id": sid, "evicted": evicted}
 
 
 async def handle_chat_completion(

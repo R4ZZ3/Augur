@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+from freetoken.moe.nemochonk_config import (
+    NEMO_MIN_HOST_RAM_TOTAL_GIB,
+    resolve_nemochonk_launch,
+)
+
+
+def test_wsl2_56gb_wslconfig_memtotal_is_accepted_when_avail_ram_suffices():
+    # Windows 11 64 GB host with .wslconfig memory=56GB exposes ~54.9 GiB MemTotal in /proc/meminfo
+    assert NEMO_MIN_HOST_RAM_TOTAL_GIB <= 54.9
+    plan = resolve_nemochonk_launch(
+        platform_name="WSL2",
+        is_wddm=True,
+        vram_gib=31.8,
+        ram_total_gib=54.9,
+        ram_avail_gib=53.2,
+        env={},
+    )
+    assert plan.ram_ok is True
+    assert plan.host_ram_viable is True
+    assert plan.embed_weights == "gpu"
+    assert plan.full_pin_ok is True
+    assert plan.blocking == []
+
+
+def test_32gb_wsl2_default_cap_is_still_rejected():
+    plan = resolve_nemochonk_launch(
+        platform_name="WSL2",
+        is_wddm=True,
+        vram_gib=31.8,
+        ram_total_gib=31.2,
+        ram_avail_gib=29.0,
+        env={},
+    )
+    assert plan.ram_ok is False
+    assert plan.host_ram_viable is False
+    assert any("Total host RAM" in b for b in plan.blocking)

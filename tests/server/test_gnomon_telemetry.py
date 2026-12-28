@@ -969,3 +969,36 @@ def test_spec_route_hooks_ephemeral_preserves_session_ema():
     assert hooks._active_ephemeral is False
     assert torch.allclose(hooks.ema, torch.full((4,), 3.25))
     assert torch.allclose(hooks._session_ema["sess-primary"][0], torch.full((4,), 3.25))
+
+
+def test_delete_session_route_and_cache_priority_fallback():
+    from freetoken.server.openai_api import _extract_cache_priority
+    from starlette.requests import Request
+
+    req_fallback = Request({"type": "http", "headers": [(b"x-cache-priority", b"ephemeral")]})
+    assert _extract_cache_priority(req_fallback) == "ephemeral"
+
+    released: list[str] = []
+    state = _TelemetryFakeState([])
+    state.release_session = lambda sid: (released.append(sid) or len(released) == 1)  # type: ignore[attr-defined]
+    client = _build_client(state)
+
+    r1 = client.delete("/v1/sessions/gnm-sess-42")
+    assert r1.status_code == 200
+    assert r1.json() == {"released": True, "session_id": "gnm-sess-42", "evicted": True}
+
+    # Idempotent: already-evicted session still returns 200 with evicted=False
+    r2 = client.delete("/v1/sessions/gnm-sess-42")
+    assert r2.status_code == 200
+    assert r2.json() == {"released": True, "session_id": "gnm-sess-42", "evicted": False}
+    assert released == ["gnm-sess-42", "gnm-sess-42"]
+
+    # Falls back to spec_route_hooks.release_session when state has no direct method
+    hook_released: list[str] = []
+    state_hook = _TelemetryFakeState([])
+    state_hook.spec_route_hooks = SimpleNamespace(release_session=lambda sid: (hook_released.append(sid) or True))  # type: ignore[attr-defined]
+    client_hook = _build_client(state_hook)
+    r3 = client_hook.delete("/v1/sessions/hook-sess-7")
+    assert r3.status_code == 200
+    assert r3.json() == {"released": True, "session_id": "hook-sess-7", "evicted": True}
+    assert hook_released == ["hook-sess-7"]
