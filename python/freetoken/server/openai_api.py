@@ -75,15 +75,14 @@ def _sanitize_session_id(raw: str | None) -> str | None:
 def _validate_session_id(raw: str | None) -> str | None:
     """Strict exact session-state identity contract shared by admission and DELETE.
 
-    Rejects empty, overlong (>128 chars), or out-of-charset keys instead of stripping or
+    Rejects empty, padded, overlong (>128 chars), or out-of-charset keys instead of stripping or
     truncating them into another session's key.
     """
     if not raw or not isinstance(raw, str):
         return None
-    val = raw.strip()
-    if not _SESSION_ID_VALID_RE.fullmatch(val):
+    if not _SESSION_ID_VALID_RE.fullmatch(raw):
         return None
-    return val
+    return raw
 
 
 def _kv_thresholds() -> tuple[float, float]:
@@ -140,8 +139,8 @@ def _extract_session_state_id(request: Request | None) -> str | None:
         return None
     for header_name in ("x-session-id", "x-engine-session-id", "x-augur-session-id", "x-opencode-session"):
         raw = headers.get(header_name)
-        if isinstance(raw, str) and raw.strip():
-            # First non-blank session header decides: if invalid/overlong, return None
+        if isinstance(raw, str) and raw != "":
+            # First non-empty session header decides: if invalid/padded/overlong, return None
             # rather than silently falling back to or aliasing another key.
             return _validate_session_id(raw)
     return None

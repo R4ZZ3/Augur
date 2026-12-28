@@ -1310,20 +1310,37 @@ def test_session_id_exact_identity_slash_collision_and_length():
     assert r_bad_admit.status_code == 200
     assert sent_msgs[-1].session_id is None  # never aliased into "sess42"
 
-    # 3. Overlong 129-char inputs (a*128 + X / Y) never truncate/collide with a*128
-    long_x = "a" * 128 + "X"
-    long_y = "a" * 128 + "Y"
-    assert client.delete(f"/v1/sessions/{long_x}").status_code == 400
-    assert client.delete(f"/v1/sessions/{long_y}").status_code == 400
-    assert released == ["repo/sess-42", "repo/sess-42"]
-
-    r_long_admit = client.post(
+    # 3. Exact 128-char ID succeeds; padded and 129-char inputs never strip/truncate/collide
+    exact_128 = "a" * 128
+    r_128_admit = client.post(
         "/v1/chat/completions",
         json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
-        headers={"x-session-id": long_x},
+        headers={"x-session-id": exact_128},
     )
-    assert r_long_admit.status_code == 200
-    assert sent_msgs[-1].session_id is None
+    assert r_128_admit.status_code == 200
+    assert sent_msgs[-1].session_id == exact_128
+    r_128_del = client.delete(f"/v1/sessions/{exact_128}")
+    assert r_128_del.status_code == 200
+    assert r_128_del.json() == {"released": True, "session_id": exact_128, "evicted": True}
+
+    expected_released = ["repo/sess-42", "repo/sess-42", exact_128]
+    assert released == expected_released
+
+    long_x = "a" * 128 + "X"
+    long_y = "a" * 128 + "Y"
+    for bad_path in (long_x, long_y, "%20sess42%20", "sess42%09", f"{exact_128}%20"):
+        r_bad = client.delete(f"/v1/sessions/{bad_path}")
+        assert r_bad.status_code == 400, f"expected 400 for {bad_path!r}, got {r_bad.status_code}"
+    assert released == expected_released  # state untouched by padded/overlong DELETEs!
+
+    for bad_hdr in (long_x, " sess42 ", "sess42\t", f"{exact_128} "):
+        r_hdr = client.post(
+            "/v1/chat/completions",
+            json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": False},
+            headers={"x-session-id": bad_hdr},
+        )
+        assert r_hdr.status_code == 200
+        assert sent_msgs[-1].session_id is None
 
 
 def test_release_session_blocked_put_fatal_wake_and_missing_ack_504():
