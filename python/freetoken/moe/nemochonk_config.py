@@ -34,15 +34,33 @@ NEMO_VRAM_24_CUTOFF_GIB = 22.0
 NEMO_VRAM_32_CUTOFF_GIB = 30.0
 
 
+def _ps_quote(value: str) -> str:
+    """Safely single-quote a PowerShell literal so $, &, spaces, and quotes never expand."""
+    if value and all(ch.isalnum() or ch in "_./:=+-" for ch in value):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
 def format_env_command(platform_name: str, env_vars: Mapping[str, str], argv: list[str]) -> str:
-    """Render an ``env + argv`` command string in PowerShell (Windows Native) or POSIX (Linux/WSL2) syntax."""
+    """Render an ``env + argv`` command string in child-scoped PowerShell (Windows Native) or POSIX (Linux/WSL2) syntax.
+
+    Structured ``(fallback_lru_env, fallback_lru_argv)`` remains the preferred programmatic interface.
+    """
     if platform_name == "Windows Native":
-        env_parts = [f"$env:{k}='{v}'" for k, v in env_vars.items()]
-        cmd_str = " ".join(
-            f'"{a}"' if any(ch in a for ch in (" ", "\t", '"')) else a
-            for a in argv
+        cmd_str = "& " + " ".join(_ps_quote(a) for a in argv)
+        if not env_vars:
+            return cmd_str
+        save_and_set = [
+            f"$__old['{k.replace(chr(39), chr(39) * 2)}']=[Environment]::GetEnvironmentVariable('{k.replace(chr(39), chr(39) * 2)}'); "
+            f"$env:{k}='{v.replace(chr(39), chr(39) * 2)}'"
+            for k, v in env_vars.items()
+        ]
+        restore = (
+            "$__old.GetEnumerator() | ForEach-Object { "
+            "[Environment]::SetEnvironmentVariable($_.Key,$_.Value) }"
         )
-        return "; ".join([*env_parts, cmd_str])
+        body = "; ".join([*save_and_set, cmd_str])
+        return f"$__old=@{{}}; try {{ {body} }} finally {{ {restore} }}"
     env_parts = [f"{k}={shlex.quote(v)}" for k, v in env_vars.items()]
     return f"{' '.join(env_parts)} {shlex.join(argv)}" if env_parts else shlex.join(argv)
 
@@ -405,6 +423,11 @@ def resolve_nemochonk_launch(
         min_val=1,
         max_val=16,
     )
+    scan_all_misses = _parse_bool_flag(
+        "FREETOKEN_SPEC_SCAN_ALL_MISSES",
+        src_env.get("FREETOKEN_SPEC_SCAN_ALL_MISSES"),
+        "0",
+    )
 
     # Native Windows BANK_CUDA_ALLOC default=1 with explicit "0" opt-out; opt-in on WSL2/Linux
     raw_bank_alloc = src_env.get("FREETOKEN_BANK_CUDA_ALLOC")
@@ -458,6 +481,7 @@ def resolve_nemochonk_launch(
         "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
         "FREETOKEN_SPEC_FETCH_SCRATCH": str(fetch_scratch),
         "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": str(scratch_min_rows),
+        "FREETOKEN_SPEC_SCAN_ALL_MISSES": scan_all_misses,
         "FREETOKEN_HYBRID_FETCH": "recency",
         "FREETOKEN_SPEC_AUTO_SPLIT": auto_split,
         "FREETOKEN_SPEC_MAX_FETCH": "0",
