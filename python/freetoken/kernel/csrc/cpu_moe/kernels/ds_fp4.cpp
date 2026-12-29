@@ -398,13 +398,23 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     down_ = a.bank("down");
     dn_scale_ = a.bank("down_scale");
     const size_t tokens = p.max_tokens, routes = (size_t)p.max_tokens * p.top_k;
+    down_col_major_ = a.option("down_col_major", 0) != 0;
     nb_i_ = p.I / 32;
     xe_.resize(tokens * (p.H / 2));
     xo_.resize(tokens * (p.H / 2));
-    ge_.resize(routes * (p.I / 2));
-    go_.resize(routes * (p.I / 2));
-    nz_idx_.resize(routes * (size_t)nb_i_);
-    nz_cnt_.assign(routes, 0);
+    if (down_col_major_) {
+      if (p.H <= 0 || p.I <= 0 || (p.H & 31) != 0 || (p.I & 31) != 0 || p.I > 65536 || p.I == p.H) {
+        throw std::invalid_argument("mxfp4_crelu2 down_col_major requires positive H/I multiples of 32, I <= 65536, and I != H");
+      }
+      nz_ch_idx_.resize(routes * (size_t)p.I);
+      nz_ch_val_.resize(routes * (size_t)p.I);
+      nz_ch_cnt_.assign(routes, 0);
+    } else {
+      ge_.resize(routes * (p.I / 2));
+      go_.resize(routes * (p.I / 2));
+      nz_idx_.resize(routes * (size_t)nb_i_);
+      nz_cnt_.assign(routes, 0);
+    }
     for (int i = 0; i < 16; ++i) e2m1_lut_[i] = kE2M1[i];
     for (int i = 0; i < 256; ++i) e8m0_lut_[i] = std::ldexp(1.0f, std::min(i, 254) - 127);
   }
@@ -418,6 +428,22 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   bool preps_inter() const override { return true; }
 
   void prep_inter(int64_t r, bf16_t* g) override {
+    if (down_col_major_) {
+      uint16_t* dst_i = nz_ch_idx_.data() + (size_t)r * (size_t)p.I;
+      float* dst_v = nz_ch_val_.data() + (size_t)r * (size_t)p.I;
+      int cnt = 0;
+      const int I = p.I;
+      for (int i = 0; i < I; ++i) {
+        const bf16_t bits = g[i];
+        if ((bits & 0x7FFFu) != 0) {
+          dst_i[cnt] = static_cast<uint16_t>(i);
+          dst_v[cnt] = bf16_to_f32(bits);
+          ++cnt;
+        }
+      }
+      nz_ch_cnt_[(size_t)r] = cnt;
+      return;
+    }
     deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
     // Record nonzero 32-element blocks after ReLU^2 so down() skips all-zero blocks bit-exactly.
     uint16_t* dst = nz_idx_.data() + (size_t)r * (size_t)nb_i_;
@@ -467,10 +493,110 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     }
   }
 
+#if CPU_MOE_X86
+  CPU_MOE_TARGET("avx512f")
+  static inline __m512 decode_e8m0_16_avx512(const uint8_t* p) {
+    __m512i codes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    __m512i clamped = _mm512_min_epi32(codes, _mm512_set1_epi32(254));
+    __m512i bits = _mm512_slli_epi32(clamped, 23);
+    __mmask16 is_zero = _mm512_cmpeq_epi32_mask(clamped, _mm512_setzero_si512());
+    bits = _mm512_mask_mov_epi32(bits, is_zero, _mm512_set1_epi32(0x00400000));
+    return _mm512_castsi512_ps(bits);
+  }
+
+  CPU_MOE_TARGET("avx512f")
+  static void down_col_sparse_avx512(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0,
+                                     const uint16_t* nz_i, const float* nz_v, int nzc,
+                                     const float* e2m1, float* out32) {
+    if (nzc == 0) {
+      std::memset(out32, 0, sizeof(float) * 32);
+      return;
+    }
+    const __m512 lut = _mm512_loadu_ps(e2m1);
+    const __m512i loma = _mm512_set1_epi32(0xF);
+    const size_t tile_off = (size_t)(h0 / 32) * 16;
+    __m512 acc_lo = _mm512_setzero_ps();
+    __m512 acc_hi = _mm512_setzero_ps();
+    int k = 0;
+    while (k < nzc) {
+      const int b = nz_i[k] >> 5;
+      __m512 blk_lo = _mm512_setzero_ps();
+      __m512 blk_hi = _mm512_setzero_ps();
+      while (k < nzc && (nz_i[k] >> 5) == b) {
+        if (k + 4 < nzc) {
+          _mm_prefetch(reinterpret_cast<const char*>(dp_e + (size_t)nz_i[k + 4] * Hh + tile_off), _MM_HINT_T0);
+        }
+        const uint8_t* col = dp_e + (size_t)nz_i[k] * Hh + tile_off;
+        const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col)));
+        const __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
+        const __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
+        const __m512 vv = _mm512_set1_ps(nz_v[k]);
+        blk_lo = _mm512_fmadd_ps(vlo, vv, blk_lo);
+        blk_hi = _mm512_fmadd_ps(vhi, vv, blk_hi);
+        ++k;
+      }
+      const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
+      const __m512 sc_lo = decode_e8m0_16_avx512(sc_ptr);
+      const __m512 sc_hi = decode_e8m0_16_avx512(sc_ptr + 16);
+      acc_lo = _mm512_fmadd_ps(blk_lo, sc_lo, acc_lo);
+      acc_hi = _mm512_fmadd_ps(blk_hi, sc_hi, acc_hi);
+    }
+    _mm512_storeu_ps(out32, acc_lo);
+    _mm512_storeu_ps(out32 + 16, acc_hi);
+  }
+#endif
+
+  void down_col_sparse_scalar(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0, int h1,
+                              const uint16_t* nz_i, const float* nz_v, int nzc, float* out_j) const {
+    const int nh = h1 - h0;
+    std::memset(out_j, 0, sizeof(float) * (size_t)nh);
+    if (nzc == 0) return;
+    const size_t tile_off = (size_t)(h0 / 32) * 16;
+    float blk[32];
+    int k = 0;
+    while (k < nzc) {
+      const int b = nz_i[k] >> 5;
+      std::memset(blk, 0, sizeof(float) * (size_t)nh);
+      while (k < nzc && (nz_i[k] >> 5) == b) {
+        const uint8_t* col = dp_e + (size_t)nz_i[k] * Hh + tile_off;
+        const float vv = nz_v[k];
+        for (int t = 0; t < nh; ++t) {
+          const uint8_t byte = col[t & 15];
+          const uint8_t nib = (t < 16) ? (byte & 0x0Fu) : (byte >> 4);
+          blk[t] += e2m1_lut_[nib] * vv;
+        }
+        ++k;
+      }
+      const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
+      for (int t = 0; t < nh; ++t) {
+        out_j[t] += blk[t] * e8m0_lut_[sc_ptr[t]];
+      }
+    }
+  }
+
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
-    const int H = p.H, I = p.I, Ih = I / 2, Is = I / 32;
+    const int H = p.H, I = p.I, Ih = I / 2, Is = I / 32, Hh = H / 2;
     const uint8_t* dn_packed_l = static_cast<const uint8_t*>(tbl_at(down_, layer));
     const uint8_t* dn_scale_l = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
+    if (down_col_major_) {
+      for (int j = 0; j < n; ++j) {
+        const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
+        const uint8_t* dp_e = dn_packed_l + e * (size_t)I * Hh;
+        const uint8_t* ds_e = dn_scale_l + e * (size_t)Is * H;
+        const uint16_t* nz_i = nz_ch_idx_.data() + r * (size_t)I;
+        const float* nz_v = nz_ch_val_.data() + r * (size_t)I;
+        const int nzc = nz_ch_cnt_[r];
+        float* out_j = out + j * kRowBlock;
+#if CPU_MOE_X86
+        if (use_avx512_ && (h1 - h0) == 32 && (h0 & 31) == 0) {
+          down_col_sparse_avx512(dp_e, ds_e, H, Hh, h0, nz_i, nz_v, nzc, e2m1_lut_, out_j);
+          continue;
+        }
+#endif
+        down_col_sparse_scalar(dp_e, ds_e, H, Hh, h0, h1, nz_i, nz_v, nzc, out_j);
+      }
+      return;
+    }
     // Route-outer / h-inner streams one expert's contiguous [h0..h1) rows sequentially while keeping
     // its deinterleaved intermediate ge/go pinned in L1 cache.
     for (int j = 0; j < n; ++j) {
@@ -512,6 +638,7 @@ class Mxfp4Crelu2Format final : public MoeFormat {
  private:
   dsdot_fn dot_;
   bool use_avx512_ = false;
+  bool down_col_major_ = false;
   int nb_i_ = 0;
   const uint64_t* gate_up_ = nullptr;
   const uint64_t* gu_scale_ = nullptr;
@@ -522,9 +649,63 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   AlignedVector<float> xe_, xo_, ge_, go_;
   std::vector<uint16_t> nz_idx_;
   std::vector<int> nz_cnt_;
+  std::vector<uint16_t> nz_ch_idx_;
+  AlignedVector<float> nz_ch_val_;
+  std::vector<int> nz_ch_cnt_;
 };
 
 }  // namespace
+
+void repack_mxfp4_down_col(const uint8_t* src, uint8_t* dst, int E, int H, int I) {
+  if (!src || !dst || E <= 0 || H <= 0 || I <= 0 || (H & 31) != 0 || (I & 31) != 0 || I > 65536 || I == H) {
+    throw std::invalid_argument("repack_mxfp4_down_col: invalid pointers or geometry");
+  }
+  const size_t Ih = (size_t)(I / 2);
+  if ((size_t)H > SIZE_MAX / Ih) {
+    throw std::invalid_argument("repack_mxfp4_down_col: size overflow");
+  }
+  const size_t per_e = (size_t)H * Ih;
+  if ((size_t)E > SIZE_MAX / per_e) {
+    throw std::invalid_argument("repack_mxfp4_down_col: size overflow");
+  }
+  const size_t need_bytes = (size_t)E * per_e;
+  const uintptr_t sa = reinterpret_cast<uintptr_t>(src);
+  const uintptr_t da = reinterpret_cast<uintptr_t>(dst);
+  const uintptr_t diff = (sa >= da) ? (sa - da) : (da - sa);
+  if (diff < need_bytes) {
+    throw std::invalid_argument("repack_mxfp4_down_col: src and dst byte ranges overlap");
+  }
+  const size_t Hh = (size_t)(H / 2);
+  const int n_tiles = H / 32;
+  // Cache-blocked L1 tile [64 channels x 16 bytes]: reads contiguous source bytes and
+  // writes contiguous 16-byte rows into dst[e, i, hb*16 .. hb*16+15].
+  constexpr size_t kPBlk = 32;  // 32 byte-pairs = 64 i-channels
+  uint8_t tile[2 * kPBlk][16];
+  for (int e = 0; e < E; ++e) {
+    const uint8_t* src_e = src + (size_t)e * (size_t)H * Ih;
+    uint8_t* dst_e = dst + (size_t)e * (size_t)I * Hh;
+    for (int hb = 0; hb < n_tiles; ++hb) {
+      const size_t tile_off = (size_t)hb * 16;
+      for (size_t p0 = 0; p0 < Ih; p0 += kPBlk) {
+        const size_t p1 = std::min(Ih, p0 + kPBlk);
+        const size_t np = p1 - p0;
+        for (int k = 0; k < 16; ++k) {
+          const uint8_t* row_lo = src_e + (size_t)(hb * 32 + k) * Ih + p0;
+          const uint8_t* row_hi = src_e + (size_t)(hb * 32 + 16 + k) * Ih + p0;
+          for (size_t dp = 0; dp < np; ++dp) {
+            const uint8_t blo = row_lo[dp];
+            const uint8_t bhi = row_hi[dp];
+            tile[2 * dp][k] = static_cast<uint8_t>((blo & 0x0Fu) | ((bhi & 0x0Fu) << 4));
+            tile[2 * dp + 1][k] = static_cast<uint8_t>((blo >> 4) | (bhi & 0xF0u));
+          }
+        }
+        for (size_t di = 0; di < 2 * np; ++di) {
+          std::memcpy(dst_e + (2 * p0 + di) * Hh + tile_off, tile[di], 16);
+        }
+      }
+    }
+  }
+}
 
 std::unique_ptr<MoeFormat> make_ds_fp4_format(const MoeParams& p, const FormatArgs& a) {
   return std::make_unique<DsFp4Format>(p, a);

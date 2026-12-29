@@ -769,6 +769,8 @@ class ClampedReLU2FeedForward(BaseOP):
 
 
 class DecoderLayer(BaseOP):
+    _premixer_overlap: bool = False
+
     def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int,
                  mqa_dsa: tuple[int, str, int] | None = None):
         super().__init__()
@@ -791,6 +793,7 @@ class DecoderLayer(BaseOP):
         self.ffn_norm: RMSNorm | None = None
         self.ffn_connection: WideConnection | None = None
         self.routed_expert_norm: RMSNorm | None = None
+        self._premixer_overlap = os.environ.get("FREETOKEN_ML5_PREMIXER_OVERLAP", "0") == "1"
         if ffn == "moe":
             # the latent-moe parameters sit directly on the layer: the checkpoint
             # keys are layers.N.gate / routed_expert_* / shared_experts.w{1,2}
@@ -830,6 +833,30 @@ class DecoderLayer(BaseOP):
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
 
+    def _route_shortcut(self, shortcut_in: torch.Tensor):
+        args = self.args
+        logits = torch.matmul(shortcut_in.float(), self.gate.weight.t().float())
+        probs = torch.sigmoid(logits + self.router_biases)
+        weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
+        weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
+        del probs
+        down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
+        return logits, down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
+
+    def _begin_moe_routed(self, shortcut_in: torch.Tensor):
+        assert self.routed_expert_norm is not None and self.shared_experts is not None
+        logits, down, weights, ids = self._route_shortcut(shortcut_in)
+        return self.experts.begin_decode_routed(
+            down, weights, ids,
+            router_logits=logits, observe_hidden=shortcut_in,
+        )
+
+    def _finish_moe_routed(self, pending_routed) -> torch.Tensor:
+        assert self.routed_expert_norm is not None
+        routed = self.experts.finish_decode_routed(pending_routed)
+        routed = self.routed_expert_norm.forward(routed)
+        return torch.matmul(routed, self.routed_expert_up_proj.weight.t())
+
     def _moe_forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         args = self.args
         assert self.routed_expert_norm is not None and self.shared_experts is not None
@@ -840,14 +867,9 @@ class DecoderLayer(BaseOP):
         # the router and down proj read the normed SHORTCUT read, not the
         # ffn-connection read (reference input_reads: WideRead(shortcut_wide_
         # residual, shortcut_norm, routed_expert_down_proj))
-        logits = torch.matmul(shortcut_in.float(), self.gate.weight.t().float())
-        probs = torch.sigmoid(logits + self.router_biases)
-        weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
-        weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
-        del probs
-        down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
+        logits, down, weights, ids = self._route_shortcut(shortcut_in)
         routed = self.experts.routed_forward(
-            down, weights.float().contiguous(), ids.to(torch.int32).contiguous(),
+            down, weights, ids,
             router_logits=logits, observe_hidden=shortcut_in,
         )
         del logits, down, weights, ids
@@ -855,9 +877,35 @@ class DecoderLayer(BaseOP):
         routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
         return routed, shared
 
+    def _read_shortcut_in(self, streams: torch.Tensor, *, inplace_streams: bool = False) -> torch.Tensor:
+        sx = _read_streams(
+            streams.view(-1, self.args.num_residual_streams, self.args.hidden_size),
+            torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
+        )
+        if sx.dtype != streams.dtype:
+            sx = sx.to(streams.dtype)
+        shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
+        if inplace_streams:
+            del sx
+        return shortcut_in
+
     def forward(self, streams: torch.Tensor, state: _SparseState | None = None,
                 leaders: dict[int, SparseMQA] | None = None, *, inplace_streams: bool = False) -> torch.Tensor:
+        has_shortcut_moe = (
+            self.ffn_norm is not None
+            and self.ffn_connection is not None
+            and self.routed_expert_norm is not None
+        )
         x, streams = self.attention_connection.unpack(streams)
+        pending_routed = None
+        if has_shortcut_moe and self._premixer_overlap and not get_global_ctx().batch.is_prefill:
+            # Launch router + lat_down + async CPU AVX-512 MoE & PCIe H2D BEFORE the
+            # mixer (GDP/SparseMQA) and shared_experts so GPU attention + shared FFN
+            # overlap with CPU/PCIe expert execution (100% lossless / bit-exact).
+            shortcut_in = self._read_shortcut_in(streams, inplace_streams=inplace_streams)
+            pending_routed = self._begin_moe_routed(shortcut_in)
+            if inplace_streams:
+                del shortcut_in
         normed = self.attention_norm.forward(x)
         if inplace_streams:
             del x
@@ -872,18 +920,10 @@ class DecoderLayer(BaseOP):
         if inplace_streams:
             del normed
         shortcut_in: torch.Tensor | None = None
-        if self.ffn_norm is not None and self.ffn_connection is not None and self.routed_expert_norm is not None:
+        if has_shortcut_moe and pending_routed is None:
             # Pre-mixer wide read for the shortcut MoE branch (shortcut_moe_pos1):
             # read pre-mixer streams BEFORE attention_connection.write updates them.
-            sx = _read_streams(
-                streams.view(-1, self.args.num_residual_streams, self.args.hidden_size),
-                torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
-            )
-            if sx.dtype != streams.dtype:
-                sx = sx.to(streams.dtype)
-            shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
-            if inplace_streams:
-                del sx
+            shortcut_in = self._read_shortcut_in(streams, inplace_streams=inplace_streams)
         streams = self.attention_connection.write(streams, mixer_out, inplace=inplace_streams)
         if inplace_streams:
             del mixer_out
@@ -893,6 +933,15 @@ class DecoderLayer(BaseOP):
         ffn_in = self.ffn_norm.forward(ffn_x)
         if inplace_streams:
             del ffn_x
+        if pending_routed is not None:
+            assert self.shared_experts is not None
+            shared = _crelu2(
+                ffn_in, self.shared_experts, self.args.activation_tanh_clamp_scale
+            )
+            if inplace_streams:
+                del ffn_in
+            routed = self._finish_moe_routed(pending_routed)
+            return self.ffn_connection.write(streams_r, routed, shared, inplace=inplace_streams)
         if shortcut_in is not None:
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
             if inplace_streams:

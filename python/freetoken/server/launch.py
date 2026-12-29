@@ -47,12 +47,13 @@ def _detach_process_group() -> None:
 
 
 def _leave_background_priority_windows() -> bool:
-    """Exit Windows process background scheduling mode if inherited from the launcher.
+    """Exit Windows process background scheduling mode and optionally opt out of Win11 EcoQoS.
 
-    Scheduled tasks, background terminals, and EcoQoS wrappers can start worker
-    processes in PROCESS_MODE_BACKGROUND_BEGIN, throttling CPU MoE threads and
-    disk PLE I/O. Calling SetPriorityClass(PROCESS_MODE_BACKGROUND_END) is a
-    harmless no-op when already running at normal priority.
+    Scheduled tasks and background terminals can inherit background I/O/CPU priority.
+    ``SetPriorityClass(PROCESS_MODE_BACKGROUND_END)`` restores normal priority cleanly;
+    opting out of Windows 11 Efficiency Mode (EcoQoS) via ``SetProcessInformation``
+    is gated behind ``FREETOKEN_WIN_DISABLE_ECOQOS=1`` (default ``0``) so process-wide
+    power throttling behavior stays unchanged unless explicitly requested.
     """
     if sys.platform != "win32":
         return False
@@ -62,7 +63,34 @@ def _leave_background_priority_windows() -> bool:
         PROCESS_MODE_BACKGROUND_END = 0x00200000
         kernel32 = ctypes.windll.kernel32
         proc = kernel32.GetCurrentProcess()
-        return bool(kernel32.SetPriorityClass(proc, PROCESS_MODE_BACKGROUND_END))
+        ok_prio = bool(kernel32.SetPriorityClass(proc, PROCESS_MODE_BACKGROUND_END))
+        ok_eco = False
+        if os.environ.get("FREETOKEN_WIN_DISABLE_ECOQOS", "0") == "1" and hasattr(kernel32, "SetProcessInformation"):
+            PROCESS_POWER_THROTTLING = 4
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+            class _PowerThrottlingState(ctypes.Structure):
+                _fields_ = [
+                    ("Version", ctypes.c_ulong),
+                    ("ControlMask", ctypes.c_ulong),
+                    ("StateMask", ctypes.c_ulong),
+                ]
+
+            state = _PowerThrottlingState(
+                Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask=0,
+            )
+            ok_eco = bool(
+                kernel32.SetProcessInformation(
+                    proc,
+                    PROCESS_POWER_THROTTLING,
+                    ctypes.byref(state),
+                    ctypes.sizeof(state),
+                )
+            )
+        return ok_prio or ok_eco
     except Exception:  # noqa: BLE001 -- best-effort startup guard
         return False
 

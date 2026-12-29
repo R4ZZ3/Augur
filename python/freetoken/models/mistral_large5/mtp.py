@@ -266,6 +266,20 @@ class MistralLarge5MTPDraft(BaseOP):
         assert layer.ffn_norm is not None and layer.shortcut_moe_pre_norm is not None
         # Single-stream pre-norm path: shared FFN reads post-attention residual `s`,
         # while the shortcut routed MoE reads pre-attention `x` (shortcut_moe_pos1).
+        from freetoken.core import get_global_ctx
+        from .model import _crelu2
+
+        if getattr(layer, "_premixer_overlap", False) and output_rows is None and not get_global_ctx().batch.is_prefill:
+            shortcut_in = layer.shortcut_moe_pre_norm.forward(x)
+            pending_routed = layer._begin_moe_routed(shortcut_in)
+            s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+            ffn_in = layer.ffn_norm.forward(s)
+            assert layer.shared_experts is not None
+            shared = _crelu2(
+                ffn_in, layer.shared_experts, layer.args.activation_tanh_clamp_scale
+            )
+            routed = layer._finish_moe_routed(pending_routed)
+            return self.mtp_norm.forward(s + routed + shared)
         s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
         if output_rows is not None:
             if output_rows.numel() == 0:

@@ -2373,3 +2373,20 @@ def test_nemochonk_ps_quoting_try_finally_and_scan_all_misses(monkeypatch):
         preset="nemochonk-nano-95b",
     )
     assert doc_def["settings"]["recommended_env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "0"
+    assert doc_def["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert doc_def["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+
+    # 3. Phase 2 opt-in flags pass through equally to both A/B arms and validate fail-closed.
+    monkeypatch.setenv("FREETOKEN_ML5_PREMIXER_OVERLAP", "1")
+    monkeypatch.setenv("FREETOKEN_CPU_MOE_SPARSE_WDOWN", "1")
+    _, cenv2, aenv2 = bench_ab.build_preset(args, 16376, ram_gib=(64.0, 54.0))
+    assert cenv2["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert cenv2["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
+    assert "FREETOKEN_ML5_PREMIXER_OVERLAP" not in aenv2
+    assert "FREETOKEN_CPU_MOE_SPARSE_WDOWN" not in aenv2
+    monkeypatch.setenv("FREETOKEN_ML5_PREMIXER_OVERLAP", "bogus")
+    with pytest.raises(ValueError, match="FREETOKEN_ML5_PREMIXER_OVERLAP"):
+        recommend_profile(
+            _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+            preset="nemochonk-nano-95b",
+        )

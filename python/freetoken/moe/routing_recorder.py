@@ -43,6 +43,10 @@ class RoutingRecorder(DecodeHooks):
 
     single_request = True  # rows are indexed by the decode step of one request
 
+    @property
+    def supports_split_copy(self) -> bool:
+        return bool(getattr(self.inner, "supports_split_copy", False))
+
     def __init__(self, inner: DecodeHooks, out_dir: str | Path, top_k: int, capacity: int = 256):
         if capacity < 1 or top_k < 1:
             raise ValueError(f"capacity {capacity} and top_k {top_k} must be positive")
@@ -338,6 +342,10 @@ class ProfileWindow(DecodeHooks):
         self.uid: int | None = None
         self.index = -1
         self.open = False
+
+    @property
+    def supports_split_copy(self) -> bool:
+        return bool(getattr(self.inner, "supports_split_copy", False))
 
     def reserve(self, engine) -> None:
         self.inner.reserve(engine)

@@ -598,6 +598,10 @@ struct CpuMoeExecutor {
 }  // namespace
 }  // namespace freetoken::cpu_moe
 
+namespace freetoken::cpu_moe {
+void repack_mxfp4_down_col(const uint8_t* src, uint8_t* dst, int E, int H, int I);
+}  // namespace freetoken::cpu_moe
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   namespace py = pybind11;
   using freetoken::cpu_moe::CpuMoeExecutor;
@@ -648,6 +652,56 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // (act_apply falls through to gelu_tanh); the probe turns a stale extension
   // into a loud rebuild instruction instead of wrong model outputs.
   m.def("max_generic_act_id", []() { return static_cast<int>(freetoken::cpu_moe::ACT_CLAMPED_RELU2); });
+  m.def("supports_mxfp4_down_col", []() { return true; });
+  m.def(
+      "repack_mxfp4_down_col",
+      [](py::buffer src, py::buffer dst, int E, int H, int I) {
+        if (E <= 0 || H <= 0 || I <= 0 || (H & 31) != 0 || (I & 31) != 0 || I > 65536 || I == H) {
+          throw std::invalid_argument("repack_mxfp4_down_col: invalid E/H/I geometry");
+        }
+        py::buffer_info si = src.request(false);
+        py::buffer_info di = dst.request(true);
+        if (si.itemsize != 1 || di.itemsize != 1) {
+          throw std::invalid_argument("repack_mxfp4_down_col: expected 1-byte buffers");
+        }
+        auto is_c_contig = [](const py::buffer_info& bi) {
+          py::ssize_t stride = bi.itemsize;
+          for (int d = (int)bi.ndim - 1; d >= 0; --d) {
+            if (bi.shape[d] > 1 && bi.strides[d] != stride) return false;
+            stride *= bi.shape[d];
+          }
+          return true;
+        };
+        if (!is_c_contig(si) || !is_c_contig(di)) {
+          throw std::invalid_argument("repack_mxfp4_down_col: src and dst must be C-contiguous");
+        }
+        const size_t ih = static_cast<size_t>(I / 2);
+        if (static_cast<size_t>(H) > SIZE_MAX / ih) {
+          throw std::invalid_argument("repack_mxfp4_down_col: size overflow");
+        }
+        const size_t per_e = static_cast<size_t>(H) * ih;
+        if (static_cast<size_t>(E) > SIZE_MAX / per_e) {
+          throw std::invalid_argument("repack_mxfp4_down_col: size overflow");
+        }
+        const size_t need_bytes = static_cast<size_t>(E) * per_e;
+        if ((size_t)si.size != need_bytes || (size_t)di.size != need_bytes) {
+          throw std::invalid_argument("repack_mxfp4_down_col: buffer byte count mismatch");
+        }
+        const uint8_t* sp = static_cast<const uint8_t*>(si.ptr);
+        uint8_t* dp = static_cast<uint8_t*>(di.ptr);
+        if (!sp || !dp) {
+          throw std::invalid_argument("repack_mxfp4_down_col: null buffer pointer");
+        }
+        const uintptr_t sa = reinterpret_cast<uintptr_t>(sp);
+        const uintptr_t da = reinterpret_cast<uintptr_t>(dp);
+        const uintptr_t diff = (sa >= da) ? (sa - da) : (da - sa);
+        if (diff < need_bytes) {
+          throw std::invalid_argument("repack_mxfp4_down_col: src and dst byte ranges overlap");
+        }
+        py::gil_scoped_release release;
+        freetoken::cpu_moe::repack_mxfp4_down_col(sp, dp, E, H, I);
+      },
+      py::arg("src"), py::arg("dst"), py::arg("E"), py::arg("H"), py::arg("I"));
   // The ggml-cpu variant the gguf format calls: the kernel table address that freetoken.kernel.ggml_cpu.select() returns.
   m.def("set_ggml_cpu", &freetoken::cpu_moe::set_ggml_cpu, py::arg("api"));
   m.def("weight_formats", []() {
