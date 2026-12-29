@@ -264,15 +264,16 @@ class MistralLarge5MTPDraft(BaseOP):
         )
         layer = self.layers.op_list[0]
         assert layer.ffn_norm is not None and layer.shortcut_moe_pre_norm is not None
-        # the reference single-stream pre-norm path: attn residual, then the
-        # latent-moe reads its shortcut from the post-attention residual
+        # Single-stream pre-norm path: shared FFN reads post-attention residual `s`,
+        # while the shortcut routed MoE reads pre-attention `x` (shortcut_moe_pos1).
         s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
         if output_rows is not None:
             if output_rows.numel() == 0:
                 return s.new_empty((0, s.shape[-1]))
             s = s.index_select(0, output_rows)
+            x = x.index_select(0, output_rows)
         ffn_in = layer.ffn_norm.forward(s)
-        shortcut_in = layer.shortcut_moe_pre_norm.forward(s)
+        shortcut_in = layer.shortcut_moe_pre_norm.forward(x)
         routed, shared = layer._moe_forward(ffn_in, shortcut_in)
         return self.mtp_norm.forward(s + routed + shared)
 
