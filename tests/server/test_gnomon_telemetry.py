@@ -1539,11 +1539,14 @@ def test_token_entropy_and_reqstats_mean_entropy_flow():
     from freetoken.engine.sample import token_entropy
     from freetoken.server.openai_api import _augur_response_headers, _build_augur_telemetry
 
-    # Peaked distribution -> ~0.0 nats; uniform over K=4 -> ~ln(4) nats
+    # Peaked distribution -> ~0.0 nats; uniform over K=4 -> ~ln(4) nats; -inf masked -> ~ln(2) (no NaN)
     peaked = torch.tensor([[100.0, -100.0, -100.0, -100.0]])
     uniform = torch.zeros((1, 4))
+    masked = torch.tensor([[0.0, float("-inf"), 0.0, float("-inf")]])
     assert float(token_entropy(peaked).item()) < 1e-4
     assert abs(float(token_entropy(uniform).item()) - math.log(4.0)) < 1e-5
+    masked_h = float(token_entropy(masked).item())
+    assert math.isfinite(masked_h) and abs(masked_h - math.log(2.0)) < 1e-5
 
     # Default ReqStats omits mean_entropy completely (zero wire change when opt-in env is off)
     rs_default = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)

@@ -1649,6 +1649,7 @@ class Engine:
             batch.features = self.spec.feature_sink(batch)
         logits = self.forward_logits(batch)
 
+        has_decodable = any(req.can_decode for req in batch.reqs) if self._report_entropy else False
         for req in batch.reqs:
             req.complete_one()
 
@@ -1659,7 +1660,7 @@ class Engine:
             self._hooks_step += 1
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         entropies_cpu: torch.Tensor | None = None
-        if self._report_entropy:
+        if has_decodable:
             from freetoken.engine.sample import token_entropy
 
             entropies_cpu = token_entropy(batch_logits).to("cpu", non_blocking=True)

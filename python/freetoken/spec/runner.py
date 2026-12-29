@@ -83,6 +83,11 @@ class SpecRunner:
         """Second construction phase, after the pools and before graph capture."""
         self.engine = engine
         self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
+        self._entropy_host = (
+            torch.zeros(self.config.max_running_req + 1, self.k + 1, dtype=torch.float32, pin_memory=True)
+            if getattr(engine, "_report_entropy", False)
+            else None
+        )
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
         self.proposer.attach(DraftContext(
@@ -155,7 +160,13 @@ class SpecRunner:
         if getattr(engine, "_report_entropy", False):
             from freetoken.engine.sample import token_entropy
 
-            entropies_cpu = token_entropy(logits).view(bs, width).to("cpu", non_blocking=True)
+            ent_gpu = token_entropy(logits).view(bs, width)
+            ent_host = getattr(self, "_entropy_host", None)
+            if ent_host is not None and ent_host.shape[0] >= bs and ent_host.shape[1] == width:
+                entropies_cpu = ent_host[:bs]
+                entropies_cpu.copy_(ent_gpu, non_blocking=True)
+            else:
+                entropies_cpu = ent_gpu.to("cpu", non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it

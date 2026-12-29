@@ -21,8 +21,8 @@ Long multi-turn agentic prompts (16k-32k context) can spend several seconds in p
 | Header / Field | Direction | Behavior |
 |---|---|---|
 | `x-session-id` (fallbacks: `x-engine-session-id`, `x-augur-session-id`, `x-opencode-session`) | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
-| `x-gnomon-cache-priority` | Client -> Augur | Optional hint validated strictly against `pin` or `ephemeral` (unknown values ignored). When supplied and valid, echoed as `x-augur-cache-priority` and `augur_telemetry.cache_priority` (omitted otherwise). |
-| `x-gnomon-phase` | Client -> Augur | Optional agent phase hint validated strictly against `explore`, `plan`, `edit`, or `verify` (unknown values ignored). When supplied and valid, echoed as `x-augur-agent-phase` and `augur_telemetry.agent_phase` (omitted otherwise). |
+| `x-gnomon-cache-priority` (aliases: `x-augur-cache-priority`, `x-cache-priority`) | Client -> Augur | Optional hint validated strictly against `pin` or `ephemeral` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). When supplied and valid, echoed as `x-augur-cache-priority` and `augur_telemetry.cache_priority` (omitted otherwise). |
+| `x-gnomon-phase` (aliases: `x-augur-agent-phase`, `x-agent-phase`) | Client -> Augur | Optional agent phase hint validated strictly against `explore`, `plan`, `edit`, or `verify` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). When supplied and valid, echoed as `x-augur-agent-phase` and `augur_telemetry.agent_phase` (omitted otherwise). |
 | `reasoning_effort` | Client -> Augur | Standard OpenAI effort field (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`). Maps cleanly onto the model's `enable_thinking` chat-template toggle. |
 | `stream_options.include_usage` | Client -> Augur | Recommended `true` on streaming calls so token usage and `augur_telemetry` ride cleanly on the dedicated final summary chunk before `data: [DONE]`. |
 
@@ -69,7 +69,7 @@ Non-streamed responses return a single final header set (no separate start-of-st
 | `x-augur-prefill-ms` | `125.40` | Requires `--enable-timings-report`. |
 | `x-augur-decode-tps` | `64.20` | Requires `--enable-timings-report`. |
 | `x-augur-spec-accept-rate` | `0.7500` | Requires `--enable-timings-report`; omitted when speculative decoding is inactive. |
-| `x-augur-mean-entropy` | `0.8423` | Optional; requires `--enable-timings-report` and a finite non-negative `timings["mean_entropy"]` (wire-plumbing prep; omitted when absent). |
+| `x-augur-mean-entropy` | `0.8423` | Optional; requires `--enable-timings-report` and `FREETOKEN_REPORT_ENTROPY=1` (default `0`, raw-logit `T=1.0` Shannon entropy in nats; omitted when unset/absent). |
 | `x-augur-kv-used-pct` | `42.50` | Pre-free batch KV occupancy (%) at turn completion. |
 | `x-augur-moe-demand-copies-per-step` | `18.250` | Requires `--enable-timings-report` and `--max-running-requests 1`; omitted on dense, multi-pool, or `max_running_requests > 1` configurations. |
 
@@ -105,7 +105,7 @@ Non-streamed responses return a single final header set (no separate start-of-st
 - `kv_status` (`"ok" | "pressure" | "critical"`): Engine-calibrated KV pressure tier (`>= FREETOKEN_KV_PRESSURE_PCT` -> `"pressure"`, default `80.0`; `>= FREETOKEN_KV_CRITICAL_PCT` -> `"critical"`, default `95.0`). Lets client harnesses compact or escalate before hitting `100.0%` KV saturation without hardcoding VRAM-specific thresholds.
 - `moe_demand_copies_per_step` (`number | null`): Mean GPU demand-copy misses per verify/decode step on supported single-request offload paths (`--max-running-requests 1`, single-pool cache), or `null` when unavailable (dense model, multi-pool bypass, `--max-running-requests > 1`, or `--moe-demand-copy-stripes 0` without a predictor). Gated on `--enable-timings-report`.
 - `moe_slots` (`integer`): Active GPU MoE expert cache slot capacity.
-- `mean_entropy` (`number`, optional): Present only when `--enable-timings-report` is enabled and `timings["mean_entropy"]` supplies a finite non-negative float (omitted when `None`, `NaN`, or `±Inf` so non-entropy engines and strict clients stay unchanged; wire-plumbing prep until an engine producer populates it).
+- `mean_entropy` (`number`, optional): Present only when `--enable-timings-report` is enabled and `FREETOKEN_REPORT_ENTROPY=1` (default `0`) populates a finite non-negative `timings["mean_entropy"]` (mean per-committed-token raw-logit `T=1.0` Shannon entropy in nats; omitted when disabled, `None`, `NaN`, or `±Inf` so default clients stay unchanged).
 - `session_id` (`string`, optional): Present only when a valid `x-session-id` header was supplied.
 
 ### Readiness Probe (`GET /ready`)
