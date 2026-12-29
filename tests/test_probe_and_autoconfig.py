@@ -469,7 +469,7 @@ def test_profile_default_leaves_every_model_predictor_unchanged(monkeypatch):
         "qwen4-fp8": "predictor_mtp1207_k4_qwen4_v3_mtp_scratch_h8_w512.pt",
         "qwen4-swift-fp8": "predictor_mtp1207_k3_swift_v8c_ft_v3_w512.pt",
         "thinkingcap-nvfp4": "predictor_mtp1207_k4_qwen4_scratch_h8_w512.pt",
-        "nemochonk-nano-95b": "predictor_nemochonk_mxfp4_default_v2_d96_w512.pt",
+        "nemochonk-nano-95b": "predictor_nemochonk_mxfp4_v3_premix_default_w256_d96.pt",
     }
     assert set(MODEL_SPECS) == set(expected_defaults)
 
@@ -957,15 +957,15 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert spec.key == "nemochonk-nano-95b"
     assert spec.hf_id == "mistralai/NemoChonk-Nano-95B-A7B-Preview"
     assert spec.predictor_hf_repo == "RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor"
-    assert spec.default_predictor_file == "predictor_nemochonk_mxfp4_default_v2_d96_w512.pt"
+    assert spec.default_predictor_file == "predictor_nemochonk_mxfp4_v3_premix_default_w256_d96.pt"
     assert resolve_model_spec("mistralai/NemoChonk-Nano-95B-A7B-Preview").key == "nemochonk-nano-95b"
     assert resolve_model_spec(r"E:\nemochonk_nano_mxfp4").key == "nemochonk-nano-95b"
     assert resolve_model_spec("custom_local_dir", model_type="mistral_large5").key == "nemochonk-nano-95b"
 
-    # --profile gnomon falls back cleanly to default_v2_d96 (no separate specialist override wired)
+    # --profile gnomon falls back cleanly to v3_premix_default_w256_d96 (no separate specialist override wired)
     uri_def = resolve_predictor_uri("auto", model_hint="nemochonk-nano-95b", profile="default")
     uri_gnm = resolve_predictor_uri("auto", model_hint="nemochonk-nano-95b", profile="gnomon")
-    assert uri_def == "hf://RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor/predictor_nemochonk_mxfp4_default_v2_d96_w512.pt"
+    assert uri_def == "hf://RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor/predictor_nemochonk_mxfp4_v3_premix_default_w256_d96.pt"
     assert uri_gnm == uri_def
 
     # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 1,216 slots + MTP_EXPERTS_CPU=1 + overlap prefill
@@ -1128,7 +1128,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert arm_a_env["FREETOKEN_SPEC_VICTIM_QUEUE"] == "0"
     assert arm_a_env["FREETOKEN_OVERLAP_RESIDENT"] == "0"
     assert arm_a_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "0"
-    # Arm B (Augur) enables Track 1 3-way hybrid + default_v2_d96 predictor
+    # Arm B (Augur) enables Track 1 3-way hybrid + v3_premix_default_w256_d96 predictor
     assert arm_b_env["FREETOKEN_SPEC_HYBRID_3WAY"] == "1"
     assert arm_b_env["FREETOKEN_SPEC_ADMIT_GATE"] == "1"
     assert arm_b_env["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
