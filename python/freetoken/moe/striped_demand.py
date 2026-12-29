@@ -134,6 +134,7 @@ class StripedDemandHooks(DecodeHooks):
     """The striped demand copy without a predictor."""
 
     single_request = False  # no per-request state: every miss reads the host
+    supports_split_copy = True
 
     def __init__(self, num_layers: int, num_experts: int, stripes: int, log_misses: bool = False,
                  position_counters: Path | None = None):

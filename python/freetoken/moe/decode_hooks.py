@@ -21,6 +21,8 @@ class DecodeHooks:
 
     # True: the hooks keep per-request state, so the engine refuses batches of more than one request
     single_request = True
+    # True on hooks that implement begin_copy() -> finish callable (or None for multi-pool fallback)
+    supports_split_copy = False
 
     def reserve(self, engine) -> None:
         """Allocate device memory before the cache is sized; the engine charges the bytes."""

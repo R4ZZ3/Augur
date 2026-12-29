@@ -406,6 +406,12 @@ def resolve_nemochonk_launch(
         multiple_of=64,
     )
     mtp_row_select = _parse_bool_flag("FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), "0")
+    premixer_overlap = _parse_bool_flag(
+        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), "0"
+    )
+    sparse_wdown = _parse_bool_flag(
+        "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), "0"
+    )
 
     # Track 1 Arm-B-only validated overrides (OFF_TRACK1_ENV always zeros these on Arm A)
     auto_split = _parse_bool_flag("FREETOKEN_SPEC_AUTO_SPLIT", src_env.get("FREETOKEN_SPEC_AUTO_SPLIT"), "0")
@@ -450,10 +456,12 @@ def resolve_nemochonk_launch(
         "FREETOKEN_SPEC_MAX_FETCH": "0",
         "FREETOKEN_SPEC_FETCH_FRAC": "0",
         "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
-        # Explicit prefill/MTP knobs (default 0; validated env passthrough applies equally to both arms in A/B).
+        # Explicit prefill/MTP/decode knobs (default 0; validated env passthrough applies equally to both arms in A/B).
         "FREETOKEN_CRELU2_GROUPED_PREFILL": grouped_prefill,
         "FREETOKEN_ML5_PREFILL_TILE": str(prefill_tile),
         "FREETOKEN_MTP_ROW_SELECT": mtp_row_select,
+        "FREETOKEN_ML5_PREMIXER_OVERLAP": premixer_overlap,
+        "FREETOKEN_CPU_MOE_SPARSE_WDOWN": sparse_wdown,
     }
     if pin_budget_gb is not None:
         pin_str = _format_pin_budget(pin_budget_gb)

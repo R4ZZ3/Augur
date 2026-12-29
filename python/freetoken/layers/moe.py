@@ -134,6 +134,22 @@ class MoELayer(BaseOP):
         out = self._resident_gemm(hidden_states, topk_weights, topk_ids)
         return self._maybe_all_reduce(out)
 
+    def begin_decode_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
+    ):
+        """Split-phase decode hook (resident fallback): defers GEMM to ``finish_decode_routed``."""
+        return ("resident", hidden_states, topk_weights, topk_ids)
+
+    def finish_decode_routed(self, handle) -> torch.Tensor:
+        kind, hidden_states, topk_weights, topk_ids = handle
+        assert kind == "resident"
+        return self._maybe_all_reduce(self._resident_gemm(hidden_states, topk_weights, topk_ids))
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -409,6 +425,172 @@ class OffloadMoELayer(MoELayer):
         if not _HYBRID_OVERLAP:
             return gpu_routed + cpu_routed_early
         return executor.decode_sync(pending, add_to=gpu_routed)
+
+    @staticmethod
+    def _hooks_can_split(hooks) -> bool:
+        return hooks is not None and bool(getattr(hooks, "supports_split_copy", False))
+
+    def begin_decode_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        observe_hidden: torch.Tensor | None = None,
+    ):
+        """Kick off asynchronous CPU MoE and/or PCIe demand-copy work early so callers
+        (e.g. Mistral Large 5 pre-mixer shortcut MoE) can overlap independent GPU mixer
+        and shared-expert compute before calling ``finish_decode_routed``.
+
+        Bit-exact with ``_decode_routed``: executes identical ensure/observe/submit/copy
+        and GEMM kernels in identical order, only hoisting async CPU + PCIe launches.
+        """
+        cache = self.offload_cache
+        assert cache is not None
+        if cache.is_cpu_layer(self.layer_id):
+            executor = cache.cpu_executor
+            assert executor is not None, "CPU MoE executor was not initialized"
+            exec_layer_id = self.layer_id + getattr(cache, "cpu_exec_layer_offset", 0)
+            pending = executor.decode_submit(exec_layer_id, hidden_states, topk_weights, topk_ids)
+            return ("cpu", executor, pending, hidden_states, topk_weights, topk_ids)
+
+        hooks = cache.decode_hooks
+        can_split = self._hooks_can_split(hooks)
+        if hooks is not None:
+            hooks.observe(self.layer_id, observe_hidden if observe_hidden is not None else hidden_states, router_logits, topk_ids)
+
+        if cache.decode_target == "hybrid":
+            executor = cache.cpu_executor
+            assert executor is not None, "CPU MoE executor was not initialized"
+            clamp = not self.skips_inactive_slots
+            kernel = self.quant_method.kernel
+            _has_split = hasattr(kernel, "apply_split") or (
+                type(self.quant_method).__name__ == "Fp8BlockMoEMethod"
+                and type(kernel).__name__ == "TritonFp8BlockMoEKernel"
+                and not self.apply_router_weight_on_input
+            )
+            if can_split and _OVERLAP_RESIDENT and _HYBRID_OVERLAP and _has_split:
+                resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+                pending_pf = hooks.prefetch_pending(self.layer_id, topk_ids) if hasattr(hooks, "prefetch_pending") else None
+                if pending_pf is not None:
+                    resident = resident * pending_pf
+                gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+                if getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+                    cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
+                pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
+                finish = hooks.begin_copy(cache, self.layer_id)
+                return ("hybrid_3way", cache, executor, hooks, hidden_states, gpu_w, gpu_slots, resident, pending, finish)
+            gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+            if hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0 and cpu_ids.shape[0] == hooks.rows:
+                cpu_ids = torch.where(hooks._row_idx < hooks.active_rows, cpu_ids, -1)
+            pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
+            finish = hooks.begin_copy(cache, self.layer_id) if (can_split and _HYBRID_OVERLAP) else None
+            return ("hybrid_2way", cache, executor, hooks, hidden_states, gpu_w, gpu_slots, pending, finish)
+
+        # Pure GPU offload (decode_target == "gpu"): start async PCIe copy early only when hooks support split copy.
+        if _OVERLAP_RESIDENT and can_split:
+            resident = (cache.slot_for_id[self.layer_id].index_select(0, topk_ids.reshape(-1)) >= 0).to(torch.int32)
+            pending_pf = hooks.prefetch_pending(self.layer_id, topk_ids) if hasattr(hooks, "prefetch_pending") else None
+            if pending_pf is not None:
+                resident = resident * pending_pf
+            cache.ensure_experts(self.layer_id, topk_ids)
+            finish = hooks.begin_copy(cache, self.layer_id)
+            return ("gpu_overlap", cache, hooks, hidden_states, topk_weights, topk_ids, resident, finish)
+
+        cache.ensure_experts(self.layer_id, topk_ids)
+        finish = hooks.begin_copy(cache, self.layer_id) if can_split else None
+        return ("gpu_sync", cache, hooks, hidden_states, topk_weights, topk_ids, finish)
+
+    def finish_decode_routed(self, handle) -> torch.Tensor:
+        kind = handle[0]
+        if kind == "cpu":
+            _, executor, pending, _h, _w, _ids = handle
+            return self._maybe_all_reduce(executor.decode_sync(pending))
+
+        if kind == "hybrid_3way":
+            _, cache, executor, hooks, hidden_states, gpu_w, gpu_slots, resident, pending, finish = handle
+            if finish is not None:
+                kernel = self.quant_method.kernel
+                if hasattr(kernel, "apply_split"):
+                    from freetoken.moe.legacy_format import canonical_role
+
+                    t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                    view = ExpertView(t, None, cache.alphas_for_slots(self.layer_id))
+                    gpu_out = kernel.apply_split(self, hidden_states, gpu_w, gpu_slots, view, resident, finish)
+                    return self._maybe_all_reduce(executor.decode_sync(pending, add_to=gpu_out))
+                from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale_split
+                from freetoken.layers.quantization.moe.base import limit_or_inf
+                from freetoken.moe.legacy_format import canonical_role
+
+                t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                gpu_out = fused_experts_decode_fp8_blockscale_split(
+                    hidden_states, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                    gpu_w, gpu_slots, resident, finish, self.activation, float(self.alpha), limit_or_inf(self),
+                )
+                return self._maybe_all_reduce(executor.decode_sync(pending, add_to=gpu_out))
+            if not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            gpu_routed = self._expert_gemm(
+                cache, hidden_states, gpu_w, gpu_slots,
+                views=cache.pool_bank_views(self.layer_id), n=None,
+                alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
+            )
+            return self._maybe_all_reduce(executor.decode_sync(pending, add_to=gpu_routed))
+
+        if kind == "hybrid_2way":
+            _, cache, executor, hooks, hidden_states, gpu_w, gpu_slots, pending, finish = handle
+            cpu_routed_early = executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
+            if finish is not None:
+                finish()
+            elif hooks is None or not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            gpu_routed = self._expert_gemm(
+                cache, hidden_states, gpu_w, gpu_slots,
+                views=cache.pool_bank_views(self.layer_id), n=None,
+                alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
+            )
+            if not _HYBRID_OVERLAP:
+                return self._maybe_all_reduce(gpu_routed + cpu_routed_early)
+            return self._maybe_all_reduce(executor.decode_sync(pending, add_to=gpu_routed))
+
+        if kind == "gpu_overlap":
+            _, cache, hooks, hidden_states, topk_weights, topk_ids, resident, finish = handle
+            if finish is not None:
+                kernel = self.quant_method.kernel
+                if hasattr(kernel, "apply_split"):
+                    from freetoken.moe.legacy_format import canonical_role
+
+                    t = {canonical_role(name): v for name, v in zip(cache.bank_schema, cache.pool_bank_views(self.layer_id))}
+                    view = ExpertView(t, None, cache.alphas_for_slots(self.layer_id))
+                    return self._maybe_all_reduce(
+                        kernel.apply_split(self, hidden_states, topk_weights, topk_ids, view, resident, finish)
+                    )
+                finish()
+            elif hooks is None or not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            return self._maybe_all_reduce(
+                self._expert_gemm(
+                    cache, hidden_states, topk_weights, topk_ids,
+                    views=cache.pool_bank_views(self.layer_id), n=None,
+                    alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
+                )
+            )
+
+        if kind == "gpu_sync":
+            _, cache, hooks, hidden_states, topk_weights, topk_ids, finish = handle
+            if finish is not None:
+                finish()
+            elif hooks is None or not hooks.copy_missing(cache, self.layer_id):
+                cache.copy_missing()
+            return self._maybe_all_reduce(
+                self._expert_gemm(
+                    cache, hidden_states, topk_weights, topk_ids,
+                    views=cache.pool_bank_views(self.layer_id), n=None,
+                    alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
+                )
+            )
+
+        raise ValueError(f"Unknown decode_routed handle kind: {kind!r}")
 
     def _prefill_routed(
         self,

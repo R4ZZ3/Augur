@@ -483,7 +483,8 @@ class CpuMoeExecutor:
         return banks, options, (H, I)
 
     def _resolve_mxfp4_crelu2_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
-        """Mistral Large 5 latent clamped-relu^2 MXFP4 schema: [E, I, H//2] uint8 + [E, I, H//32] e8m0 (no gate branch)."""
+        """Mistral Large 5 latent clamped-relu^2 MXFP4 schema: [E, I, H//2] uint8 + [E, I, H//32] e8m0 (no gate branch).
+        Supports both row-major down ([E, H, I//2], [E, H, I//32]) and column-major sparse down ([E, I, H//2], [E, I//32, H])."""
         gup, gus = banks["gate_up"], banks["gate_up_scale"]
         dnp, dns = banks["down"], banks["down_scale"]
         assert gup[rep].dtype == torch.uint8 and dnp[rep].dtype == torch.uint8, (gup[rep].dtype, dnp[rep].dtype)
@@ -491,10 +492,20 @@ class CpuMoeExecutor:
         I = int(gup[rep].shape[1])
         H = int(gup[rep].shape[2] * 2)
         assert H % 32 == 0 and I % 32 == 0, (H, I)
-        assert tuple(dnp[rep].shape[1:]) == (H, I // 2), (dnp[rep].shape, H, I)
         assert tuple(gus[rep].shape[1:]) == (I, H // 32), (gus[rep].shape, I, H)
+        if I != H and tuple(dnp[rep].shape[1:]) == (I, H // 2) and tuple(dns[rep].shape[1:]) == (I // 32, H):
+            if I > 65536:
+                raise ValueError(f"mxfp4_crelu2 down_col_major requires I <= 65536, got I={I}")
+            from freetoken.kernel import _cpu_moe
+            if not getattr(_cpu_moe, "supports_mxfp4_down_col", lambda: False)():
+                raise RuntimeError(
+                    "FREETOKEN_CPU_MOE_SPARSE_WDOWN=1 requires a rebuilt _cpu_moe extension "
+                    "with supports_mxfp4_down_col(); run `python setup.py build_ext --inplace`."
+                )
+            return self._tables(gate_up=gup, down=dnp, gate_up_scale=gus, down_scale=dns), {"down_col_major": 1}, (H, I)
+        assert tuple(dnp[rep].shape[1:]) == (H, I // 2), (dnp[rep].shape, H, I)
         assert tuple(dns[rep].shape[1:]) == (H, I // 32), (dns[rep].shape, H, I)
-        return self._tables(gate_up=gup, down=dnp, gate_up_scale=gus, down_scale=dns), {}, (H, I)
+        return self._tables(gate_up=gup, down=dnp, gate_up_scale=gus, down_scale=dns), {"down_col_major": 0}, (H, I)
 
     def _resolve_mxfp8_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
         """MXFP8 schema: row-major e4m3 + one e8m0 code per 32 elements of a row."""
