@@ -53,6 +53,16 @@ class ReqStats:
     prompt_n: int = 0                    # prompt tokens actually computed
     draft_n: int = 0                     # drafted tokens summed over verify steps
     draft_n_accepted: int = 0            # accepted drafts that were committed, after stop truncation
+    entropy_sum: float = 0.0             # opt-in summed per-step Shannon entropy (nats)
+    entropy_n: int = 0                   # number of entropy samples accumulated
+
+    def add_entropy(self, value: float, count: int = 1) -> None:
+        if count <= 0:
+            return
+        if value != value or value < 0.0 or value == float("inf"):
+            return
+        self.entropy_sum += float(value) * count
+        self.entropy_n += count
 
     def stamp_token(self, now: float) -> None:
         if self.first_token_at is None:
@@ -64,7 +74,7 @@ class ReqStats:
         launched or no token was committed (errors and aborts emit nothing)."""
         if self.first_chunk_at is None or self.first_token_at is None:
             return None
-        return {
+        timings = {
             "queue_ms": (self.first_chunk_at - self.enqueued_at) * 1000.0
             if self.enqueued_at is not None else 0.0,
             "cache_n": self.cache_n,
@@ -76,6 +86,9 @@ class ReqStats:
             "draft_n": self.draft_n,
             "draft_n_accepted": self.draft_n_accepted,
         }
+        if self.entropy_n > 0:
+            timings["mean_entropy"] = self.entropy_sum / self.entropy_n
+        return timings
 
 
 @dataclass(eq=False)

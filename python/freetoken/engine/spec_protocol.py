@@ -22,6 +22,7 @@ class SpecForwardOutput(NamedTuple):
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
     emitted_cpu: torch.Tensor            # [bs] accepted drafts, 0..k
+    entropies_cpu: torch.Tensor | None = None  # optional [bs, k+1] fp32 nats when FREETOKEN_REPORT_ENTROPY=1
 
 
 class SpecRuntime(Protocol):

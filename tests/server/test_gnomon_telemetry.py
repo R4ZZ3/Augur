@@ -1514,3 +1514,58 @@ def test_scheduler_release_session_tp_rank1_only_failure_reports_failed(monkeypa
     assert rep.status == "failed"
     assert rep.evicted is False
     assert rep.error is not None and "TP worker rank" in rep.error
+
+
+def test_etp_v1_header_aliases_cache_priority_and_agent_phase():
+    from starlette.requests import Request
+    from freetoken.server.openai_api import _extract_agent_phase, _extract_cache_priority
+
+    def _req(headers: dict[str, str]) -> Request:
+        return Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]})
+
+    # Matching Augur's own echoed header names accepted as ingress aliases
+    assert _extract_cache_priority(_req({"x-augur-cache-priority": "ephemeral"})) == "ephemeral"
+    assert _extract_agent_phase(_req({"x-augur-agent-phase": "verify"})) == "verify"
+    assert _extract_agent_phase(_req({"x-agent-phase": "edit"})) == "edit"
+
+    # Precedence: x-gnomon-* > x-augur-* > generic
+    assert _extract_cache_priority(_req({"x-gnomon-cache-priority": "pin", "x-augur-cache-priority": "ephemeral"})) == "pin"
+    assert _extract_agent_phase(_req({"x-gnomon-phase": "explore", "x-augur-agent-phase": "verify"})) == "explore"
+
+
+def test_token_entropy_and_reqstats_mean_entropy_flow():
+    import math
+    from freetoken.core import ReqStats
+    from freetoken.engine.sample import token_entropy
+    from freetoken.server.openai_api import _augur_response_headers, _build_augur_telemetry
+
+    # Peaked distribution -> ~0.0 nats; uniform over K=4 -> ~ln(4) nats; -inf masked -> ~ln(2) (no NaN)
+    peaked = torch.tensor([[100.0, -100.0, -100.0, -100.0]])
+    uniform = torch.zeros((1, 4))
+    masked = torch.tensor([[0.0, float("-inf"), 0.0, float("-inf")]])
+    assert float(token_entropy(peaked).item()) < 1e-4
+    assert abs(float(token_entropy(uniform).item()) - math.log(4.0)) < 1e-5
+    masked_h = float(token_entropy(masked).item())
+    assert math.isfinite(masked_h) and abs(masked_h - math.log(2.0)) < 1e-5
+
+    # Default ReqStats omits mean_entropy completely (zero wire change when opt-in env is off)
+    rs_default = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    t_def = rs_default.finish(10)
+    assert t_def is not None and "mean_entropy" not in t_def
+
+    # Populated entropy accumulates weighted mean and ignores non-finite/negative values
+    rs = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    rs.add_entropy(0.2, 2)
+    rs.add_entropy(0.8, 2)
+    rs.add_entropy(float("nan"), 5)
+    rs.add_entropy(-1.0, 5)
+    t_ent = rs.finish(4)
+    assert t_ent is not None and abs(t_ent["mean_entropy"] - 0.5) < 1e-9
+
+    state = SimpleNamespace(
+        config=SimpleNamespace(enable_cache_report=True, enable_timings_report=True, max_running_req=1),
+        stats=SimpleNamespace(kv_used_pct=12.0, moe_slots=4096, waiting_requests=0),
+    )
+    tele = _build_augur_telemetry(state, t_ent, prompt_tokens=100, cached_tokens=50, session_id="s-ent")
+    assert tele["mean_entropy"] == 0.5
+    assert _augur_response_headers({}, tele)["x-augur-mean-entropy"] == "0.5000"

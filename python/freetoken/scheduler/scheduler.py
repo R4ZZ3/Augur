@@ -445,6 +445,9 @@ class Scheduler(SchedulerIOMixin):
                         continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
                     req.stats.stamp_token(now)
+                    ent_cpu = getattr(output, "entropies_cpu", None)
+                    if ent_cpu is not None and i < ent_cpu.numel():
+                        req.stats.add_entropy(float(ent_cpu[i].item()), 1)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
                     if msg.finished or req.sampling_params.timings_per_token:
@@ -527,6 +530,9 @@ class Scheduler(SchedulerIOMixin):
             # post stop-truncation. Never exceeds predicted_n - 1: the request's first
             # committed token came from prefill, outside every verify step.
             req.stats.stamp_token(now)
+            ent_cpu = getattr(output, "entropies_cpu", None)
+            if ent_cpu is not None and n > 0:
+                req.stats.add_entropy(float(ent_cpu[i, :n].mean().item()), n)
             req.stats.draft_n += k
             req.stats.draft_n_accepted += min(n, emitted)
             reply.append(msg)
