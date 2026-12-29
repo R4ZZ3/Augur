@@ -871,6 +871,19 @@ class DecoderLayer(BaseOP):
                 mixer_out = self.attention.forward(normed)
         if inplace_streams:
             del normed
+        shortcut_in: torch.Tensor | None = None
+        if self.ffn_norm is not None and self.ffn_connection is not None and self.routed_expert_norm is not None:
+            # Pre-mixer wide read for the shortcut MoE branch (shortcut_moe_pos1):
+            # read pre-mixer streams BEFORE attention_connection.write updates them.
+            sx = _read_streams(
+                streams.view(-1, self.args.num_residual_streams, self.args.hidden_size),
+                torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
+            )
+            if sx.dtype != streams.dtype:
+                sx = sx.to(streams.dtype)
+            shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
+            if inplace_streams:
+                del sx
         streams = self.attention_connection.write(streams, mixer_out, inplace=inplace_streams)
         if inplace_streams:
             del mixer_out
@@ -880,18 +893,7 @@ class DecoderLayer(BaseOP):
         ffn_in = self.ffn_norm.forward(ffn_x)
         if inplace_streams:
             del ffn_x
-        if self.routed_expert_norm is not None:
-            # separate wide read for the routed branch: own read logits, then
-            # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
-            sx = _read_streams(
-                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size),
-                torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
-            )
-            if sx.dtype != streams_r.dtype:
-                sx = sx.to(streams_r.dtype)
-            shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
-            if inplace_streams:
-                del sx
+        if shortcut_in is not None:
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
             if inplace_streams:
                 del ffn_in, shortcut_in
