@@ -152,7 +152,7 @@ def _extract_cache_priority(request: Request | None) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    for header_name in ("x-gnomon-cache-priority", "x-cache-priority"):
+    for header_name in ("x-gnomon-cache-priority", "x-augur-cache-priority", "x-cache-priority"):
         raw = headers.get(header_name)
         if isinstance(raw, str):
             val = raw.strip().lower()
@@ -167,11 +167,13 @@ def _extract_agent_phase(request: Request | None) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
-    raw = headers.get("x-gnomon-phase")
-    if not raw or not isinstance(raw, str):
-        return None
-    val = raw.strip().lower()
-    return val if val in _VALID_AGENT_PHASES else None
+    for header_name in ("x-gnomon-phase", "x-augur-agent-phase", "x-agent-phase"):
+        raw = headers.get(header_name)
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val in _VALID_AGENT_PHASES:
+                return val
+    return None
 
 
 def _state_moe_slots(state: Any) -> int:

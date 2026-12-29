@@ -151,6 +151,11 @@ class SpecRunner:
             hooks.after_verify(batch, out, emitted)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
+        entropies_cpu: torch.Tensor | None = None
+        if getattr(engine, "_report_entropy", False):
+            from freetoken.engine.sample import token_entropy
+
+            entropies_cpu = token_entropy(logits).view(bs, width).to("cpu", non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
@@ -159,7 +164,7 @@ class SpecRunner:
             timing.mark("verify_end")
             counts = hooks.timing_counts() if hasattr(hooks, "timing_counts") else {}
             timing.write(emitted=emitted[:1].tolist(), **counts)
-        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], entropies_cpu)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)

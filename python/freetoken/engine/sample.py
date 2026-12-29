@@ -69,6 +69,13 @@ def sample_impl(
     return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
 
 
+def token_entropy(logits: torch.Tensor) -> torch.Tensor:
+    """Per-row Shannon entropy in nats (`H = -sum(p * log p) >= 0`)."""
+    log_probs = torch.log_softmax(logits.float(), dim=-1)
+    probs = log_probs.exp()
+    return (-(probs * log_probs).sum(dim=-1)).clamp_min(0.0)
+
+
 @dataclass
 class Sampler:
     device: torch.device

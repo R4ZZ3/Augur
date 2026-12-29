@@ -515,6 +515,7 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    entropies_cpu: torch.Tensor | None = None
 
 
 class Engine:
@@ -681,6 +682,7 @@ class Engine:
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        self._report_entropy = os.environ.get("FREETOKEN_REPORT_ENTROPY", "0") == "1"
 
         # padded rows replay this request, so it carries one token per decode row
         self.dummy_req = Req(
@@ -1656,13 +1658,18 @@ class Engine:
             hooks.after_decode(self._hooks_step, consumed, next_tokens_gpu)
             self._hooks_step += 1
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+        entropies_cpu: torch.Tensor | None = None
+        if self._report_entropy:
+            from freetoken.engine.sample import token_entropy
+
+            entropies_cpu = token_entropy(batch_logits).to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
             self._check_cpu_moe_executors_healthy()
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, entropies_cpu)
 
     def _hooks_before_forward(self, hooks: DecodeHooks, batch: Batch) -> torch.Tensor | None:
         """Track the request and decode step for the hooks; return the consumed token ids.
