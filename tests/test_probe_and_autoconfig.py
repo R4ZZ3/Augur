@@ -1076,6 +1076,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         monkeypatch.setenv(k, v)
 
     bench_ab = _load_bench_ab()
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
     parsed16 = _parse_bench_argv(doc16["bench_argv"])
     assert parsed16.slots == 1152
     base_cmd, common_env, augur_env = bench_ab.build_preset(parsed16, 16376)
@@ -1595,11 +1596,12 @@ def test_multi_pool_short_prefill_overlap_fallback_and_local_pool_sparse_cap(mon
     assert c_bad.learned_evict is sentinel_learned
 
 
-def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
+def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(monkeypatch, capsys):
     import importlib.util
     import json
     from pathlib import Path
     from types import SimpleNamespace
+    import freetoken.moe.nemochonk_config as nc_mod
 
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
     spec = importlib.util.spec_from_file_location("predictor_cli_test", cli_path)
@@ -1619,7 +1621,8 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
     assert merged[merged.index("--moe-cache-size") + 1] == "1216"
 
     # Actual serve-config output across 16, 24, 32 GB for nemochonk-nano-95b has zero duplicate flags
-    # and emits matching per-tier FREETOKEN_MTP_EXPERTS_CPU / slots / max_fetch
+    # and emits matching per-tier FREETOKEN_MTP_EXPERTS_CPU / slots / max_fetch across platforms.
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("Windows Native", True))
     for vram in (16, 24, 32):
         args = SimpleNamespace(
             model="nemochonk-nano-95b",
@@ -1640,17 +1643,42 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
             assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
             assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "2"
             assert "--moe-cache-auto" not in toks
-            if sys.platform == "win32":
-                assert toks[toks.index("--moe-cache-size") + 1] == "1152"
-                assert toks[toks.index("--speculative-token-map") + 1] == "auto"
-            else:
-                assert toks[toks.index("--moe-cache-size") + 1] == "1216"
-                assert "--speculative-token-map" not in toks
+            assert toks[toks.index("--moe-cache-size") + 1] == "1152"
+            assert toks[toks.index("--speculative-token-map") + 1] == "auto"
         else:
             assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
             assert "--moe-cache-auto" in toks
             assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "3"
             assert "--speculative-token-map" not in toks
+
+    # Plain Linux 16 GB keeps opt-in turbo bundle off (1216 slots, no --speculative-token-map).
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("Linux", False))
+    assert cli_mod.cmd_serve_config(
+        SimpleNamespace(model="nemochonk-nano-95b", vram=16, port=8000, collect="", record_dir="", state_dir=".", profile="auto")
+    ) == 0
+    doc_lin16 = json.loads(capsys.readouterr().out)
+    toks_lin16 = doc_lin16["server_flags"].split()
+    assert toks_lin16[toks_lin16.index("--moe-cache-size") + 1] == "1216"
+    assert "--speculative-token-map" not in toks_lin16
+
+    # WSL2 16 GB fails closed (46.13 GiB host-embed pin > WDDM cap) with Plain-LRU fallback,
+    # while WSL2 32 GB succeeds with --embed-weights gpu + --moe-cache-auto.
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("WSL2", True))
+    assert cli_mod.cmd_serve_config(
+        SimpleNamespace(model="nemochonk-nano-95b", vram=16, port=8000, collect="", record_dir="", state_dir=".", profile="auto")
+    ) == 0
+    doc_wsl16 = json.loads(capsys.readouterr().out)
+    assert doc_wsl16["status"] == "insufficient_pin_budget"
+    assert doc_wsl16["server_flags"] is None
+    assert doc_wsl16["fallback_lru_command"] is not None
+    assert cli_mod.cmd_serve_config(
+        SimpleNamespace(model="nemochonk-nano-95b", vram=32, port=8000, collect="", record_dir="", state_dir=".", profile="auto")
+    ) == 0
+    doc_wsl32 = json.loads(capsys.readouterr().out)
+    assert doc_wsl32["status"] == "ok"
+    toks_wsl32 = doc_wsl32["server_flags"].split()
+    assert toks_wsl32[toks_wsl32.index("--embed-weights") + 1] == "gpu"
+    assert "--moe-cache-auto" in toks_wsl32
 
 
 def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, capsys):
@@ -1662,6 +1690,7 @@ def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, cap
     from types import SimpleNamespace
 
     bench_ab = _load_bench_ab()
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
 
     # 1. Explicit Arm A / Arm B argv rules for nemochonk-nano-95b across <512, 512, 768, 1024, 1216, auto
     args16 = SimpleNamespace(
@@ -1757,7 +1786,9 @@ def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, cap
     _, cenv_optout, _ = bench_ab.build_preset(args16, 16376)
     assert "FREETOKEN_BANK_CUDA_ALLOC" not in cenv_optout
 
-    # 3. serve-config aligns Native Windows BANK_CUDA_ALLOC=1 (with "0" opt-out) and omits on Linux
+    # 3. serve-config aligns Native Windows BANK_CUDA_ALLOC=1 (with "0" opt-out) and omits on Linux/WSL2
+    import freetoken.moe.nemochonk_config as nc_mod
+
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
     spec = importlib.util.spec_from_file_location("predictor_cli_plat_test", cli_path)
     assert spec is not None and spec.loader is not None
@@ -1767,7 +1798,7 @@ def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, cap
         model="nemochonk-nano-95b", vram=16, port=8000, collect="", record_dir="", state_dir=".", profile="auto"
     )
     monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("Windows Native", True))
     assert cli_mod.cmd_serve_config(sc_args) == 0
     assert json.loads(capsys.readouterr().out)["env"].get("FREETOKEN_BANK_CUDA_ALLOC") == "1"
 
@@ -1776,8 +1807,15 @@ def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, cap
     assert "FREETOKEN_BANK_CUDA_ALLOC" not in json.loads(capsys.readouterr().out)["env"]
 
     monkeypatch.delenv("FREETOKEN_BANK_CUDA_ALLOC", raising=False)
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("Linux", False))
     assert cli_mod.cmd_serve_config(sc_args) == 0
+    assert "FREETOKEN_BANK_CUDA_ALLOC" not in json.loads(capsys.readouterr().out)["env"]
+
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("WSL2", True))
+    sc_args32 = SimpleNamespace(
+        model="nemochonk-nano-95b", vram=32, port=8000, collect="", record_dir="", state_dir=".", profile="auto"
+    )
+    assert cli_mod.cmd_serve_config(sc_args32) == 0
     assert "FREETOKEN_BANK_CUDA_ALLOC" not in json.loads(capsys.readouterr().out)["env"]
 
 
@@ -1834,6 +1872,7 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
 
     # 2. bench_ab.py uses --max-prefill-length 1536 on 16 GB, 4096 on 32 GB, and honors --max-fetch / --max-prefill-length
     bench_ab = _load_bench_ab()
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
     base_args = dict(
         preset="nemochonk-nano-95b",
         model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
@@ -1908,11 +1947,14 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
     assert "serve-config --model nemochonk-nano-95b --vram 32" in _format_human(doc30_nc)
 
     # 3. serve-config --model nemochonk-nano-95b emits 1536 on 16 GB and 4096 on 24/32 GB
+    import freetoken.moe.nemochonk_config as nc_mod
+
     cli_path = Path(__file__).resolve().parents[1] / "tools" / "predictor_cli.py"
     spec = importlib.util.spec_from_file_location("predictor_cli_5090_test", cli_path)
     assert spec is not None and spec.loader is not None
     cli_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli_mod)
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("Windows Native", True))
     for vram, exp_mpl in ((16, "1536"), (24, "4096"), (32, "4096")):
         rc = cli_mod.cmd_serve_config(
             SimpleNamespace(
@@ -1922,6 +1964,15 @@ def test_5090_autoconfig_prefill_mtp_placement_and_clean_warnings(monkeypatch, c
         assert rc == 0
         toks = json.loads(capsys.readouterr().out)["server_flags"].split()
         assert toks[toks.index("--max-prefill-length") + 1] == exp_mpl
+    monkeypatch.setattr(nc_mod, "detect_host_platform", lambda: ("WSL2", True))
+    assert cli_mod.cmd_serve_config(
+        SimpleNamespace(
+            model="nemochonk-nano-95b", vram=32, port=8000, collect="", record_dir="", state_dir=".", profile="auto"
+        )
+    ) == 0
+    toks_wsl32 = json.loads(capsys.readouterr().out)["server_flags"].split()
+    assert toks_wsl32[toks_wsl32.index("--max-prefill-length") + 1] == "4096"
+    assert toks_wsl32[toks_wsl32.index("--embed-weights") + 1] == "gpu"
 
     # 4. _resolve_mtp_placement with real with_resident_moe(target_cfg) wrapper + target_model.config
     import dataclasses
