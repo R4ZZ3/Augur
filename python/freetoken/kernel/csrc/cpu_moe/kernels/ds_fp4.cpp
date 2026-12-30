@@ -1,3 +1,4 @@
+#include <type_traits>
 #include <vector>
 
 #include "../format.h"
@@ -149,6 +150,72 @@ void dot4_dsfp4_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p
   out4[1] = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
   out4[2] = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
   out4[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+}
+
+// Multi-token AVX-512 dot: decodes each 32-element MXFP4 weight block ONCE and multiplies against
+// M colliding tokens (M in {2, 3, 4}, e.g. R=4 MTP verify). Preserves identical even/odd block
+// accumulator grouping per token -> bit-exact with dot_dsfp4_avx512 / dot4_dsfp4_avx512.
+template <int M>
+CPU_MOE_TARGET("avx512f")
+void dot_dsfp4_multi_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p,
+                            const float* const xe[M], const float* const xo[M], int K,
+                            const float* e2m1, const float* e8m0, bool do_prefetch, float out[M]) {
+  const __m512 lut = _mm512_loadu_ps(e2m1);
+  const __m512i loma = _mm512_set1_epi32(0xF);
+  __m512 a[M], b[M];
+  for (int m = 0; m < M; ++m) {
+    a[m] = _mm512_setzero_ps();
+    b[m] = _mm512_setzero_ps();
+  }
+  const int nb = K / 32;
+  int blk = 0;
+  for (; blk + 2 <= nb; blk += 2) {
+    const size_t off0 = (size_t)blk * 16;
+    if (do_prefetch && (blk & 3) == 0) {
+      _mm_prefetch(reinterpret_cast<const char*>(packed + 4 * row_p + off0), _MM_HINT_T0);
+    }
+    {
+      const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + off0)));
+      const __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
+      const __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
+      const __m512 sc = _mm512_set1_ps(e8m0[scale[blk]]);
+      for (int m = 0; m < M; ++m) {
+        const __m512 vxeb = _mm512_loadu_ps(xe[m] + off0);
+        const __m512 vxob = _mm512_loadu_ps(xo[m] + off0);
+        const __m512 prod = _mm512_fmadd_ps(vlo, vxeb, _mm512_mul_ps(vhi, vxob));
+        a[m] = _mm512_fmadd_ps(prod, sc, a[m]);
+      }
+    }
+    const size_t off1 = off0 + 16;
+    {
+      const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + off1)));
+      const __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
+      const __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
+      const __m512 sc = _mm512_set1_ps(e8m0[scale[blk + 1]]);
+      for (int m = 0; m < M; ++m) {
+        const __m512 vxeb = _mm512_loadu_ps(xe[m] + off1);
+        const __m512 vxob = _mm512_loadu_ps(xo[m] + off1);
+        const __m512 prod = _mm512_fmadd_ps(vlo, vxeb, _mm512_mul_ps(vhi, vxob));
+        b[m] = _mm512_fmadd_ps(prod, sc, b[m]);
+      }
+    }
+  }
+  for (; blk < nb; ++blk) {
+    const size_t off = (size_t)blk * 16;
+    const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + off)));
+    const __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
+    const __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
+    const __m512 sc = _mm512_set1_ps(e8m0[scale[blk]]);
+    for (int m = 0; m < M; ++m) {
+      const __m512 vxeb = _mm512_loadu_ps(xe[m] + off);
+      const __m512 vxob = _mm512_loadu_ps(xo[m] + off);
+      const __m512 prod = _mm512_fmadd_ps(vlo, vxeb, _mm512_mul_ps(vhi, vxob));
+      a[m] = _mm512_fmadd_ps(prod, sc, a[m]);
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    out[m] = _mm512_reduce_add_ps(_mm512_add_ps(a[m], b[m]));
+  }
 }
 
 // Sparse 4-row tiled AVX-512 dot over only nonzero 32-element blocks (exact ReLU^2 zero-block skipping).
@@ -406,9 +473,9 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       if (p.H <= 0 || p.I <= 0 || (p.H & 31) != 0 || (p.I & 31) != 0 || p.I > 65536 || p.I == p.H) {
         throw std::invalid_argument("mxfp4_crelu2 down_col_major requires positive H/I multiples of 32, I <= 65536, and I != H");
       }
-      nz_ch_idx_.resize(routes * (size_t)p.I);
-      nz_ch_val_.resize(routes * (size_t)p.I);
-      nz_ch_cnt_.assign(routes, 0);
+      nz_blk_cnt_.assign(routes * (size_t)nb_i_, 0);
+      nz_blk_idx_.resize(routes * (size_t)p.I);
+      nz_blk_val_.resize(routes * (size_t)p.I);
     } else {
       ge_.resize(routes * (p.I / 2));
       go_.resize(routes * (p.I / 2));
@@ -425,25 +492,12 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     deinterleave_bf16_f32(x, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H);
   }
 
-  bool preps_inter() const override { return true; }
+  // Column-major mode records per-block nonzeros directly inside Pass 1 (gate_up_route / gate_up_multi),
+  // eliminating the separate prep_inter pass and its spin barrier on every MoE layer.
+  bool preps_inter() const override { return !down_col_major_; }
 
   void prep_inter(int64_t r, bf16_t* g) override {
-    if (down_col_major_) {
-      uint16_t* dst_i = nz_ch_idx_.data() + (size_t)r * (size_t)p.I;
-      float* dst_v = nz_ch_val_.data() + (size_t)r * (size_t)p.I;
-      int cnt = 0;
-      const int I = p.I;
-      for (int i = 0; i < I; ++i) {
-        const bf16_t bits = g[i];
-        if ((bits & 0x7FFFu) != 0) {
-          dst_i[cnt] = static_cast<uint16_t>(i);
-          dst_v[cnt] = bf16_to_f32(bits);
-          ++cnt;
-        }
-      }
-      nz_ch_cnt_[(size_t)r] = cnt;
-      return;
-    }
+    if (down_col_major_) return;
     deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
     // Record nonzero 32-element blocks after ReLU^2 so down() skips all-zero blocks bit-exactly.
     uint16_t* dst = nz_idx_.data() + (size_t)r * (size_t)nb_i_;
@@ -455,6 +509,27 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       if ((acc & 0x7FFFu) != 0) dst[cnt++] = static_cast<uint16_t>(b);
     }
     nz_cnt_[(size_t)r] = cnt;
+  }
+
+  inline void record_down_col_block(int64_t r, int i0, int i1, const bf16_t* g) const {
+    const size_t base_r = (size_t)r * (size_t)p.I;
+    const size_t cnt_base = (size_t)r * (size_t)nb_i_;
+    for (int b0 = i0; b0 < i1; b0 += 32) {
+      const int b = b0 >> 5;
+      const int b1 = std::min(i1, b0 + 32);
+      uint8_t* dst_i = nz_blk_idx_.data() + base_r + (size_t)b0;
+      float* dst_v = nz_blk_val_.data() + base_r + (size_t)b0;
+      uint8_t cnt = 0;
+      for (int i = b0; i < b1; ++i) {
+        const bf16_t bits = g[i];
+        if ((bits & 0x7FFFu) != 0) {
+          dst_i[cnt] = static_cast<uint8_t>(i - b0);
+          dst_v[cnt] = bf16_to_f32(bits);
+          ++cnt;
+        }
+      }
+      nz_blk_cnt_[cnt_base + (size_t)b] = cnt;
+    }
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float /*w_in*/,
@@ -493,6 +568,67 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     }
   }
 
+  void gate_up_route(int layer, int e, int tok, int64_t r, int i0, int i1, const bf16_t* x, float w_in,
+                     bf16_t* g) const override {
+    gate_up(layer, e, tok, i0, i1, x, w_in, g);
+    if (down_col_major_) record_down_col_block(r, i0, i1, g);
+  }
+
+  void gate_up_multi(int layer, int e, const int* toks, const int64_t* rs, const float* w_ins,
+                     bf16_t* const* gs, int n, int i0, int i1, const bf16_t* io_x) const override {
+#if CPU_MOE_X86
+    if (use_avx512_ && n >= 2) {
+      const int H = p.H, I = p.I;
+      const uint8_t* gu_packed_l = static_cast<const uint8_t*>(tbl_at(gate_up_, layer));
+      const uint8_t* gu_scale_l = static_cast<const uint8_t*>(tbl_at(gu_scale_, layer));
+      const int Hh = H / 2, Hs = H / 32;
+      const uint8_t* gp = gu_packed_l + (size_t)e * I * Hh;
+      const uint8_t* gsc = gu_scale_l + (size_t)e * I * Hs;
+      const float lim = p.swiglu_limit;
+      auto finish_crelu2 = [lim](float raw) -> bf16_t {
+        float v = bf16_to_f32(f32_to_bf16(raw));
+        if (v < 0.0f) v = 0.0f;
+        else if (lim > 0.0f && v > lim) v = lim;
+        return f32_to_bf16(v * v);
+      };
+      int j = 0;
+      auto run_chunk = [&](auto tag) {
+        constexpr int M = decltype(tag)::value;
+        const float* xes[M];
+        const float* xos[M];
+        for (int m = 0; m < M; ++m) {
+          xes[m] = xe_.data() + (size_t)toks[j + m] * (H / 2);
+          xos[m] = xo_.data() + (size_t)toks[j + m] * (H / 2);
+        }
+        float out[M];
+        for (int i = i0; i < i1; ++i) {
+          dot_dsfp4_multi_avx512<M>(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, (size_t)Hh,
+                                    xes, xos, H, e2m1_lut_, e8m0_lut_, i + 4 < i1, out);
+          for (int m = 0; m < M; ++m) {
+            gs[j + m][i] = finish_crelu2(out[m]);
+          }
+        }
+        if (down_col_major_) {
+          for (int m = 0; m < M; ++m) {
+            record_down_col_block(rs[j + m], i0, i1, gs[j + m]);
+          }
+        }
+        j += M;
+      };
+      while (j + 4 <= n) run_chunk(std::integral_constant<int, 4>{});
+      if (j + 3 == n) run_chunk(std::integral_constant<int, 3>{});
+      else if (j + 2 == n) run_chunk(std::integral_constant<int, 2>{});
+      if (j < n) {
+        gate_up_route(layer, e, toks[j], rs[j], i0, i1, io_x + (size_t)toks[j] * H, w_ins[j], gs[j]);
+      }
+      return;
+    }
+#endif
+    for (int j = 0; j < n; ++j) {
+      gate_up_route(layer, e, toks[j], rs[j], i0, i1, io_x + (size_t)toks[j] * p.H, w_ins[j], gs[j]);
+    }
+  }
+
 #if CPU_MOE_X86
   CPU_MOE_TARGET("avx512f")
   static inline __m512 decode_e8m0_16_avx512(const uint8_t* p) {
@@ -506,34 +642,32 @@ class Mxfp4Crelu2Format final : public MoeFormat {
 
   CPU_MOE_TARGET("avx512f")
   static void down_col_sparse_avx512(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0,
-                                     const uint16_t* nz_i, const float* nz_v, int nzc,
-                                     const float* e2m1, float* out32) {
-    if (nzc == 0) {
-      std::memset(out32, 0, sizeof(float) * 32);
-      return;
-    }
+                                     int nb_i, const uint8_t* blk_cnt, const uint8_t* blk_idx,
+                                     const float* blk_val, const float* e2m1, float* out32) {
     const __m512 lut = _mm512_loadu_ps(e2m1);
     const __m512i loma = _mm512_set1_epi32(0xF);
     const size_t tile_off = (size_t)(h0 / 32) * 16;
     __m512 acc_lo = _mm512_setzero_ps();
     __m512 acc_hi = _mm512_setzero_ps();
-    int k = 0;
-    while (k < nzc) {
-      const int b = nz_i[k] >> 5;
+    for (int b = 0; b < nb_i; ++b) {
+      const int cnt = blk_cnt[b];
+      if (cnt == 0) continue;
+      const size_t b0 = (size_t)b * 32;
+      const uint8_t* bi = blk_idx + b0;
+      const float* bv = blk_val + b0;
       __m512 blk_lo = _mm512_setzero_ps();
       __m512 blk_hi = _mm512_setzero_ps();
-      while (k < nzc && (nz_i[k] >> 5) == b) {
-        if (k + 4 < nzc) {
-          _mm_prefetch(reinterpret_cast<const char*>(dp_e + (size_t)nz_i[k + 4] * Hh + tile_off), _MM_HINT_T0);
+      for (int k = 0; k < cnt; ++k) {
+        if (k + 4 < cnt) {
+          _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
         }
-        const uint8_t* col = dp_e + (size_t)nz_i[k] * Hh + tile_off;
+        const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + tile_off;
         const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col)));
         const __m512 vlo = _mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut);
         const __m512 vhi = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut);
-        const __m512 vv = _mm512_set1_ps(nz_v[k]);
+        const __m512 vv = _mm512_set1_ps(bv[k]);
         blk_lo = _mm512_fmadd_ps(vlo, vv, blk_lo);
         blk_hi = _mm512_fmadd_ps(vhi, vv, blk_hi);
-        ++k;
       }
       const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
       const __m512 sc_lo = decode_e8m0_16_avx512(sc_ptr);
@@ -547,25 +681,27 @@ class Mxfp4Crelu2Format final : public MoeFormat {
 #endif
 
   void down_col_sparse_scalar(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0, int h1,
-                              const uint16_t* nz_i, const float* nz_v, int nzc, float* out_j) const {
+                              int nb_i, const uint8_t* blk_cnt, const uint8_t* blk_idx,
+                              const float* blk_val, float* out_j) const {
     const int nh = h1 - h0;
     std::memset(out_j, 0, sizeof(float) * (size_t)nh);
-    if (nzc == 0) return;
     const size_t tile_off = (size_t)(h0 / 32) * 16;
     float blk[32];
-    int k = 0;
-    while (k < nzc) {
-      const int b = nz_i[k] >> 5;
+    for (int b = 0; b < nb_i; ++b) {
+      const int cnt = blk_cnt[b];
+      if (cnt == 0) continue;
+      const size_t b0 = (size_t)b * 32;
+      const uint8_t* bi = blk_idx + b0;
+      const float* bv = blk_val + b0;
       std::memset(blk, 0, sizeof(float) * (size_t)nh);
-      while (k < nzc && (nz_i[k] >> 5) == b) {
-        const uint8_t* col = dp_e + (size_t)nz_i[k] * Hh + tile_off;
-        const float vv = nz_v[k];
+      for (int k = 0; k < cnt; ++k) {
+        const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + tile_off;
+        const float vv = bv[k];
         for (int t = 0; t < nh; ++t) {
           const uint8_t byte = col[t & 15];
           const uint8_t nib = (t < 16) ? (byte & 0x0Fu) : (byte >> 4);
           blk[t] += e2m1_lut_[nib] * vv;
         }
-        ++k;
       }
       const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
       for (int t = 0; t < nh; ++t) {
@@ -583,17 +719,17 @@ class Mxfp4Crelu2Format final : public MoeFormat {
         const size_t e = (size_t)routes[j].e, r = (size_t)routes[j].r;
         const uint8_t* dp_e = dn_packed_l + e * (size_t)I * Hh;
         const uint8_t* ds_e = dn_scale_l + e * (size_t)Is * H;
-        const uint16_t* nz_i = nz_ch_idx_.data() + r * (size_t)I;
-        const float* nz_v = nz_ch_val_.data() + r * (size_t)I;
-        const int nzc = nz_ch_cnt_[r];
+        const uint8_t* blk_cnt = nz_blk_cnt_.data() + r * (size_t)nb_i_;
+        const uint8_t* blk_idx = nz_blk_idx_.data() + r * (size_t)I;
+        const float* blk_val = nz_blk_val_.data() + r * (size_t)I;
         float* out_j = out + j * kRowBlock;
 #if CPU_MOE_X86
         if (use_avx512_ && (h1 - h0) == 32 && (h0 & 31) == 0) {
-          down_col_sparse_avx512(dp_e, ds_e, H, Hh, h0, nz_i, nz_v, nzc, e2m1_lut_, out_j);
+          down_col_sparse_avx512(dp_e, ds_e, H, Hh, h0, nb_i_, blk_cnt, blk_idx, blk_val, e2m1_lut_, out_j);
           continue;
         }
 #endif
-        down_col_sparse_scalar(dp_e, ds_e, H, Hh, h0, h1, nz_i, nz_v, nzc, out_j);
+        down_col_sparse_scalar(dp_e, ds_e, H, Hh, h0, h1, nb_i_, blk_cnt, blk_idx, blk_val, out_j);
       }
       return;
     }
@@ -649,9 +785,9 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   AlignedVector<float> xe_, xo_, ge_, go_;
   std::vector<uint16_t> nz_idx_;
   std::vector<int> nz_cnt_;
-  std::vector<uint16_t> nz_ch_idx_;
-  AlignedVector<float> nz_ch_val_;
-  std::vector<int> nz_ch_cnt_;
+  mutable std::vector<uint8_t> nz_blk_cnt_;
+  mutable std::vector<uint8_t> nz_blk_idx_;
+  mutable AlignedVector<float> nz_blk_val_;
 };
 
 }  // namespace

@@ -127,6 +127,20 @@ class MoeFormat {
   // w_in scales the gate and up dots: the router weight when it applies on the input, else 1.
   virtual void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* x, float w_in,
                        bf16_t* g) const = 0;
+  // Route-aware Pass 1 (carries intermediate row index r = tok * top_k + k so formats can fuse
+  // per-block nonzero tracking inside Pass 1 without a separate prep_inter barrier).
+  virtual void gate_up_route(int layer, int e, int tok, int64_t /*r*/, int i0, int i1, const bf16_t* x, float w_in,
+                             bf16_t* g) const {
+    gate_up(layer, e, tok, i0, i1, x, w_in, g);
+  }
+  // Multi-token Pass 1: computes rows [i0, i1) of expert e across n colliding routes (e.g. R=4 MTP
+  // verify), allowing formats to decode each weight block once across all n tokens.
+  virtual void gate_up_multi(int layer, int e, const int* toks, const int64_t* rs, const float* w_ins,
+                             bf16_t* const* gs, int n, int i0, int i1, const bf16_t* io_x) const {
+    for (int j = 0; j < n; ++j) {
+      gate_up_route(layer, e, toks[j], rs[j], i0, i1, io_x + (size_t)toks[j] * p.H, w_ins[j], gs[j]);
+    }
+  }
   // Pass 2: out[j * kRowBlock + h - h0] for h in [h0, h1) (at most kRowBlock rows) and each of the n routes, before the router weight.
   // Visiting the routes' rows h together keeps n weight streams in flight, which the down GEMV needs to reach DRAM bandwidth.
   virtual void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const = 0;

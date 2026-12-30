@@ -121,9 +121,11 @@ struct CpuMoeExecutor {
   std::atomic<bool> stop{false};  // spinning workers read it without the lock
   uint64_t cur_gen = 0;
   MoeTask cur_task{};
-  // Separate cache lines: idle workers poll `submitted` while busy workers hit p1_next/p2_next.
+  // Separate cache lines: avoid false sharing between work counters, barriers, and spin waiters.
   alignas(64) std::atomic<uint64_t> submitted{0};
   alignas(64) std::atomic<uint64_t> completed{0};
+  alignas(64) std::atomic<int> parked_workers{0};
+  alignas(64) std::atomic<int> sync_waiters{0};
 
   // Spin-then-park waits. Off unless the Python wrapper finds spare CPUs for the spinners.
   static constexpr auto kSpinWindow = std::chrono::milliseconds(50);
@@ -132,8 +134,8 @@ struct CpuMoeExecutor {
 
   // Work split of the current task.
   alignas(64) std::atomic<int64_t> p1_next{0};
-  std::atomic<int64_t> p2_next{0};
-  std::atomic<int64_t> prt_next{0};  // intermediate-row prep phase (prep_inter)
+  alignas(64) std::atomic<int64_t> p2_next{0};
+  alignas(64) std::atomic<int64_t> prt_next{0};  // intermediate-row prep phase (prep_inter)
   int64_t p1_total = 0, p2_total = 0, prt_total = 0;
   // Hybrid hands the CPU a few routes of a step: only these get work items, since a claim that finds nothing still costs a contended atomic.
   std::vector<int64_t> active_routes;  // intermediate rows tok * top_k + k whose route names an expert
@@ -147,9 +149,9 @@ struct CpuMoeExecutor {
   // Grouping scratch over the experts a step uses; expert_slot is -1 for every expert between steps.
   std::vector<int> expert_slot, slot_expert, slot_count, slot_order, size_at;
   std::vector<int64_t> slot_fill;
-  std::atomic<int> done_count{0};
-  std::atomic<int> bar_count{0};
-  std::atomic<int> bar_sense{0};
+  alignas(64) std::atomic<int> done_count{0};
+  alignas(64) std::atomic<int> bar_count{0};
+  alignas(64) std::atomic<int> bar_sense{0};
 
   // ---- Flag-based GPU<->CPU handshake (replaces the per-layer cudaLaunchHostFunc pair) ----
   // The GPU rings the doorbell with a task word at submit; this coordinator thread busy-polls it, runs the task on the worker pool, and completes it, which the GPU waits on at sync.
@@ -257,7 +259,8 @@ struct CpuMoeExecutor {
   }
 
   // Pass 1 item p = one kRowBlock block of one expert's intermediate rows, for each active route on that expert (one if
-  // ungrouped). The routes run back to back on one worker, so every token after the first reads the block from cache.
+  // ungrouped). Multi-route groups dispatch through gate_up_multi so formats can decode each weight block once across
+  // colliding tokens (e.g. R=4 MTP verify).
   void do_pass1(const MoeTask& t, int64_t p) {
     const int top_k = params.top_k, H = params.H, I = params.I;
     const int64_t ib = p % n_iblk;
@@ -267,11 +270,30 @@ struct CpuMoeExecutor {
     const MoeFormat& f = format_of(t);
     const int64_t* routes = grouped ? expert_routes.data() + expert_start[u] : active_routes.data() + u;
     const int64_t n = grouped ? expert_start[u + 1] - expert_start[u] : 1;
-    for (int64_t j = 0; j < n; ++j) {
-      const int64_t r = routes[j];
+    const int layer = static_cast<int>(t.layer);
+    if (n == 1) {
+      const int64_t r = routes[0];
       const int tok = static_cast<int>(r / top_k);
       const float w_in = apply_on_input ? io_w[r] : 1.0f;
-      f.gate_up(static_cast<int>(t.layer), io_ids[r], tok, i0, i1, io_x + (size_t)tok * H, w_in, g_scratch.data() + (size_t)r * I);
+      f.gate_up_route(layer, io_ids[r], tok, r, i0, i1, io_x + (size_t)tok * H, w_in, g_scratch.data() + (size_t)r * I);
+      return;
+    }
+    constexpr int kMaxChunk = 32;
+    int toks[kMaxChunk];
+    int64_t rs[kMaxChunk];
+    float w_ins[kMaxChunk];
+    bf16_t* gs[kMaxChunk];
+    const int e = io_ids[routes[0]];
+    for (int64_t j0 = 0; j0 < n; j0 += kMaxChunk) {
+      const int m = static_cast<int>(std::min<int64_t>(kMaxChunk, n - j0));
+      for (int k = 0; k < m; ++k) {
+        const int64_t r = routes[j0 + k];
+        toks[k] = static_cast<int>(r / top_k);
+        rs[k] = r;
+        w_ins[k] = apply_on_input ? io_w[r] : 1.0f;
+        gs[k] = g_scratch.data() + (size_t)r * I;
+      }
+      f.gate_up_multi(layer, e, toks, rs, w_ins, gs, m, i0, i1, io_x);
     }
   }
 
@@ -361,20 +383,24 @@ struct CpuMoeExecutor {
       }
       if (gen == my_gen) {
         std::unique_lock<std::mutex> lk(task_mtx);
-        task_cv.wait(lk, [&] { return stop.load() || cur_gen != my_gen; });
-        if (stop.load()) return;
-        gen = cur_gen;
+        parked_workers.fetch_add(1, std::memory_order_seq_cst);
+        task_cv.wait(lk, [&] {
+          return stop.load(std::memory_order_seq_cst) || submitted.load(std::memory_order_seq_cst) != my_gen;
+        });
+        parked_workers.fetch_sub(1, std::memory_order_seq_cst);
+        if (stop.load(std::memory_order_seq_cst)) return;
+        gen = submitted.load(std::memory_order_acquire);
       }
-      // submit() writes cur_task before the release store to `submitted`.
+      // submit() writes cur_task before the seq_cst store to `submitted`.
       my_gen = gen;
       run_task_body(cur_task);
       last_active = wclk::now();
-      if (done_count.fetch_add(1) + 1 == num_threads) {
-        completed.store(my_gen, std::memory_order_release);
-        {
+      if (done_count.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads) {
+        completed.store(my_gen, std::memory_order_seq_cst);
+        if (sync_waiters.load(std::memory_order_seq_cst) > 0) {
           std::lock_guard<std::mutex> lk(sync_mtx);
+          sync_cv.notify_all();
         }
-        sync_cv.notify_all();
       }
     }
   }
@@ -453,13 +479,13 @@ struct CpuMoeExecutor {
     // Prepare the per-token input once, up front.
     // Single-threaded: tiny for decode, and done before the workers are woken below.
     for (const int tok : active_tokens) fmt.prep_input(tok, io_x + (size_t)tok * params.H);
-    {
+    cur_task = t;
+    ++cur_gen;
+    submitted.store(cur_gen, std::memory_order_seq_cst);
+    if (parked_workers.load(std::memory_order_seq_cst) > 0) {
       std::lock_guard<std::mutex> lk(task_mtx);
-      cur_task = t;
-      ++cur_gen;
-      submitted.store(cur_gen, std::memory_order_release);
+      task_cv.notify_all();
     }
-    task_cv.notify_all();
   }
 
   // Only a coordinator on its own core may spin: host-func callbacks and eager calls share cores with the workers.
@@ -476,7 +502,9 @@ struct CpuMoeExecutor {
       if (completed.load(std::memory_order_acquire) >= target) return;
     }
     std::unique_lock<std::mutex> lk(sync_mtx);
-    sync_cv.wait(lk, [&] { return completed.load(std::memory_order_acquire) >= target; });
+    sync_waiters.fetch_add(1, std::memory_order_seq_cst);
+    sync_cv.wait(lk, [&] { return completed.load(std::memory_order_seq_cst) >= target; });
+    sync_waiters.fetch_sub(1, std::memory_order_seq_cst);
   }
 
   void submit_with_cuda_stream(uintptr_t stream, int layer_id, int num_tokens) {
