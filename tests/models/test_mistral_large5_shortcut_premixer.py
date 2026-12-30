@@ -281,6 +281,45 @@ def test_mtp_draft_premixer_overlap_order_and_bit_exact(monkeypatch):
     assert events == ["begin_routed", "attn", "shared", "finish_routed"]
     assert torch.equal(out_overlap, out_serial)
 
+    # Also verify output_rows (FREETOKEN_MTP_ROW_SELECT=1) stacks with _premixer_overlap bit-exactly:
+    # attention still sees all 4 rows, while routed/shared MoE run only on the selected 1 row.
+    seen_shapes: dict[str, int] = {}
+    orig_attn_fwd = layer.attention.forward
+    orig_begin = layer._begin_moe_routed
+
+    def _rec_attn(normed):
+        seen_shapes["attn_rows"] = int(normed.shape[0])
+        return orig_attn_fwd(normed)
+
+    def _rec_begin(shortcut_in):
+        seen_shapes["routed_rows"] = int(shortcut_in.shape[0])
+        return orig_begin(shortcut_in)
+
+    layer.attention = SimpleNamespace(forward=_rec_attn)
+    layer._begin_moe_routed = _rec_begin
+    sel = torch.tensor([2], dtype=torch.int64)
+
+    layer._premixer_overlap = False
+    events.clear()
+    out_sel_serial = draft.forward_hidden(embeds, prev_h, output_rows=sel)
+    assert events == ["attn", "shared"]
+
+    layer._premixer_overlap = True
+    events.clear()
+    seen_shapes.clear()
+    out_sel_overlap = draft.forward_hidden(embeds, prev_h, output_rows=sel)
+    assert events == ["begin_routed", "attn", "shared", "finish_routed"]
+    assert seen_shapes == {"routed_rows": 1, "attn_rows": 4}
+    assert torch.equal(out_sel_overlap, out_sel_serial)
+
+    # Empty output_rows must still run attention on all rows and return empty [0, hidden].
+    events.clear()
+    seen_shapes.clear()
+    out_empty = draft.forward_hidden(embeds, prev_h, output_rows=torch.empty((0,), dtype=torch.int64))
+    assert events == ["attn"]
+    assert seen_shapes == {"attn_rows": 4}
+    assert out_empty.shape == (0, hidden)
+
 
 def test_offload_moe_begin_finish_hook_compatibility(monkeypatch):
     """Verify begin_decode_routed/finish_decode_routed handles sync-only, wrapped, None/multi-pool, and true split hooks."""
@@ -497,3 +536,39 @@ def test_mistral_large5_speculative_token_map_keep_rows(tmp_path, monkeypatch):
     drafted_with_prob, _ = proposer._draft_token_and_prob(x)
     assert drafted.tolist() == [74, 182]
     assert drafted_with_prob.tolist() == [74, 182]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton fused_recurrent GDP verify test")
+def test_gdp_verify_store_final_state_false_bit_exact_and_no_mutation():
+    """Verify store_final_state=False skips dead state writes bit-exactly without mutating initial_state."""
+    from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
+
+    dev = torch.device("cuda")
+    torch.manual_seed(123)
+    T, hk, hv, dk, dv = 12, 16, 32, 128, 128
+    q = torch.randn((1, T, hk, dk), dtype=torch.bfloat16, device=dev) * 0.2
+    k = torch.randn((1, T, hk, dk), dtype=torch.bfloat16, device=dev) * 0.2
+    v = torch.randn((1, T, hv, dv), dtype=torch.bfloat16, device=dev) * 0.2
+    g = -torch.rand((1, T, hv), dtype=torch.float32, device=dev) * 0.5
+    beta = torch.rand((1, T, hv), dtype=torch.float32, device=dev)
+    h0 = torch.randn((2, hv, dv, dk), dtype=torch.float32, device=dev) * 0.1
+    h0_ref = h0.clone()
+    cu = torch.tensor([0, T], dtype=torch.int64, device=dev)
+    ssm_idx = torch.tensor([[1]], dtype=torch.int64, device=dev)
+
+    o_ref, ht_ref = fused_recurrent_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta, scale=dk**-0.5,
+        initial_state=h0, inplace_final_state=False, cu_seqlens=cu,
+        ssm_state_indices=ssm_idx, use_qk_l2norm_in_kernel=True, store_final_state=True,
+    )
+    assert ht_ref is not None
+    assert torch.equal(h0, h0_ref)
+
+    o_fast, ht_fast = fused_recurrent_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta, scale=dk**-0.5,
+        initial_state=h0, inplace_final_state=False, cu_seqlens=cu,
+        ssm_state_indices=ssm_idx, use_qk_l2norm_in_kernel=True, store_final_state=False,
+    )
+    assert ht_fast is None
+    assert torch.equal(h0, h0_ref)
+    assert torch.equal(o_fast, o_ref)

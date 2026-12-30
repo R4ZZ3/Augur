@@ -269,10 +269,20 @@ class MistralLarge5MTPDraft(BaseOP):
         from freetoken.core import get_global_ctx
         from .model import _crelu2
 
-        if getattr(layer, "_premixer_overlap", False) and output_rows is None and not get_global_ctx().batch.is_prefill:
-            shortcut_in = layer.shortcut_moe_pre_norm.forward(x)
-            pending_routed = layer._begin_moe_routed(shortcut_in)
-            s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+        if getattr(layer, "_premixer_overlap", False) and not get_global_ctx().batch.is_prefill:
+            if output_rows is None:
+                shortcut_in = layer.shortcut_moe_pre_norm.forward(x)
+                pending_routed = layer._begin_moe_routed(shortcut_in)
+                s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+            else:
+                if output_rows.numel() == 0:
+                    s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+                    return s.new_empty((0, s.shape[-1]))
+                x_sel = x.index_select(0, output_rows)
+                shortcut_in = layer.shortcut_moe_pre_norm.forward(x_sel)
+                pending_routed = layer._begin_moe_routed(shortcut_in)
+                s = x + layer.attention.forward(layer.attention_norm.forward(x))  # type: ignore[call-arg]
+                s = s.index_select(0, output_rows)
             ffn_in = layer.ffn_norm.forward(s)
             assert layer.shared_experts is not None
             shared = _crelu2(

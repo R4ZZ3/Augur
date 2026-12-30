@@ -41,6 +41,23 @@ def _e2m1_lut(device_index: int) -> torch.Tensor:
 
 
 @triton.jit
+def _e2m1_to_f32_reg(nib):
+    """Bit-exact register E2M1 nibble [0..15] -> FP32 (matches _E2M1_VALUES for all 16 codes, zero LUT loads)."""
+    sign = (nib & 0x8) << 28
+    e = (nib >> 1) & 0x3
+    m = nib & 0x1
+    mag = tl.where(e == 0, m * 0x3F000000, ((126 + e) << 23) + (m << 22))
+    return (sign | mag).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _e8m0_to_f32_reg(code):
+    """Bit-exact register E8M0 uint8 [0..255] -> FP32 2^(code - 127) (exact for all 256 codes, zero SFU exp2)."""
+    bits = tl.where(code == 0, 0x00400000, code << 23)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _decode_dsfp4_moe_kernel(
     a_ptr,             # [M, K] activations (compute dtype)
     packed_ptr,        # [S, N, K // 2] uint8
@@ -48,7 +65,6 @@ def _decode_dsfp4_moe_kernel(
     c_ptr,             # [M, TOP_K, N] output (compute dtype)
     topk_weights_ptr,  # [M, TOP_K] fp32
     topk_ids_ptr,      # [M, TOP_K] int32 -> cache slot
-    lut_ptr,           # [16] fp32
     total_routes,
     N,
     K,
@@ -99,15 +115,13 @@ def _decode_dsfp4_moe_kernel(
         byte_idx = kb_start * BLOCK_SIZE_KB + offs_kb
         p_ptrs = packed_slot + offs_n[:, None] * stride_pn + byte_idx[None, :] * stride_pkb
         bytes_ = tl.load(p_ptrs, mask=n_mask[:, None], other=0).to(tl.int32)
-        b_lo = tl.load(lut_ptr + (bytes_ & 0xF))
-        b_hi = tl.load(lut_ptr + ((bytes_ >> 4) & 0xF))
+        b_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
+        b_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
 
-        # One exp2 per (n, 16-byte scale block) instead of per element (the scale is
-        # constant over each 16-byte run): ~16x fewer SFU ops -> ~1.6x throughput.
         sblk = kb_start * NB + offs_nb
         codes = tl.load(scale_slot + offs_n[:, None] * stride_sn + sblk[None, :] * stride_sblk,
-                        mask=n_mask[:, None], other=0).to(tl.float32)
-        sc = tl.exp2(codes - 127.0)                                          # [BLOCK_N, NB]
+                        mask=n_mask[:, None], other=0).to(tl.int32)
+        sc = _e8m0_to_f32_reg(codes)                                         # [BLOCK_N, NB]
         b_lo = tl.reshape(b_lo, (BLOCK_SIZE_N, NB, 16)) * sc[:, :, None]
         b_hi = tl.reshape(b_hi, (BLOCK_SIZE_N, NB, 16)) * sc[:, :, None]
         b_lo = tl.reshape(b_lo, (BLOCK_SIZE_N, BLOCK_SIZE_KB))

@@ -504,6 +504,7 @@ class GatedDeltaProduct(BaseOP):
                 cu_seqlens=fla.cu_seqlens.to(torch.int64) * nh,
                 ssm_state_indices=ssm_idx,
                 use_qk_l2norm_in_kernel=True,
+                store_final_state=not verify,
             )[0].reshape(total, nh, hv, dv)[:, -1]
 
         core = core.reshape(total, hv * dv)

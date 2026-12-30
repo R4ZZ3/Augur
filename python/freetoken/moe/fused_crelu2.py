@@ -14,7 +14,11 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.dsv4.fused_moe import _e2m1_lut, _fp4_bf16_bits
+from freetoken.kernel.triton.dsv4.fused_moe import (
+    _e2m1_to_f32_reg,
+    _e8m0_to_f32_reg,
+    _fp4_bf16_bits,
+)
 from freetoken.moe.fused import moe_align_block_size
 from freetoken.moe.fused_ds_fp4 import _GROUPED_MIN_ROUTES, _compute_type, _grouped_decode, _grouped_prefill
 
@@ -150,7 +154,6 @@ def _decode_crelu2_down_col_kernel(
     c_ptr,             # [M, TOP_K, H] output
     topk_weights_ptr,  # [M, TOP_K] fp32
     topk_ids_ptr,      # [M, TOP_K] int32 -> cache slot (-1 = inactive)
-    lut_ptr,           # [16] fp32
     total_routes,
     H,
     I,
@@ -198,13 +201,13 @@ def _decode_crelu2_down_col_kernel(
         a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
         p_ptrs = packed_slot + (b * 32 + offs_32[:, None]) * stride_pi + byte_cols[None, :] * stride_phb
         bytes_ = tl.load(p_ptrs).to(tl.int32)
-        w_lo = tl.load(lut_ptr + (bytes_ & 0xF))
-        w_hi = tl.load(lut_ptr + ((bytes_ >> 4) & 0xF))
+        w_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
+        w_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
         blk_lo = tl.sum(w_lo * a_blk[:, None], axis=0)
         blk_hi = tl.sum(w_hi * a_blk[:, None], axis=0)
         sc_base = scale_slot + b * stride_sb
-        sc_lo = tl.exp2(tl.load(sc_base + h_lo * stride_sh).to(tl.float32) - 127.0)
-        sc_hi = tl.exp2(tl.load(sc_base + h_hi * stride_sh).to(tl.float32) - 127.0)
+        sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
+        sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
         acc_lo += blk_lo * sc_lo
         acc_hi += blk_hi * sc_hi
 
@@ -226,14 +229,13 @@ def _grouped_decode_down_col(
     I = int(down_col.shape[1])
     H = int(down_col.shape[2]) * 2
     assert H % 32 == 0 and I % 32 == 0, (H, I)
-    tiles_per_cta = 2 if (H % 64 == 0) else 1
+    tiles_per_cta = 4 if (H % 128 == 0) else (2 if (H % 64 == 0) else 1)
     total_routes = T * top_k
     out = torch.empty((T, top_k, H), dtype=a.dtype, device=a.device)
     scale_u8 = down_scale_col.view(torch.uint8)
     grid = (total_routes, H // (tiles_per_cta * 32))
     _decode_crelu2_down_col_kernel[grid](
         a, down_col, scale_u8, out, topk_weights, slots,
-        _e2m1_lut(a.device.index),
         total_routes, H, I,
         a.stride(0), a.stride(1),
         down_col.stride(0), down_col.stride(1), down_col.stride(2),
@@ -244,7 +246,7 @@ def _grouped_decode_down_col(
         TOP_K=top_k,
         TILES_PER_CTA=tiles_per_cta,
         compute_type=_compute_type(a.dtype),
-        num_warps=4,
+        num_warps=2 if tiles_per_cta == 4 else 4,
     )
     return out
 
