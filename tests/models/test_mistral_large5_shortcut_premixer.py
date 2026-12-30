@@ -446,3 +446,54 @@ def test_windows_leave_background_priority_safe(monkeypatch):
     monkeypatch.setenv("FREETOKEN_WIN_DISABLE_ECOQOS", "1")
     res_eco = _leave_background_priority_windows()
     assert isinstance(res_eco, bool)
+
+
+def test_mistral_large5_speculative_token_map_keep_rows(tmp_path, monkeypatch):
+    """Verify --speculative-token-map slicing and MTPProposer._draft_token remapping on a synthetic 512x64 head."""
+    import numpy as np
+    from freetoken.distributed import info as dist_info
+    from freetoken.layers.embedding import ParallelLMHead
+    from freetoken.spec.mtp.proposer import MTPProposer, read_token_map
+
+    monkeypatch.setattr(dist_info, "_TP_INFO", dist_info.DistributedInfo(0, 1))
+    vocab_size, dim = 512, 64
+    keep_ids = np.arange(0, 256, 2, dtype="<i4")  # 128 distinct even token IDs (non-identity mapping)
+    map_path = tmp_path / "draft_vocab_128.bin"
+    map_path.write_bytes(keep_ids.tobytes())
+
+    loaded_ids = read_token_map(str(map_path), vocab_size)
+    assert loaded_ids.tolist() == keep_ids.tolist()
+
+    head = ParallelLMHead(num_embeddings=vocab_size, embedding_dim=dim, tie_word_embeddings=False, quant_config=None)
+    torch.manual_seed(17)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn(vocab_size, dim, dtype=torch.bfloat16) * 0.1)
+        # Force known non-identity winners in the kept subset:
+        # sub_idx=37 -> full token ID 74, sub_idx=91 -> full token ID 182.
+        w_row0 = torch.randn(dim, dtype=torch.bfloat16)
+        w_row1 = torch.randn(dim, dtype=torch.bfloat16)
+        head.weight[74].copy_(w_row0 * 8.0)
+        head.weight[182].copy_(w_row1 * 8.0)
+
+    fake_model = SimpleNamespace(lm_head=head)
+    fake_cfg = SimpleNamespace(speculative_token_map=str(map_path), model_config=SimpleNamespace(quant=None))
+    MTPProposer.prepare_target(fake_cfg, fake_model)
+    assert head.kept_rows is not None
+    kept_head, hot_ids = head.kept_rows
+    assert hot_ids.tolist() == keep_ids.tolist()
+
+    x = torch.stack([w_row0, w_row1], dim=0)
+    full_logits = head.logits(x)
+    sub_logits = kept_head.logits(x)
+    assert torch.equal(sub_logits, full_logits[:, hot_ids])
+    assert sub_logits.argmax(dim=-1).tolist() == [37, 91]
+
+    # Exercise MTPProposer._draft_token and _draft_token_and_prob directly to catch any dropped hot_ids remap.
+    proposer = object.__new__(MTPProposer)
+    proposer.lm_head = kept_head
+    proposer.hot_ids = hot_ids
+    proposer.draft = SimpleNamespace(head_input=lambda h: h)
+    drafted = proposer._draft_token(x)
+    drafted_with_prob, _ = proposer._draft_token_and_prob(x)
+    assert drafted.tolist() == [74, 182]
+    assert drafted_with_prob.tolist() == [74, 182]
