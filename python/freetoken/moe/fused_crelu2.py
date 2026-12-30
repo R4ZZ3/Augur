@@ -219,6 +219,103 @@ def _decode_crelu2_down_col_kernel(
     tl.store(c_base + h_hi * stride_ch, acc_hi.to(compute_type), mask=route_id < total_routes)
 
 
+@triton.jit
+def _decode_crelu2_down_col_splitk_kernel(
+    a_ptr,             # [M * TOP_K, I] activated route inputs
+    packed_ptr,        # [S, I, H // 2] uint8 (tile-16 split)
+    scale_ptr,         # [S, I // 32, H] uint8 (e8m0 codes)
+    partial_ptr,       # [M * TOP_K, SPLIT_K, H] fp32 partial sums
+    topk_weights_ptr,  # [M, TOP_K] fp32
+    topk_ids_ptr,      # [M, TOP_K] int32 -> cache slot (-1 = inactive)
+    total_routes,
+    H,
+    I,
+    stride_am, stride_ak,
+    stride_pe, stride_pi, stride_phb,
+    stride_se, stride_sb, stride_sh,
+    stride_pm, stride_pk, stride_ph,
+    stride_tw_m, stride_tw_k,
+    stride_tid_m, stride_tid_k,
+    TOP_K: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    route_id = tl.program_id(0)
+    cta_h = tl.program_id(1)
+    sk = tl.program_id(2)
+    token_id = route_id // TOP_K
+    route_k = route_id - token_id * TOP_K
+
+    B_BYTES: tl.constexpr = TILES_PER_CTA * 16
+    offs_b = tl.arange(0, B_BYTES)
+    tile_id = offs_b // 16
+    lane_16 = offs_b - tile_id * 16
+    h_base = cta_h * (TILES_PER_CTA * 32)
+    h_lo = h_base + tile_id * 32 + lane_16
+    h_hi = h_base + tile_id * 32 + 16 + lane_16
+
+    slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    p_out = partial_ptr + route_id * stride_pm + sk * stride_pk
+    if slot < 0:
+        z = tl.zeros((B_BYTES,), dtype=tl.float32)
+        tl.store(p_out + h_lo * stride_ph, z, mask=route_id < total_routes)
+        tl.store(p_out + h_hi * stride_ph, z, mask=route_id < total_routes)
+        return
+
+    nb = I // 32
+    b_per_sk = tl.cdiv(nb, SPLIT_K)
+    b_start = tl.minimum(nb, sk * b_per_sk)
+    b_end = tl.minimum(nb, b_start + b_per_sk)
+
+    a_base = a_ptr + route_id * stride_am
+    packed_slot = packed_ptr + slot * stride_pe
+    scale_slot = scale_ptr + slot * stride_se
+    offs_32 = tl.arange(0, 32)
+    byte_cols = cta_h * B_BYTES + offs_b
+    p_col_base = packed_slot + byte_cols[None, :] * stride_phb
+
+    acc_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+    acc_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+    for b in range(b_start, b_end):
+        a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
+        bytes_ = tl.load(p_col_base + (b * 32 + offs_32[:, None]) * stride_pi).to(tl.int32)
+        w_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
+        w_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
+        blk_lo = tl.sum(w_lo * a_blk[:, None], axis=0)
+        blk_hi = tl.sum(w_hi * a_blk[:, None], axis=0)
+        sc_base = scale_slot + b * stride_sb
+        sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
+        sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
+        acc_lo += blk_lo * sc_lo
+        acc_hi += blk_hi * sc_hi
+
+    weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
+    tl.store(p_out + h_lo * stride_ph, acc_lo * weight, mask=route_id < total_routes)
+    tl.store(p_out + h_hi * stride_ph, acc_hi * weight, mask=route_id < total_routes)
+
+
+@triton.jit
+def _reduce_down_col_splitk_kernel(
+    partial_ptr,  # [total_routes, SPLIT_K, H] fp32
+    out_ptr,      # [total_routes, H] compute_type
+    H,
+    stride_pm, stride_pk, stride_ph,
+    stride_om, stride_oh,
+    SPLIT_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    compute_type: tl.constexpr,
+):
+    route_id = tl.program_id(0)
+    cta_h = tl.program_id(1)
+    h_offs = cta_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = h_offs < H
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    base = partial_ptr + route_id * stride_pm + h_offs * stride_ph
+    for sk in tl.static_range(0, SPLIT_K):
+        acc += tl.load(base + sk * stride_pk, mask=mask, other=0.0)
+    tl.store(out_ptr + route_id * stride_om + h_offs * stride_oh, acc.to(compute_type), mask=mask)
+
+
 def _grouped_decode_down_col(
     a: torch.Tensor,             # [T * top_k, I]
     down_col: torch.Tensor,      # [S, I, H // 2] uint8
@@ -234,6 +331,41 @@ def _grouped_decode_down_col(
     total_routes = T * top_k
     out = torch.empty((T, top_k, H), dtype=a.dtype, device=a.device)
     scale_u8 = down_scale_col.view(torch.uint8)
+    nb = I // 32
+    # Decode/verify (small total_routes, e.g. 10-40) under-occupies wide GPUs without split-K
+    # (for NemoChonk H=768, I=4096: grid=(40, 6)=240 CTAs at T=4 and (10, 6)=60 CTAs at T=1).
+    # Splitting K=8 raises occupancy to 1,920 / 480 CTAs (~960 KiB fp32 partials at 40 routes,
+    # 1.63x-2.26x faster on RTX 4080 microbenches) while larger prefill GEMV fallbacks stay single-pass.
+    split_k = 8 if (total_routes <= 128 and nb >= 16) else (4 if (total_routes <= 128 and nb >= 8) else 1)
+    if split_k > 1:
+        partial = torch.empty((total_routes, split_k, H), dtype=torch.float32, device=a.device)
+        grid = (total_routes, H // (tiles_per_cta * 32), split_k)
+        _decode_crelu2_down_col_splitk_kernel[grid](
+            a, down_col, scale_u8, partial, topk_weights, slots,
+            total_routes, H, I,
+            a.stride(0), a.stride(1),
+            down_col.stride(0), down_col.stride(1), down_col.stride(2),
+            scale_u8.stride(0), scale_u8.stride(1), scale_u8.stride(2),
+            partial.stride(0), partial.stride(1), partial.stride(2),
+            topk_weights.stride(0), topk_weights.stride(1),
+            slots.stride(0), slots.stride(1),
+            TOP_K=top_k,
+            TILES_PER_CTA=tiles_per_cta,
+            SPLIT_K=split_k,
+            num_warps=2 if tiles_per_cta == 4 else 4,
+        )
+        out_flat = out.view(total_routes, H)
+        rgrid = (total_routes, triton.cdiv(H, 128))
+        _reduce_down_col_splitk_kernel[rgrid](
+            partial, out_flat, H,
+            partial.stride(0), partial.stride(1), partial.stride(2),
+            out_flat.stride(0), out_flat.stride(1),
+            SPLIT_K=split_k,
+            BLOCK_H=128,
+            compute_type=_compute_type(a.dtype),
+            num_warps=4,
+        )
+        return out
     grid = (total_routes, H // (tiles_per_cta * 32))
     _decode_crelu2_down_col_kernel[grid](
         a, down_col, scale_u8, out, topk_weights, slots,

@@ -618,3 +618,103 @@ def test_mxfp4_crelu2_trusted_prefill_skips_host_item_sync(monkeypatch):
     monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", "0")
     with pytest.raises(AssertionError, match="Unexpected GPU->CPU .item"):
         kern.apply(layer, x, w, ids, view_with_slots, is_prefill=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("h,inter", [(32, 544), (64, 288), (128, 768), (512, 3072)])
+def test_gpu_triton_down_col_splitk_odd_nb_and_inactive_slots(h, inter):
+    """Verify split-K down_col decode across non-multiple-of-split_k block counts, all tile widths, and -1 inactive slots."""
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.fused_crelu2 import (
+        _compute_type,
+        _decode_crelu2_down_col_kernel,
+        _grouped_decode_down_col,
+    )
+    from freetoken.moe.fused_ds_fp4 import _grouped_decode
+
+    num_experts, top_k, bs = 8, 4, 3
+    _, _, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=101 + h)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    dev = torch.device("cuda")
+    torch.manual_seed(107 + h)
+    a = (torch.randn(bs * top_k, inter, device=dev) * 0.25).clamp(0.0, 7.0).square().to(torch.bfloat16)
+    slots = torch.randint(0, num_experts, (bs, top_k), dtype=torch.int32, device=dev)
+    slots[0, 0] = -1
+    slots[-1, :] = -1
+    tw = torch.full((bs, top_k), 0.2, dtype=torch.float32, device=dev)
+
+    dnc_g, dnsc_g = dn_col.to(dev), dns_col.to(dev)
+    y_col = _grouped_decode_down_col(a, dnc_g, dnsc_g, slots, tw)
+    assert torch.all(y_col[0, 0] == 0)
+    assert torch.all(y_col[-1] == 0)
+
+    # Compare against single-pass down_col kernel for all shapes (including odd nb=9, 17),
+    # and also against row-major _grouped_decode whenever inter % 256 == 0.
+    tiles_per_cta = 4 if (h % 128 == 0) else (2 if (h % 64 == 0) else 1)
+    y_single = torch.empty((bs, top_k, h), dtype=a.dtype, device=dev)
+    _decode_crelu2_down_col_kernel[(bs * top_k, h // (tiles_per_cta * 32))](
+        a, dnc_g, dnsc_g, y_single, tw, slots,
+        bs * top_k, h, inter,
+        a.stride(0), a.stride(1),
+        dnc_g.stride(0), dnc_g.stride(1), dnc_g.stride(2),
+        dnsc_g.stride(0), dnsc_g.stride(1), dnsc_g.stride(2),
+        y_single.stride(0), y_single.stride(1), y_single.stride(2),
+        tw.stride(0), tw.stride(1),
+        slots.stride(0), slots.stride(1),
+        TOP_K=top_k, TILES_PER_CTA=tiles_per_cta, compute_type=_compute_type(a.dtype),
+        num_warps=2 if tiles_per_cta == 4 else 4,
+    )
+    rel_single = (y_single.float() - y_col.float()).abs().mean().item() / max(1e-6, y_single.float().abs().mean().item())
+    assert rel_single < 1e-3, f"h={h} inter={inter} rel_single={rel_single}"
+    if inter % 256 == 0:
+        y_ref = _grouped_decode(a, dn.to(dev), dns.to(dev), slots, tw, a_row_is_route=True, mul_routed_weight=True)
+        rel_err = (y_ref.float() - y_col.float()).abs().mean().item() / max(1e-6, y_ref.float().abs().mean().item())
+        assert rel_err < 1e-3, f"h={h} inter={inter} rel_err={rel_err}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("bs", [1, 4])
+def test_gpu_triton_down_col_splitk_production_768x4096_graph_replay(bs):
+    """Verify exact NemoChonk production shape (H=768, I=4096, k=10) under CUDA-graph capture/replay with 50% inactive slots."""
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.fused_crelu2 import _grouped_decode_down_col
+    from freetoken.moe.fused_ds_fp4 import _grouped_decode
+
+    h, inter, num_experts, top_k = 768, 4096, 16, 10
+    _, _, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=211 + bs)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    dev = torch.device("cuda")
+    dnc_g, dnsc_g = dn_col.to(dev), dns_col.to(dev)
+    torch.manual_seed(223 + bs)
+    a = (torch.randn(bs * top_k, inter, device=dev) * 0.25).clamp(0.0, 7.0).square().to(torch.bfloat16)
+    slots = torch.stack([torch.randperm(num_experts, device=dev)[:top_k] for _ in range(bs)]).to(torch.int32)
+    drop = torch.rand_like(slots.float()) < 0.5
+    drop[0, 0] = True
+    drop[0, 1] = False
+    slots = torch.where(drop, torch.full_like(slots, -1), slots)
+    tw = torch.full((bs, top_k), 0.1, dtype=torch.float32, device=dev)
+
+    y_ref = _grouped_decode(a, dn.to(dev), dns.to(dev), slots, tw, a_row_is_route=True, mul_routed_weight=True)
+    y_eager = _grouped_decode_down_col(a, dnc_g, dnsc_g, slots, tw)
+    assert torch.all(y_eager[slots < 0] == 0)
+    rel_err = (y_ref.float() - y_eager.float()).abs().mean().item() / max(1e-6, y_ref.float().abs().mean().item())
+    assert rel_err < 1e-3, f"bs={bs} rel_err={rel_err}"
+
+    # Capture + replay inside a CUDA graph (replay output must equal eager bit-for-bit)
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
+        _ = _grouped_decode_down_col(a, dnc_g, dnsc_g, slots, tw)
+    torch.cuda.current_stream().wait_stream(s_cap)
+    g_cap = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_cap, stream=s_cap):
+        y_graph = _grouped_decode_down_col(a, dnc_g, dnsc_g, slots, tw)
+    g_cap.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(y_graph, y_eager)
