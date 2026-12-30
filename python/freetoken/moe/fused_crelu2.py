@@ -35,6 +35,7 @@ def _prefill_crelu2_down_col_kernel(
     num_tokens_post_padded_ptr,
     H: tl.constexpr,
     I: tl.constexpr,
+    num_experts,
     EM,
     num_valid_tokens,
     stride_am, stride_ak,
@@ -63,7 +64,7 @@ def _prefill_crelu2_down_col_kernel(
     token_mask = token_ids < num_valid_tokens
 
     off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
-    if off_expert < 0:
+    if off_expert < 0 or off_expert >= num_experts:
         return
 
     offs_32b = tl.arange(0, 32)
@@ -133,7 +134,7 @@ def _grouped_prefill_down_col(
     _prefill_crelu2_down_col_kernel[grid](
         a.contiguous(), down_col, scale_u8, c_flat, tw,
         sorted_ids, expert_ids, ntpp,
-        H, I, em, routes,
+        H, I, S, em, routes,
         a.stride(0), a.stride(1),
         down_col.stride(0), down_col.stride(1), down_col.stride(2),
         scale_u8.stride(0), scale_u8.stride(1), scale_u8.stride(2),
@@ -312,6 +313,7 @@ def routed_experts_crelu2(
     *,
     is_prefill: bool = False,
     _validated_allow_inactive: bool | None = None,
+    _validated_num_experts: int | None = None,
 ) -> torch.Tensor:
     """Route [T, top_k] ids into the [S, ...] banks and return [T, hidden].
 
@@ -342,6 +344,22 @@ def routed_experts_crelu2(
             allow_inactive = True
     else:
         allow_inactive = _validated_allow_inactive
+        if is_prefill and not allow_inactive:
+            bank_caps = (
+                int(gate_up.shape[0]),
+                int(gate_up_scale.shape[0]),
+                int(down.shape[0]),
+                int(down_scale.shape[0]),
+            )
+            min_cap = min(bank_caps)
+            if min_cap <= 0 or len(set(bank_caps)) != 1:
+                raise ValueError(f"invalid bank capacities {bank_caps}")
+            if _validated_num_experts is not None and (
+                int(_validated_num_experts) <= 0 or int(_validated_num_experts) > min_cap
+            ):
+                raise ValueError(
+                    f"invalid bank capacities {bank_caps} for num_experts={_validated_num_experts}"
+                )
 
     T = x.shape[0]
     # Sub-chunk large prefills so [chunk, top_k, I] stays <= ~42 MiB on 16 GB WDDM GPUs
@@ -355,6 +373,7 @@ def routed_experts_crelu2(
                 gate_up, gate_up_scale, down, down_scale, limit,
                 is_prefill=is_prefill,
                 _validated_allow_inactive=allow_inactive,
+                _validated_num_experts=_validated_num_experts,
             )
         return out_full
     out = _crelu2_routes(
@@ -447,6 +466,8 @@ def routed_experts_crelu2_prefill(
     down_scale: torch.Tensor,    # [S, H, I//32] e8m0
     limit: float,
     num_rows: int,
+    *,
+    _validated_nonneg: bool = False,
 ) -> torch.Tensor:
     """Grouped-GEMM prefill counterpart of :func:`routed_experts_crelu2`.
 
@@ -457,6 +478,9 @@ def routed_experts_crelu2_prefill(
     or GEMV fallback; falls back to GEMV only for short chunks, non-bf16 inputs,
     or negative inactive slots (``-1``). Sub-chunks T > 512 once after a single
     parent validation pass to bound 16 GB WDDM peak transient VRAM to ~50-60 MiB.
+    When ``_validated_nonneg=True`` (used by dense whole-layer router prefill where
+    ``topk_ids`` is guaranteed in ``[0, num_rows)``), host ``.item()`` syncs are
+    omitted so double-buffered prefill overlap never stalls on the host thread.
     """
     bank_caps = (
         int(gate_up.shape[0]),
@@ -468,7 +492,9 @@ def routed_experts_crelu2_prefill(
     if num_rows <= 0 or num_rows > min_cap or len(set(bank_caps)) != 1:
         raise ValueError(f"invalid num_rows={num_rows} for bank capacities {bank_caps}")
 
-    if topk_ids.numel() > 0:
+    if _validated_nonneg:
+        has_neg = False
+    elif topk_ids.numel() > 0:
         id_max = int(topk_ids.max().item())
         if id_max >= num_rows:
             raise ValueError(f"expert id {id_max} out of range for num_rows={num_rows}")

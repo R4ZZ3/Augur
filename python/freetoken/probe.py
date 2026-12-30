@@ -650,8 +650,14 @@ def recommend_profile(
             if spec.preset == "nemochonk-nano-95b":
                 # Always forward resolved --embed-weights (even 'host') so conflicting env/presets never override it on round-trip.
                 bench_argv += ["--embed-weights", resolved_embed]
-                if vram_gib < 22.0:
-                    bench_argv += ["--slots", "1216"]
+                if nemo_plan is not None and not nemo_plan.moe_cache_auto and nemo_plan.moe_cache_size is not None:
+                    bench_argv += ["--slots", str(nemo_plan.moe_cache_size)]
+                elif vram_gib < 22.0:
+                    bench_argv += ["--slots", "1152" if hw.platform_name == "Windows Native" else "1216"]
+                default_tmap = "auto" if (vram_gib < 22.0 and hw.platform_name == "Windows Native") else None
+                env_tmap = (os.environ.get("FREETOKEN_SPEC_TOKEN_MAP") or "").strip()
+                if nemo_plan is not None and (nemo_plan.speculative_token_map != default_tmap or env_tmap):
+                    bench_argv += ["--speculative-token-map", nemo_plan.speculative_token_map or "none"]
             if draft:
                 bench_argv += ["--draft", draft]
             env_profile = (os.environ.get("FREETOKEN_PROFILE") or "").strip().lower()
@@ -686,7 +692,16 @@ def recommend_profile(
             "moe_demand_copy_stripes": 16,
             **(
                 {
-                    "moe_cache_size": (nemo_plan.moe_cache_size if nemo_plan is not None else (1216 if vram_gib < 22.0 else None)),
+                    "moe_cache_size": (
+                        nemo_plan.moe_cache_size
+                        if nemo_plan is not None
+                        else ((1152 if hw.platform_name == "Windows Native" else 1216) if vram_gib < 22.0 else None)
+                    ),
+                    "speculative_token_map": (
+                        nemo_plan.speculative_token_map
+                        if nemo_plan is not None
+                        else ("auto" if (vram_gib < 22.0 and hw.platform_name == "Windows Native") else None)
+                    ),
                     "disable_moe_prefill_overlap": False,
                     "moe_strategy": "hybrid",
                     "moe_hybrid_max_fetch": (nemo_plan.max_fetch if nemo_plan is not None else (2 if vram_gib < 22.0 else 3)),
@@ -752,13 +767,16 @@ def _format_human(doc: dict[str, Any]) -> str:
         if cat_spec is None or not cat_spec.requires_draft:
             vram_gib = hw["vram_total_mib"] / 1024.0
             if preset_key == "nemochonk-nano-95b":
-                from freetoken.moe.nemochonk_config import _format_pin_budget
+                from freetoken.moe.nemochonk_config import _format_pin_budget, _ps_quote
 
                 tier_gb = 32 if vram_gib >= 30.0 else (24 if vram_gib >= 22.0 else 16)
+                q_fn = _ps_quote if hw["platform_name"] == "Windows Native" else shlex.quote
+                tmap_arg = s.get("speculative_token_map") or "none"
                 sc_cmd = (
                     f"python tools/predictor_cli.py serve-config "
                     f"--model {preset_key} --vram {tier_gb} "
-                    f"--embed-weights {s['embed_weights']}"
+                    f"--embed-weights {s['embed_weights']} "
+                    f"--speculative-token-map {q_fn(tmap_arg)}"
                 )
                 if s.get("pin_budget_gb") is not None:
                     pin_arg = _format_pin_budget(float(s["pin_budget_gb"]))

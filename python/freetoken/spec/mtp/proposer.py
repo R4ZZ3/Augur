@@ -148,9 +148,22 @@ class MTPProposer(Proposer):
             raise ValueError("MTP cannot load its draft from an FTW checkpoint yet")
         cls._draft_class(config).check_source(path, config.model_path)
         if config.speculative_token_map:
-            if config.model_config.tie_word_embeddings:
-                raise ValueError("--speculative-token-map needs an LM head with its own weights, but this one is tied to the embedding")
-            read_token_map(config.speculative_token_map, config.model_config.vocab_size)
+            from freetoken.moe.model_registry import resolve_token_map_path
+
+            resolved_map = resolve_token_map_path(
+                config.speculative_token_map,
+                model_hint=config.model_path,
+                spec_algo=config.speculative_algorithm,
+                model_type=getattr(config.model_config, "model_type", None),
+            )
+            if not resolved_map:
+                override("speculative_token_map", None)
+            else:
+                if config.model_config.tie_word_embeddings:
+                    raise ValueError("--speculative-token-map needs an LM head with its own weights, but this one is tied to the embedding")
+                read_token_map(resolved_map, config.model_config.vocab_size)
+                if resolved_map != config.speculative_token_map:
+                    override("speculative_token_map", resolved_map)
 
     @classmethod
     def prepare_target(cls, config, model) -> None:

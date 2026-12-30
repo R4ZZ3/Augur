@@ -259,6 +259,7 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 port=int(args.port),
                 cli_embed_weights=getattr(args, "embed_weights", None),
                 cli_pin_budget_gb=getattr(args, "pin_budget_gb", None),
+                cli_speculative_token_map=getattr(args, "speculative_token_map", None),
             )
             full_pin_ok = plan.full_pin_ok
             fallback_lru_env = plan.fallback_lru_env
@@ -280,7 +281,9 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 "--embed-weights", plan.embed_weights,
                 "--moe-hybrid-max-fetch", str(plan.max_fetch),
                 *(["--moe-cache-auto"] if plan.moe_cache_auto else ["--moe-cache-size", str(plan.moe_cache_size)]),
+                *(["--speculative-token-map", plan.speculative_token_map] if plan.speculative_token_map else []),
             ]
+            nemo_drop_tmap = plan.speculative_token_map is None
         else:
             env = dict(spec.default_env)
             if getattr(tier, "extra_env", None):
@@ -290,6 +293,7 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
             if spec.default_accept_head_file:
                 env.setdefault("FREETOKEN_SPEC_ACCEPT_HEAD", "auto")
             extra_nemo_flags = []
+            nemo_drop_tmap = False
         collect_list = [c.strip() for c in args.collect.split(",") if c.strip()] if args.collect else []
         if collect_list:
             selected, trace_warnings = reg.validate_trace_selection(spec, collect_list)
@@ -299,6 +303,10 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(rec_dir) / "requests")
         elif args.record_dir:
             env["FREETOKEN_SPEC_RECORD_DIR"] = str(Path(args.record_dir) / "requests")
+        base_spec_flags: list[str] = list(spec.default_cli_flags)
+        if nemo_drop_tmap and "--speculative-token-map" in base_spec_flags:
+            idx_tm = base_spec_flags.index("--speculative-token-map")
+            del base_spec_flags[idx_tm : idx_tm + 2]
         flags = _merge_cli_flags(
             [
                 "--model", spec.hf_id,
@@ -307,7 +315,7 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 "--num-pages", str(tier.num_pages),
                 "--max-seq-len-override", str(tier.context_tokens),
             ],
-            spec.default_cli_flags,
+            base_spec_flags,
             (() if spec.key == "nemochonk-nano-95b" else tier.extra_cli_flags),
             extra_nemo_flags,
         )
@@ -531,6 +539,7 @@ def main() -> int:
     ps.add_argument("--model", default="", help="Model key or HF id (e.g. inkling2, qwen36)")
     ps.add_argument("--vram", type=int, default=16, help="NVIDIA GPU VRAM in GB (8, 12, 16, 24, 32)")
     ps.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="Optional NemoChonk embedding placement override")
+    ps.add_argument("--speculative-token-map", default=None, help="Optional NemoChonk draft vocab map override ('auto', path, 'hf://...', or 'none'/'off')")
     ps.add_argument("--pin-budget-gb", type=float, default=None, help="Optional explicit host pinned-RAM budget override in GiB (NemoChonk)")
     ps.add_argument("--collect", default="", help="Comma-separated trace types to enable (see `traces --model <name>`)")
     ps.add_argument("--profile", choices=sorted(PROFILES), default="auto")

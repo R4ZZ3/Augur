@@ -215,6 +215,11 @@ def build_preset(
         raise SystemExit(
             f"--embed-weights is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
         )
+    req_tmap = getattr(args, "speculative_token_map", None)
+    if req_tmap is not None and args.preset != "nemochonk-nano-95b":
+        raise SystemExit(
+            f"--speculative-token-map is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
+        )
     reg = _import_model_registry()
     effective_profile = reg.resolve_profile(getattr(args, "profile", None))
     ratio = args.memory_ratio
@@ -451,6 +456,7 @@ def build_preset(
                 cli_max_seq_len=args.max_seq_len,
                 cli_slots=getattr(args, "slots", 0) or None,
                 cli_memory_ratio=ratio,
+                cli_speculative_token_map=req_tmap,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
@@ -476,6 +482,7 @@ def build_preset(
             "--moe-cache-scope", "unified",
             "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
+            *(["--speculative-token-map", plan.speculative_token_map] if plan.speculative_token_map else []),
             "--tool-call-parser", "mistral_large5", "--reasoning-parser", "mistral",
         ]
         default_nc_pred = reg.resolve_predictor_uri(
@@ -853,7 +860,7 @@ def _redact_model_label(model_arg: str) -> str:
     return model_arg
 
 
-def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int) -> int:
+def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int, *, has_token_map: bool = True) -> int:
     if requested_slots > 0:
         if preset == "nemochonk-nano-95b" and requested_slots < 512:
             raise SystemExit(
@@ -862,7 +869,7 @@ def _resolve_effective_slots(preset: str, requested_slots: int, gpu_mib: int) ->
             )
         return requested_slots
     if preset == "nemochonk-nano-95b" and gpu_mib and gpu_mib < 22528:
-        return 1216
+        return 1152 if has_token_map else 1216
     return 0
 
 
@@ -902,6 +909,7 @@ def main() -> int:
     ap.add_argument("--max-fetch", type=int, default=None, help="NemoChonk only: override --moe-hybrid-max-fetch (>= 0; e.g. 6 or 8 experimental on PCIe Gen5)")
     ap.add_argument("--max-prefill-length", type=int, default=None, help="NemoChonk only: override --max-prefill-length (> 0; default 1536 on 16 GB, 4096 on 24/32 GB+)")
     ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="NemoChonk only: override --embed-weights ('host' or 'gpu', applied equally to both arms)")
+    ap.add_argument("--speculative-token-map", default=None, help="NemoChonk only: draft vocab map path, 'auto' (default 24K v3 map), 'hf://...', or 'none'/'off'")
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")
@@ -920,7 +928,9 @@ def main() -> int:
     prompts = PROMPTS[: max(1, min(args.num_prompts, len(PROMPTS)))]
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    effective_slots = _resolve_effective_slots(args.preset, args.slots, gpu_tot)
+    effective_slots = _resolve_effective_slots(
+        args.preset, args.slots, gpu_tot, has_token_map=("--speculative-token-map" in base_cmd)
+    )
 
     env_a = {**common_env, **OFF_TRACK1_ENV}
     env_b = {**common_env, **augur_env}
@@ -971,12 +981,17 @@ def main() -> int:
         ew = base_cmd[base_cmd.index("--embed-weights") + 1] if "--embed-weights" in base_cmd else "host"
         mpl = base_cmd[base_cmd.index("--max-prefill-length") + 1] if "--max-prefill-length" in base_cmd else "?"
         mf = base_cmd[base_cmd.index("--moe-hybrid-max-fetch") + 1] if "--moe-hybrid-max-fetch" in base_cmd else "?"
+        raw_tmap = base_cmd[base_cmd.index("--speculative-token-map") + 1] if "--speculative-token-map" in base_cmd else "none"
+        tmap = raw_tmap if raw_tmap in ("auto", "none") else _redact_model_label(raw_tmap)
         print(
-            f"- **Resolved Config:** `embed={ew}`, `max_prefill={mpl}`, `max_fetch={mf}`, "
+            f"- **Resolved Config:** `embed={ew}`, `max_prefill={mpl}`, `max_fetch={mf}`, `token_map={tmap}`, "
+            f"`PREMIXER={common_env.get('FREETOKEN_ML5_PREMIXER_OVERLAP', '0')}`, "
+            f"`SPARSE_WDOWN={common_env.get('FREETOKEN_CPU_MOE_SPARSE_WDOWN', '0')}`, "
+            f"`ROW_SELECT={common_env.get('FREETOKEN_MTP_ROW_SELECT', '0')}`, "
             f"`GP={common_env.get('FREETOKEN_CRELU2_GROUPED_PREFILL', '0')}`, "
-            f"`TILE={common_env.get('FREETOKEN_ML5_PREFILL_TILE', '0')}`, "
-            f"`ROW_SELECT={common_env.get('FREETOKEN_MTP_ROW_SELECT', '0')}` | "
-            f"Arm B: `SCRATCH={augur_env.get('FREETOKEN_SPEC_FETCH_SCRATCH', '4')}`, "
+            f"`TILE={common_env.get('FREETOKEN_ML5_PREFILL_TILE', '0')}` | "
+            f"Arm B: `OVERLAP_RES={augur_env.get('FREETOKEN_OVERLAP_RESIDENT', '0')}`, "
+            f"`SCRATCH={augur_env.get('FREETOKEN_SPEC_FETCH_SCRATCH', '4')}`, "
             f"`MIN_ROWS={augur_env.get('FREETOKEN_SPEC_SCRATCH_MIN_ROWS', '2')}`, "
             f"`SCAN_ALL={augur_env.get('FREETOKEN_SPEC_SCAN_ALL_MISSES', '0')}`, "
             f"`AUTO_SPLIT={augur_env.get('FREETOKEN_SPEC_AUTO_SPLIT', '0')}`"

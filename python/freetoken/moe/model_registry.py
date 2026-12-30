@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -78,6 +79,8 @@ class ModelSpec:
     predictor_hf_repo: str = ""
     default_predictor_file: str = ""
     default_accept_head_file: str = ""
+    default_spec_token_map_file: str = ""
+    default_spec_token_map_sha256: str = ""
     profile_predictors: dict[str, str] = field(default_factory=dict)
     notes: str = ""
 
@@ -749,6 +752,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "FREETOKEN_CRELU2_GROUPED_PREFILL": "0",
             "FREETOKEN_ML5_PREFILL_TILE": "0",
             "FREETOKEN_MTP_ROW_SELECT": "0",
+            "FREETOKEN_ML5_PREMIXER_OVERLAP": "0",
+            "FREETOKEN_CPU_MOE_SPARSE_WDOWN": "0",
         },
         default_cli_flags=(
             "--text-model-only",
@@ -769,29 +774,30 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         ),
         policy_summary={
             "eviction": "on (v3_premix_default_w256_d96 native R=4 MTP global eviction trained on post-PR-#37 pre-mixer traces; +50.43% vs LRU and +5.70% vs v2_d96 in single-order GPU-only offload with 10/10 normalized parity, +4.88% vs v2_d96 on eval24 hybrid [+8.41% bundle vs LRU], +3.65% vs v2_d96 on guardrail40 hybrid; zero-download FREETOKEN_SPEC_EMA_ONLY=1 EMA(0.96) also available for hybrid with predictor unset)",
-            "admission_gate": "on (Track 1 3-way hybrid + admit_margin=0.0 + fetch_scratch=4 + overlap_resident=1: +4.48% [+2.34, +6.71] vs Track 1 OFF on 40-prompt Coding+General guardrail, 40/40 B1/B2 repeat)",
+            "admission_gate": "on (Track 1 3-way hybrid + admit_margin=0.0 + fetch_scratch=4; 16 GB Native Windows preset promotes PREMIXER_OVERLAP=1 + SPARSE_WDOWN=1 + OVERLAP_RESIDENT=0 + ROW_SELECT=1 + --speculative-token-map auto at 1,152 slots: +36.38% [+33.76, +39.19] decode & -7.83% E2E on guardrail40, +35.62% decode / -5.68% TTFT / -12.20% E2E on final-tree fresh12; 24/32 GB and WSL2/Linux keep the turbo bundle opt-in pending direct tests)",
             "prefetch": "off (eviction-only sep_v10 checkpoint)",
-            "hybrid_cpu_moe": "on (4-row AVX-512 mxfp4_crelu2 CPU MoE; 16 GB tier uses FREETOKEN_MTP_EXPERTS_CPU=1 freeing 1.64 GiB VRAM for 1,216 slots + double-buffered prefill overlap + max_fetch=2; 24/32 GB tiers keep resident GPU MTP + --moe-cache-auto + max_fetch=3)",
+            "hybrid_cpu_moe": "on (4-row AVX-512 mxfp4_crelu2 CPU MoE; 16 GB Native Windows preset uses FREETOKEN_MTP_EXPERTS_CPU=1 + PREMIXER_OVERLAP=1 + SPARSE_WDOWN=1 + 1,152 slots + 144 MiB BF16 24K draft vocab head + double-buffered prefill overlap + max_fetch=2; 24/32 GB and WSL2/Linux keep resident GPU MTP / opt-in turbo flags + --moe-cache-auto)",
+            "draft_vocab_map": "16 GB Native Windows preset default (--speculative-token-map auto -> nemochonk_draft_vocab_24k_pblend70_v3.bin, 96 KiB file / 144 MiB BF16 draft LM-head copy, 24,576 of 262,144 rows; target verification stays on full 262K vocab; opt-in on 24/32 GB, WSL2/Linux, and bare ft serve; pass --speculative-token-map none to opt out)",
             "sparse_prefill": "on (FREETOKEN_SPARSE_PREFILL=1 for T<=128 with double-buffered prefill overlap for T>128; 1536-tok prefill chunking on 16 GB with prefill GDP/crelu2 peak-VRAM trimming, 4096-tok on 24/32 GB)",
         },
         vram_tiers={
             16: VramTierSpec(
                 16, 16384, 16384, 0.86,
-                extra_cli_flags=("--moe-cache-size", "1216", "--moe-hybrid-max-fetch", "2", "--max-prefill-length", "1536", "--num-pages", "16384", "--max-seq-len-override", "16384"),
+                extra_cli_flags=("--moe-cache-size", "1152", "--moe-hybrid-max-fetch", "2", "--max-prefill-length", "1536", "--num-pages", "16384", "--max-seq-len-override", "16384"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "1"},
-                note="RTX 4080 16 GB + 64 GB RAM (shipped default: 1536-tok chunks, TILE=0, ROW_SELECT=0, GROUPED=0, FREETOKEN_MTP_EXPERTS_CPU=1, 1,216 slots, double-buffered prefill overlap, max_fetch=2; Native Windows sets FREETOKEN_PIN_BUDGET_GB=47 and FREETOKEN_BANK_CUDA_ALLOC=1, Linux omits pin budget). Opt-in 16 GB turbo mode (--max-prefill-length 3072 + FREETOKEN_ML5_PREFILL_TILE=1024 + FREETOKEN_MTP_ROW_SELECT=1 + FREETOKEN_CRELU2_GROUPED_PREFILL=0) further cut TTFT -27.13% / E2E -15.48% / decode +4.99% on guardrail40 and TTFT -38.54% / E2E -26.01% / decode +8.29% on eval24 at <=15,414 MiB peak VRAM (40/40 and 24/24 same-arm repeat; alters greedy trajectories vs 1536 baseline, no exact-output claim). Pass --max-prefill-length 1024 with TILE=0 ROW_SELECT=0 GROUPED=0 for tighter headroom.",
+                note="RTX 4080 16 GB + 64 GB RAM. Native Windows preset promotes the tested turbo bundle (PREMIXER_OVERLAP=1, SPARSE_WDOWN=1, OVERLAP_RESIDENT=0, ROW_SELECT=1, --speculative-token-map auto [96 KiB file / 144 MiB BF16 draft head], 1,152 slots, FREETOKEN_MTP_EXPERTS_CPU=1, FREETOKEN_PIN_BUDGET_GB=47, FREETOKEN_BANK_CUDA_ALLOC=1); Linux keeps the turbo bundle opt-in at 1,216 slots. To reproduce the prior 16 GB Native Windows preset, pass --speculative-token-map none (auto-restores 1,216 slots) and set FREETOKEN_ML5_PREMIXER_OVERLAP=0 FREETOKEN_CPU_MOE_SPARSE_WDOWN=0 FREETOKEN_MTP_ROW_SELECT=0 FREETOKEN_OVERLAP_RESIDENT=1.",
             ),
             24: VramTierSpec(
                 24, 32768, 32768, 0.88,
                 extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "32768", "--max-seq-len-override", "32768"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM using --moe-cache-auto, 4096-token prefill chunks, max_fetch=3, and resident GPU MTP (FREETOKEN_MTP_EXPERTS_CPU=0). Keep ROW_SELECT=0 and GROUPED=0 by default.",
+                note="24 GB sm_89+ cards (RTX 4090) + 64 GB+ RAM using --moe-cache-auto, 4096-token prefill chunks, max_fetch=3, and resident GPU MTP (FREETOKEN_MTP_EXPERTS_CPU=0). Keeps PREMIXER_OVERLAP, SPARSE_WDOWN, ROW_SELECT, and --speculative-token-map auto opt-in pending direct 24 GB validation.",
             ),
             32: VramTierSpec(
                 32, 65536, 65536, 0.88,
                 extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "65536", "--max-seq-len-override", "65536"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto, 4096-token prefill chunks, max_fetch=3, resident GPU MTP. On 64 GB WSL2, uses Elja's tested --embed-weights gpu + FREETOKEN_PIN_BUDGET_GB=45 recipe (3,264 slots on RTX 5090, 28/28 pinned layers, Track 1 active). Separate RTX 5090 observations on dedf8c0: opt-in FREETOKEN_CRELU2_GROUPED_PREFILL=1 (BM=16, recheck after 512 sub-chunking) cut cold 2k/4k/8k TTFT -28.7% to -35.9%, and Track 1 --moe-hybrid-max-fetch 6 reached 62.12 tot / 64.48 med tok/s (+5.45% vs LRU mf=3).",
+                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto, 4096-token prefill chunks, max_fetch=3, resident GPU MTP. Keeps PREMIXER_OVERLAP, SPARSE_WDOWN, ROW_SELECT, and --speculative-token-map auto opt-in pending direct 5090/WSL2 validation. On 64 GB WSL2, uses Elja's tested --embed-weights gpu + FREETOKEN_PIN_BUDGET_GB=45 recipe (28/28 pinned layers, Track 1 active). Separate RTX 5090 observations on dedf8c0: opt-in FREETOKEN_CRELU2_GROUPED_PREFILL=1 (BM=16) cut cold 2k/4k/8k TTFT -28.7% to -35.9%, and Track 1 --moe-hybrid-max-fetch 6 reached 62.12 tot / 64.48 med tok/s (+5.45% vs LRU mf=3).",
             ),
         },
         traces=(
@@ -804,10 +810,12 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                 notes="Requires mistral_common>=1.13 for Tekken tokenizer.",
             ),
         ),
-        notes="Official Mistral NemoChonk-Nano-95B-A7B-Preview (MXFP4 routed experts + bundled depth=3 MTP). Uses post-PR-#37 lean-head w=256 default predictor (v3_premix_default_w256_d96, 459 MB); no separate --profile gnomon override (v3_premix_default_w256_d96 beat 3x-Gnomon w=512 specialist across all offline simulated tiers and slices).",
+        notes="Official Mistral NemoChonk-Nano-95B-A7B-Preview (MXFP4 routed experts + bundled depth=3 MTP). Uses post-PR-#37 lean-head w=256 default predictor (v3_premix_default_w256_d96, 459 MB) and audited 24K draft vocab map (nemochonk_draft_vocab_24k_pblend70_v3.bin, 144 MiB) with target verification kept on the full 262K LM head.",
         predictor_hf_repo="RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor",
         default_predictor_file="predictor_nemochonk_mxfp4_v3_premix_default_w256_d96.pt",
         default_accept_head_file="",
+        default_spec_token_map_file="nemochonk_draft_vocab_24k_pblend70_v3.bin",
+        default_spec_token_map_sha256="b8d9582218ce135fe2c5016e5f5e527a2555a0207ae00d096927588a1994b340",
         profile_predictors={},
     ),
 }
@@ -985,6 +993,98 @@ def resolve_checkpoint_path(
     from huggingface_hub import hf_hub_download
 
     return str(hf_hub_download(repo_id=repo_id, filename=filename))
+
+
+def _verify_file_sha256(path: str, expected_sha256: str) -> None:
+    expected = (expected_sha256 or "").strip().lower()
+    if not expected:
+        return
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 mismatch for {path}: expected {expected}, got {actual}"
+        )
+
+
+def resolve_token_map_path(
+    spec_or_path: str | None,
+    *,
+    model_hint: str | None = None,
+    spec_algo: str | None = None,
+    expert_quant: str | None = None,
+    model_type: str | None = None,
+) -> str:
+    """Resolve a ``--speculative-token-map`` specifier to a local file path or ``""`` (disabled).
+
+    Supported forms:
+      - Empty / ``none`` / ``off`` / ``0`` / ``false`` -> ``""`` (explicit opt-out).
+      - Existing local file path -> returned unchanged.
+      - ``auto`` -> resolves the registered ``default_spec_token_map_file`` from ``MODEL_SPECS``
+        (returns ``""`` cleanly if the model has no registered draft vocab map), downloads/caches
+        it via ``huggingface_hub.hf_hub_download``, and verifies ``default_spec_token_map_sha256``.
+      - ``hf://<org>/<repo>/<filename>`` or ``<org>/<repo>:<filename>`` -> downloads/caches from HF
+        Hub and verifies SHA-256 when matching a registered ``(predictor_hf_repo, default_spec_token_map_file)``.
+    """
+    raw = (spec_or_path or "").strip()
+    if not raw or raw.lower() in ("none", "off", "0", "false"):
+        return ""
+
+    # Resolve reserved specifiers ('auto', 'hf://...', '<org>/<repo>:<file>') BEFORE checking
+    # Path(raw).is_file() so a stray file named 'auto' in cwd can never shadow HF resolution
+    # and skip SHA-256 verification. Explicit local paths like './auto' still resolve locally.
+    repo_id = ""
+    filename = ""
+    expected_sha256 = ""
+    if raw.lower() == "auto":
+        if not model_hint and not model_type:
+            return ""
+        try:
+            mspec = resolve_model_spec(
+                model_hint or "",
+                spec_algo=spec_algo,
+                expert_quant=expert_quant,
+                model_type=model_type,
+            )
+        except KeyError:
+            return ""
+        repo_id = mspec.predictor_hf_repo
+        filename = mspec.default_spec_token_map_file
+        expected_sha256 = mspec.default_spec_token_map_sha256
+        if not repo_id or not filename:
+            return ""
+    elif raw.startswith("hf://"):
+        parts = raw[len("hf://") :].strip("/").split("/")
+        if len(parts) < 3:
+            raise ValueError(f"Invalid hf:// token-map URI {raw!r}; expected hf://<org>/<repo>/<filename>")
+        repo_id = f"{parts[0]}/{parts[1]}"
+        filename = "/".join(parts[2:])
+    elif ":" in raw and not Path(raw).is_file():
+        left, right = raw.split(":", 1)
+        if len(left) > 1 and "/" in left and right and not left.startswith((".", "/")):
+            repo_id = left.strip()
+            filename = right.strip()
+
+    if not repo_id:
+        return raw
+    if not expected_sha256:
+        for mspec in MODEL_SPECS.values():
+            if (
+                mspec.predictor_hf_repo.lower() == repo_id.lower()
+                and mspec.default_spec_token_map_file == filename
+                and mspec.default_spec_token_map_sha256
+            ):
+                expected_sha256 = mspec.default_spec_token_map_sha256
+                break
+
+    from huggingface_hub import hf_hub_download
+
+    local_path = str(hf_hub_download(repo_id=repo_id, filename=filename))
+    _verify_file_sha256(local_path, expected_sha256)
+    return local_path
 
 
 def select_vram_tier(spec: ModelSpec, vram_gb: int) -> VramTierSpec:

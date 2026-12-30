@@ -252,6 +252,28 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
         t = view.tensors
+        # Whole-layer prefill passes direct torch.topk router indices in [0, num_experts) with
+        # view.slots is None and view.n == layer.num_experts; skipping host .item() bounds syncs
+        # preserves async double-buffered prefill overlap across layers once bank capacities are
+        # verified in Python to cover view.n.
+        trusted_prefill = (
+            is_prefill
+            and view.slots is None
+            and view.n is not None
+            and getattr(layer, "num_experts", None) is not None
+            and int(view.n) == int(layer.num_experts)
+        )
+        if trusted_prefill:
+            bank_caps = (
+                int(t["gate_up"].shape[0]),
+                int(t["gate_up_scale"].shape[0]),
+                int(t["down"].shape[0]),
+                int(t["down_scale"].shape[0]),
+            )
+            if int(view.n) <= 0 or int(view.n) > min(bank_caps) or len(set(bank_caps)) != 1:
+                raise ValueError(
+                    f"invalid bank capacities {bank_caps} for whole-layer prefill view.n={view.n}"
+                )
         if (
             is_prefill
             and view.n is not None
@@ -263,6 +285,7 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
                 x, topk_ids, topk_weights,
                 t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
                 limit_or_inf(layer), view.n,
+                _validated_nonneg=trusted_prefill,
             )
         from freetoken.moe.fused_crelu2 import routed_experts_crelu2
 
@@ -270,6 +293,8 @@ class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
             x, topk_ids, topk_weights,
             t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
             limit_or_inf(layer), is_prefill=is_prefill,
+            _validated_allow_inactive=(False if trusted_prefill else None),
+            _validated_num_experts=(int(view.n) if trusted_prefill else None),
         )
 
     def apply_split(self, layer, x, topk_weights, topk_ids, view: ExpertView, resident: torch.Tensor, join):

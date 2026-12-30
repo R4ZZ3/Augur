@@ -186,6 +186,7 @@ class NemoChonkLaunchPlan:
     max_fetch: int
     moe_cache_auto: bool
     moe_cache_size: int | None
+    speculative_token_map: str | None
     common_env: dict[str, str]
     track1_env: dict[str, str]
     notes: list[str]
@@ -213,6 +214,7 @@ def resolve_nemochonk_launch(
     cli_max_seq_len: int | None = None,
     cli_slots: int | None = None,
     cli_memory_ratio: float | None = None,
+    cli_speculative_token_map: str | None = None,
 ) -> NemoChonkLaunchPlan:
     """Resolve NemoChonk-Nano-95B launch settings and full-pin feasibility across OS and VRAM tiers."""
     src_env = os.environ if env is None else env
@@ -262,6 +264,28 @@ def resolve_nemochonk_launch(
     else:
         memory_ratio = 0.86 if vram_gib <= 12.5 else 0.88
 
+    # Scope the promoted hybrid turbo bundle (PREMIXER_OVERLAP=1, SPARSE_WDOWN=1, ROW_SELECT=1,
+    # OVERLAP_RESIDENT=0, --speculative-token-map auto, 1,152 slots) to the directly verified
+    # 16 GB Native Windows CPU-MTP tier; keep 24/32 GB resident-MTP and WSL2/Linux opt-in via
+    # explicit CLI/env flags pending direct hardware/memory validation.
+    turbo_bundle_default = bool(is_16g and platform_name == "Windows Native")
+    default_tmap: str | None = "auto" if turbo_bundle_default else None
+
+    # Draft vocab token-map precedence: CLI > FREETOKEN_SPEC_TOKEN_MAP > tier/platform default.
+    raw_tmap = (
+        cli_speculative_token_map
+        if cli_speculative_token_map is not None
+        else src_env.get("FREETOKEN_SPEC_TOKEN_MAP")
+    )
+    if raw_tmap is None:
+        speculative_token_map: str | None = default_tmap
+    else:
+        tmap_s = raw_tmap.strip()
+        if not tmap_s or tmap_s.lower() in ("none", "off", "0", "false"):
+            speculative_token_map = None
+        else:
+            speculative_token_map = tmap_s
+
     if cli_slots is not None and cli_slots > 0:
         if cli_slots < 512:
             raise ValueError(
@@ -272,7 +296,9 @@ def resolve_nemochonk_launch(
         moe_cache_size: int | None = int(cli_slots)
     elif is_16g:
         moe_cache_auto = False
-        moe_cache_size = 1216
+        # Reserve 64 slots (~204 MiB) for the 144 MiB BF16 24K draft LM-head copy on 16 GB GPUs
+        # (custom larger maps may require explicit --slots sizing or --moe-cache-auto).
+        moe_cache_size = 1152 if speculative_token_map is not None else 1216
     else:
         moe_cache_auto = True
         moe_cache_size = None
@@ -405,12 +431,22 @@ def resolve_nemochonk_launch(
         min_val=0,
         multiple_of=64,
     )
-    mtp_row_select = _parse_bool_flag("FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), "0")
+    default_turbo_flag = "1" if turbo_bundle_default else "0"
+    mtp_row_select = _parse_bool_flag(
+        "FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), default_turbo_flag
+    )
     premixer_overlap = _parse_bool_flag(
-        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), "0"
+        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), default_turbo_flag
     )
     sparse_wdown = _parse_bool_flag(
-        "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), "0"
+        "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), default_turbo_flag
+    )
+    # Pre-mixer overlap already hides resident GPU compute behind async CPU + PCIe fetch;
+    # keep OVERLAP_RESIDENT=0 when PREMIXER_OVERLAP=1 (auto-restoring 1 when PREMIXER_OVERLAP=0).
+    overlap_resident = _parse_bool_flag(
+        "FREETOKEN_OVERLAP_RESIDENT",
+        src_env.get("FREETOKEN_OVERLAP_RESIDENT"),
+        "0" if premixer_overlap == "1" else "1",
     )
 
     # Track 1 Arm-B-only validated overrides (OFF_TRACK1_ENV always zeros these on Arm A)
@@ -485,7 +521,7 @@ def resolve_nemochonk_launch(
         "FREETOKEN_SPEC_ADMIT_GATE": "1",
         "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
         "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
-        "FREETOKEN_OVERLAP_RESIDENT": "1",
+        "FREETOKEN_OVERLAP_RESIDENT": overlap_resident,
         "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
         "FREETOKEN_SPEC_FETCH_SCRATCH": str(fetch_scratch),
         "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": str(scratch_min_rows),
@@ -499,11 +535,18 @@ def resolve_nemochonk_launch(
     }
 
     # 5. Plain-LRU fallback command ONLY when host RAM can hold the 44.63 GiB banks and pinning is the blocker.
+    # Intentionally uses full 262K draft vocab (no --speculative-token-map) and 1,216 slots on 16 GB
+    # (unless explicit --slots was supplied) with all Track 1 hooks cleared for a conservative baseline.
     fallback_env: dict[str, str] | None = None
     fallback_argv: list[str] | None = None
     fallback_cmd: str | None = None
     if (not full_pin_ok) and host_ram_viable:
-        cache_flags = ["--moe-cache-auto"] if moe_cache_auto else ["--moe-cache-size", str(moe_cache_size)]
+        if cli_slots is not None and cli_slots > 0:
+            fb_cache_flags = ["--moe-cache-size", str(int(cli_slots))]
+        elif is_16g:
+            fb_cache_flags = ["--moe-cache-size", "1216"]
+        else:
+            fb_cache_flags = ["--moe-cache-auto"]
         port_flags = ["--host", "127.0.0.1", "--port", str(port)] if port is not None else []
         fallback_argv = [
             "python", "-m", "freetoken.cli", "serve",
@@ -519,7 +562,7 @@ def resolve_nemochonk_launch(
             "--moe-strategy", "hybrid", "--moe-hybrid-max-fetch", str(max_fetch),
             "--moe-cpu-layers", "auto",
             "--moe-cache-scope", "unified",
-            *cache_flags,
+            *fb_cache_flags,
             "--max-running-requests", "1", "--cuda-graph-max-bs", "1",
             "--speculative-algorithm", "mtp", "--speculative-num-steps", "3",
             "--tool-call-parser", "mistral_large5", "--reasoning-parser", "mistral",
@@ -563,6 +606,7 @@ def resolve_nemochonk_launch(
         max_fetch=max_fetch,
         moe_cache_auto=moe_cache_auto,
         moe_cache_size=moe_cache_size,
+        speculative_token_map=speculative_token_map,
         common_env=common_env,
         track1_env=track1_env,
         notes=notes,
