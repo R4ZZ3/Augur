@@ -532,7 +532,12 @@ class Scheduler(SchedulerIOMixin):
             req.stats.stamp_token(now)
             ent_cpu = getattr(output, "entropies_cpu", None)
             if ent_cpu is not None and n > 0:
-                req.stats.add_entropy(float(ent_cpu[i, :n].mean().item()), n)
+                ent_slice = ent_cpu[i, :n]
+                req.stats.add_entropy(
+                    float(ent_slice.mean().item()),
+                    n,
+                    peak=float(ent_slice.max().item()),
+                )
             req.stats.draft_n += k
             req.stats.draft_n_accepted += min(n, emitted)
             reply.append(msg)

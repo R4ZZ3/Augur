@@ -114,6 +114,7 @@ def _kv_status(kv_used_pct: float) -> str:
 
 _VALID_CACHE_PRIORITIES = frozenset(("pin", "ephemeral"))
 _VALID_AGENT_PHASES = frozenset(("explore", "plan", "edit", "verify"))
+_VALID_COMPUTE_BUDGETS = frozenset(("low", "standard", "high"))
 
 
 def _extract_session_id(request: Request | None) -> str | None:
@@ -172,6 +173,21 @@ def _extract_agent_phase(request: Request | None) -> str | None:
         if isinstance(raw, str):
             val = raw.strip().lower()
             if val in _VALID_AGENT_PHASES:
+                return val
+    return None
+
+
+def _extract_compute_budget(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    for header_name in ("x-gnomon-compute-budget", "x-augur-compute-budget", "x-compute-budget"):
+        raw = headers.get(header_name)
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val in _VALID_COMPUTE_BUDGETS:
                 return val
     return None
 
@@ -237,6 +253,9 @@ def _augur_start_headers(state: Any, request: Request | None) -> dict[str, str]:
     agent_phase = _extract_agent_phase(request)
     if agent_phase is not None:
         headers["x-augur-agent-phase"] = agent_phase
+    compute_budget = _extract_compute_budget(request)
+    if compute_budget is not None:
+        headers["x-augur-compute-budget"] = compute_budget
     return headers
 
 
@@ -249,6 +268,7 @@ def _build_augur_telemetry(
     *,
     cache_priority: str | None = None,
     agent_phase: str | None = None,
+    compute_budget: str | None = None,
 ) -> dict[str, Any]:
     config = getattr(state, "config", None) if state is not None else None
     cache_report = bool(getattr(config, "enable_cache_report", False))
@@ -262,6 +282,7 @@ def _build_augur_telemetry(
     moe_dc: float | None = None
     queue_ms: float | None = None
     mean_entropy: float | None = None
+    max_entropy: float | None = None
     queue_depth = _state_queue_depth(state)
 
     if cache_report:
@@ -298,6 +319,10 @@ def _build_augur_telemetry(
                 val = float(timings["mean_entropy"])
                 if math.isfinite(val) and val >= 0.0:
                     mean_entropy = round(val, 4)
+            if timings.get("max_entropy") is not None:
+                val = float(timings["max_entropy"])
+                if math.isfinite(val) and val >= 0.0:
+                    max_entropy = round(val, 4)
 
     telemetry: dict[str, Any] = {
         "cache_hit_ratio": cache_hit_ratio,
@@ -313,12 +338,16 @@ def _build_augur_telemetry(
     }
     if mean_entropy is not None:
         telemetry["mean_entropy"] = mean_entropy
+    if max_entropy is not None:
+        telemetry["max_entropy"] = max_entropy
     if session_id is not None:
         telemetry["session_id"] = session_id
     if cache_priority in _VALID_CACHE_PRIORITIES:
         telemetry["cache_priority"] = cache_priority
     if agent_phase in _VALID_AGENT_PHASES:
         telemetry["agent_phase"] = agent_phase
+    if compute_budget in _VALID_COMPUTE_BUDGETS:
+        telemetry["compute_budget"] = compute_budget
     return telemetry
 
 
@@ -339,6 +368,8 @@ def _augur_response_headers(
         headers["x-augur-spec-accept-rate"] = f"{telemetry['spec_accept_rate']:.4f}"
     if telemetry.get("mean_entropy") is not None:
         headers["x-augur-mean-entropy"] = f"{float(telemetry['mean_entropy']):.4f}"
+    if telemetry.get("max_entropy") is not None:
+        headers["x-augur-max-entropy"] = f"{float(telemetry['max_entropy']):.4f}"
     if telemetry.get("moe_demand_copies_per_step") is not None:
         headers["x-augur-moe-demand-copies-per-step"] = f"{telemetry['moe_demand_copies_per_step']:.3f}"
     if telemetry.get("queue_depth") is not None:
@@ -349,6 +380,8 @@ def _augur_response_headers(
         headers["x-augur-cache-priority"] = str(telemetry["cache_priority"])
     if telemetry.get("agent_phase") in _VALID_AGENT_PHASES:
         headers["x-augur-agent-phase"] = str(telemetry["agent_phase"])
+    if telemetry.get("compute_budget") in _VALID_COMPUTE_BUDGETS:
+        headers["x-augur-compute-budget"] = str(telemetry["compute_budget"])
     return headers
 
 
@@ -565,6 +598,7 @@ async def handle_chat_completion(
     session_state_id = _extract_session_state_id(request)
     cache_priority = _extract_cache_priority(request)
     agent_phase = _extract_agent_phase(request)
+    compute_budget = _extract_compute_budget(request)
     spec.session_id = session_state_id
     spec.cache_priority = cache_priority
     spec.agent_phase = agent_phase
@@ -584,6 +618,7 @@ async def handle_chat_completion(
             session_id=session_id,
             cache_priority=cache_priority,
             agent_phase=agent_phase,
+            compute_budget=compute_budget,
         )
         if request is not None:
             chunks = state.stream_with_cancellation(chunks, request, uid)
@@ -612,6 +647,7 @@ async def handle_chat_completion(
         session_id=session_id,
         cache_priority=cache_priority,
         agent_phase=agent_phase,
+        compute_budget=compute_budget,
     )
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
@@ -651,6 +687,7 @@ async def stream_chat_completion_chunks(
     session_id: str | None = None,
     cache_priority: str | None = None,
     agent_phase: str | None = None,
+    compute_budget: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Format generate_events() into the OpenAI chat.completion.chunk SSE stream."""
     if spec is None:
@@ -814,6 +851,7 @@ async def stream_chat_completion_chunks(
                         session_id=session_id,
                         cache_priority=cache_priority,
                         agent_phase=agent_phase,
+                        compute_budget=compute_budget,
                     )
                 yield emit(done)
     finally:
@@ -840,6 +878,7 @@ async def stream_chat_completion_chunks(
                 session_id=session_id,
                 cache_priority=cache_priority,
                 agent_phase=agent_phase,
+                compute_budget=compute_budget,
             ),
         }
         if (t := timings_block(state, timings)) is not None:

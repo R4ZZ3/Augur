@@ -1568,4 +1568,152 @@ def test_token_entropy_and_reqstats_mean_entropy_flow():
     )
     tele = _build_augur_telemetry(state, t_ent, prompt_tokens=100, cached_tokens=50, session_id="s-ent")
     assert tele["mean_entropy"] == 0.5
-    assert _augur_response_headers({}, tele)["x-augur-mean-entropy"] == "0.5000"
+    assert tele["max_entropy"] == 0.8
+    hdrs = _augur_response_headers({}, tele)
+    assert hdrs["x-augur-mean-entropy"] == "0.5000"
+    assert hdrs["x-augur-max-entropy"] == "0.8000"
+
+
+def test_max_entropy_peak_tracking_and_compute_budget_headers():
+    from starlette.requests import Request
+    from freetoken.core import ReqStats
+    from freetoken.server.openai_api import (
+        _augur_response_headers,
+        _augur_start_headers,
+        _build_augur_telemetry,
+        _extract_compute_budget,
+    )
+
+    def _req(headers: dict[str, str]) -> Request:
+        return Request({"type": "http", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]})
+
+    # Verify-step peak tracking: mean=0.45, peak=1.25 (ignores invalid peak/values)
+    rs = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    rs.add_entropy(0.20, 2, peak=0.35)
+    rs.add_entropy(0.70, 2, peak=1.25)
+    rs.add_entropy(0.10, 1, peak=float("inf"))
+    rs.add_entropy(float("nan"), 3, peak=9.0)
+    t = rs.finish(5)
+    assert t is not None
+    assert abs(t["max_entropy"] - 1.25) < 1e-9
+
+    # Default ReqStats omits max_entropy completely
+    rs_empty = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    t_empty = rs_empty.finish(5)
+    assert t_empty is not None and "max_entropy" not in t_empty
+
+    # Compute budget precedence: x-gnomon-* > x-augur-* > generic; rejects unknown values
+    assert _extract_compute_budget(_req({"x-gnomon-compute-budget": "low"})) == "low"
+    assert _extract_compute_budget(_req({"x-augur-compute-budget": "high"})) == "high"
+    assert _extract_compute_budget(_req({"x-compute-budget": "standard"})) == "standard"
+    assert (
+        _extract_compute_budget(
+            _req({"x-gnomon-compute-budget": "low", "x-augur-compute-budget": "high"})
+        )
+        == "low"
+    )
+    assert _extract_compute_budget(_req({"x-gnomon-compute-budget": "unlimited"})) is None
+
+    state = SimpleNamespace(
+        config=SimpleNamespace(enable_cache_report=True, enable_timings_report=True, max_running_req=1),
+        stats=SimpleNamespace(kv_used_pages=10, kv_total_pages=100, waiting_requests=0),
+        cache_pools={"moe_cache_size": 1024},
+    )
+    start_h = _augur_start_headers(state, _req({"x-gnomon-compute-budget": "low"}))
+    assert start_h["x-augur-compute-budget"] == "low"
+    tele = _build_augur_telemetry(
+        state,
+        t,
+        prompt_tokens=100,
+        cached_tokens=50,
+        session_id="s-cb",
+        compute_budget="low",
+    )
+    assert tele["compute_budget"] == "low"
+    resp_h = _augur_response_headers(start_h, tele)
+    assert resp_h["x-augur-compute-budget"] == "low"
+    assert resp_h["x-augur-max-entropy"] == "1.2500"
+
+
+def test_ephemeral_cache_priority_bypasses_radix_prefix_cache():
+    from freetoken.core import Req
+    from freetoken.scheduler.cache import CacheManager
+
+    page_size = 4
+    num_pages = 16
+    page_table = torch.zeros((4, 32), dtype=torch.int32)
+    cm = CacheManager(num_pages=num_pages, page_size=page_size, page_table=page_table, type="radix")
+
+    # 1. Insert a warm pinned session prefix (8 tokens = 2 pages)
+    pin_ids = torch.arange(10, 18, dtype=torch.int32)
+    pin_match = cm.prefix_cache.match_prefix(pin_ids)
+    pin_req = Req(
+        input_ids=pin_ids,
+        table_idx=0,
+        cached_len=0,
+        output_len=1,
+        uid=1,
+        sampling_params=SimpleNamespace(),
+        cache_handle=pin_match.cuda_handle,
+        cache_priority="pin",
+    )
+    cm.lock(pin_req.cache_handle)
+    cm.allocate_paged([pin_req])
+    pin_req.cached_len = 8
+    cm.cache_req(pin_req, finished=True)
+    assert cm.prefix_cache.match_prefix(pin_ids).cuda_handle.cached_len == 8
+    pages_after_pin = len(cm.free_slots)
+
+    # 2. Run a burst of unique ephemeral requests (both unfinished chunk & finished)
+    for idx in range(6):
+        eph_ids = torch.arange(100 + idx * 16, 108 + idx * 16, dtype=torch.int32)
+        m = cm.prefix_cache.match_prefix(eph_ids)
+        assert m.cuda_handle.cached_len == 0
+        eph_req = Req(
+            input_ids=eph_ids,
+            table_idx=1,
+            cached_len=0,
+            output_len=1,
+            uid=10 + idx,
+            sampling_params=SimpleNamespace(),
+            cache_handle=m.cuda_handle,
+            cache_priority="ephemeral",
+        )
+        cm.lock(eph_req.cache_handle)
+        cm.allocate_paged([eph_req])
+        eph_req.cached_len = 8
+        cm.cache_req(eph_req, finished=False)
+        # Unfinished ephemeral must NOT insert into prefix cache
+        assert cm.prefix_cache.match_prefix(eph_ids).cuda_handle.cached_len == 0
+        cm.cache_req(eph_req, finished=True)
+        # Finished ephemeral must NOT insert and must return all its pages
+        assert cm.prefix_cache.match_prefix(eph_ids).cuda_handle.cached_len == 0
+        assert len(cm.free_slots) == pages_after_pin
+
+    # 3. Also test ephemeral request sharing a 4-token prefix with pin_ids (must NOT free pin pages)
+    shared_ids = torch.cat([pin_ids[:4], torch.arange(500, 504, dtype=torch.int32)])
+    sm = cm.prefix_cache.match_prefix(shared_ids)
+    assert sm.cuda_handle.cached_len == 4
+    page_table[2, :4] = sm.cuda_handle.get_matched_indices()
+    s_req = Req(
+        input_ids=shared_ids,
+        table_idx=2,
+        cached_len=4,
+        output_len=1,
+        uid=99,
+        sampling_params=SimpleNamespace(),
+        cache_handle=sm.cuda_handle,
+        cache_priority="ephemeral",
+    )
+    cm.lock(s_req.cache_handle)
+    cm.allocate_paged([s_req])
+    s_req.cached_len = 8
+    cm.cache_req(s_req, finished=False)
+    assert cm.prefix_cache.match_prefix(shared_ids).cuda_handle.cached_len == 4
+    cm.cache_req(s_req, finished=True)
+    assert cm.prefix_cache.match_prefix(shared_ids).cuda_handle.cached_len == 4
+    assert len(cm.free_slots) == pages_after_pin
+
+    # 4. Warm pin prefix remains 100% intact and tree integrity holds
+    assert cm.prefix_cache.match_prefix(pin_ids).cuda_handle.cached_len == 8
+    cm.check_integrity()
