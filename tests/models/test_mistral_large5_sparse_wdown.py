@@ -464,3 +464,32 @@ for spin in (True, False, True):
         check=False,
     )
     assert proc.returncode == 0, f"wakeup stress failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton E2M1/E8M0 register decode check")
+def test_triton_mxfp4_register_dequant_exhaustive_bit_exact():
+    """Verify _e2m1_to_f32_reg (all 16 codes) and _e8m0_to_f32_reg (all 256 codes) match LUT/exp2 bit-exactly."""
+    import triton
+    import triton.language as tl
+    from freetoken.kernel.triton.dsv4.fused_moe import _E2M1_VALUES, _e2m1_to_f32_reg, _e8m0_to_f32_reg
+
+    @triton.jit
+    def _check_kernel(nib_ptr, code_ptr, out_e2m1_ptr, out_e8m0_ptr):
+        n_offs = tl.arange(0, 16)
+        nibs = tl.load(nib_ptr + n_offs).to(tl.int32)
+        tl.store(out_e2m1_ptr + n_offs, _e2m1_to_f32_reg(nibs))
+        c_offs = tl.arange(0, 256)
+        codes = tl.load(code_ptr + c_offs).to(tl.int32)
+        tl.store(out_e8m0_ptr + c_offs, _e8m0_to_f32_reg(codes))
+
+    dev = torch.device("cuda")
+    nibs = torch.arange(16, dtype=torch.int32, device=dev)
+    codes = torch.arange(256, dtype=torch.int32, device=dev)
+    out_e2m1 = torch.empty(16, dtype=torch.float32, device=dev)
+    out_e8m0 = torch.empty(256, dtype=torch.float32, device=dev)
+    _check_kernel[(1,)](nibs, codes, out_e2m1, out_e8m0)
+
+    ref_e2m1 = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=dev)
+    ref_e8m0 = torch.ldexp(torch.ones(256, dtype=torch.float32, device=dev), codes - 127)
+    assert torch.equal(out_e2m1.view(torch.int32), ref_e2m1.view(torch.int32))
+    assert torch.equal(out_e8m0.view(torch.int32), ref_e8m0.view(torch.int32))

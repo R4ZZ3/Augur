@@ -69,6 +69,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     COMPUTE_GATE: tl.constexpr,  # g holds raw logits; KDA gate computed in-kernel
     SAFE_GATE: tl.constexpr,  # bounded gate variant (only branch implemented)
     LOWER_BOUND: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr = True,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -182,21 +183,22 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        # keep the states for multi-query tokens
-        if INPLACE_FINAL_STATE:
-            # Load state index and check for invalid entries
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(tl.int64)
-            # DIVERGENCE from upstream: no slot-0 sentinel (see the load-side note).
-            if final_state_idx >= 0:
-                p_ht = ht + final_state_idx * stride_final_state_token
+        # keep the states for multi-query tokens (skipped when caller discards final_state, e.g. verify)
+        if STORE_FINAL_STATE:
+            if INPLACE_FINAL_STATE:
+                # Load state index and check for invalid entries
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t
+                ).to(tl.int64)
+                # DIVERGENCE from upstream: no slot-0 sentinel (see the load-side note).
+                if final_state_idx >= 0:
+                    p_ht = ht + final_state_idx * stride_final_state_token
+                    p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            else:
+                p_ht = ht + (bos + i_t) * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
-        else:
-            p_ht = ht + (bos + i_t) * stride_final_state_token
-            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         p_q += H * K
         p_k += H * K
@@ -222,7 +224,8 @@ def fused_recurrent_gated_delta_rule_fwd(
     ssm_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    store_final_state: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -233,7 +236,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     num_warps = 1
 
     o = q.new_empty(NK, *v.shape)
-    if inplace_final_state:
+    if not store_final_state or inplace_final_state:
         final_state = initial_state
     else:
         final_state = q.new_empty(T, HV, V, K, dtype=initial_state.dtype)
@@ -285,11 +288,12 @@ def fused_recurrent_gated_delta_rule_fwd(
         COMPUTE_GATE=False,
         SAFE_GATE=True,
         LOWER_BOUND=-5.0,
+        STORE_FINAL_STATE=store_final_state,
         num_warps=num_warps,
         num_stages=num_stages,
     )
     o = o.squeeze(0)
-    return o, final_state
+    return o, (final_state if store_final_state else None)
 
 
 @triton.jit
@@ -534,6 +538,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         ssm_state_indices: torch.Tensor | None = None,
         num_accepted_tokens: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = False,
+        store_final_state: bool = True,
     ):
         o, final_state = fused_recurrent_gated_delta_rule_fwd(
             q=q.contiguous(),
@@ -548,6 +553,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            store_final_state=store_final_state,
         )
 
         return o, final_state
@@ -566,7 +572,8 @@ def fused_recurrent_gated_delta_rule(
     ssm_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    store_final_state: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""
     Args:
         q (torch.Tensor):
@@ -655,5 +662,6 @@ def fused_recurrent_gated_delta_rule(
         ssm_state_indices,
         num_accepted_tokens,
         use_qk_l2norm_in_kernel,
+        store_final_state,
     )
     return o, final_state
