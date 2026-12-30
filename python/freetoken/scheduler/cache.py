@@ -149,7 +149,7 @@ class CacheManager:
         if self.is_hybrid:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
             m = self.prefix_cache.match_prefix(ids)
-            if self.nvme_store is not None:
+            if self.nvme_store is not None and getattr(req, "cache_priority", None) != "ephemeral":
                 m = self._maybe_restore_from_nvme(ids, m)
             return MatchResult(
                 HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value)
@@ -277,6 +277,8 @@ class CacheManager:
             return
         pool = self.linear_state_pool
         for r in reqs:
+            if getattr(r, "cache_priority", None) == "ephemeral":
+                continue
             a = r.toolcall_anchor_len
             if (
                 a is None
@@ -466,6 +468,15 @@ class CacheManager:
             return self._cache_req_swa(req, finished=finished)
         if self.is_hybrid:
             return self._cache_req_hybrid(req, finished=finished)
+        if getattr(req, "cache_priority", None) == "ephemeral":
+            if finished:
+                old_handle = req.cache_handle
+                self.unlock(old_handle)
+                own = self._padded_tail(req, old_handle.cached_len)
+                if self.swa_paged:
+                    self._free_swa(own)
+                self._free(own)
+            return
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
         # [0, old_handle.cached_len)                This part is in the prefix cache before prefill.
@@ -518,6 +529,15 @@ class CacheManager:
         pool = self.linear_state_pool
         old_handle = req.cache_handle
         page_indices = self.page_table[req.table_idx, : req.cached_len]
+
+        if getattr(req, "cache_priority", None) == "ephemeral":
+            if finished:
+                self.unlock(old_handle)
+                self._free(self._padded_tail(req, old_handle.cached_len))
+                self._free_req_slots(req, keep_live=False)
+            else:
+                req.mamba_last_track_seqlen = None
+            return
 
         if finished:
             # A pending freeze (the tool-call anchor, or a prefill ×64 track the request
@@ -605,6 +625,19 @@ class CacheManager:
 
         old_handle = req.cache_handle
         page_indices = self.page_table[req.table_idx, : req.cached_len]
+
+        if getattr(req, "cache_priority", None) == "ephemeral":
+            if finished:
+                self.unlock(old_handle)
+                for level in range(2, len(self.windows) + 1):
+                    spans = _spans_and(self._state_spans(req, level), ((old_handle.cached_len, req.device_len),))
+                    for a, b in spans:
+                        self._pool_free(level, self.page_table[req.table_idx, a:b])
+                    self._set_state_spans(req, level, ())
+                own = self._padded_tail(req, old_handle.cached_len)
+                self._free_swa(own)
+                self._free(own)
+            return
 
         insert_len = align_down(req.cached_len, self.page_size)
         # with window states, the insert takes the request's live spans per tier (see _settle_windows)

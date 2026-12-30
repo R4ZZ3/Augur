@@ -55,14 +55,20 @@ class ReqStats:
     draft_n_accepted: int = 0            # accepted drafts that were committed, after stop truncation
     entropy_sum: float = 0.0             # opt-in summed per-step Shannon entropy (nats)
     entropy_n: int = 0                   # number of entropy samples accumulated
+    entropy_max: float = 0.0             # opt-in peak per-step Shannon entropy (nats)
 
-    def add_entropy(self, value: float, count: int = 1) -> None:
+    def add_entropy(self, value: float, count: int = 1, peak: float | None = None) -> None:
         if count <= 0:
             return
         if value != value or value < 0.0 or value == float("inf"):
             return
         self.entropy_sum += float(value) * count
         self.entropy_n += count
+        p = float(value) if peak is None else float(peak)
+        if not (p == p and p >= 0.0 and p != float("inf")):
+            p = float(value)
+        if p > self.entropy_max:
+            self.entropy_max = p
 
     def stamp_token(self, now: float) -> None:
         if self.first_token_at is None:
@@ -88,6 +94,7 @@ class ReqStats:
         }
         if self.entropy_n > 0:
             timings["mean_entropy"] = self.entropy_sum / self.entropy_n
+            timings["max_entropy"] = self.entropy_max
         return timings
 
 
