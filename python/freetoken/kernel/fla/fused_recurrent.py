@@ -604,12 +604,17 @@ def fused_recurrent_gated_delta_rule(
             Indices to map the input sequences to the initial/final states.
         num_accepted_tokens (Optional[torch.Tensor]):
             Number of accepted tokens for each sequence during decoding.
+        store_final_state (bool):
+            Whether to materialize and store ``final_state``. When ``False``, skips final-state
+            allocation and writes (leaving ``initial_state`` untouched even if
+            ``inplace_final_state=True``) and returns ``None`` as the second tuple element.
+            Default: ``True``.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, HV, V]`.
-        final_state (torch.Tensor):
-            Final state of shape `[N, HV, V, K]`.
+        final_state (Optional[torch.Tensor]):
+            Final state of shape `[N, HV, V, K]`, or `None` when `store_final_state=False`.
 
     Examples::
         >>> import torch

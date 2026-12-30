@@ -493,3 +493,128 @@ def test_triton_mxfp4_register_dequant_exhaustive_bit_exact():
     ref_e8m0 = torch.ldexp(torch.ones(256, dtype=torch.float32, device=dev), codes - 127)
     assert torch.equal(out_e2m1.view(torch.int32), ref_e2m1.view(torch.int32))
     assert torch.equal(out_e8m0.view(torch.int32), ref_e8m0.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton down_col tile check")
+@pytest.mark.parametrize("h", [32, 64, 128])
+def test_gpu_triton_down_col_decode_all_tile_widths(h):
+    """Cover TILES_PER_CTA=1 (H=32), 2 (H=64), and 4 (H=128) paths against row-major decode."""
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.fused_crelu2 import _grouped_decode_down_col
+    from freetoken.moe.fused_ds_fp4 import _grouped_decode
+
+    inter, num_experts, top_k, bs = 256, 4, 2, 4
+    _, _, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=71 + h)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    dev = torch.device("cuda")
+    torch.manual_seed(77 + h)
+    a = (torch.randn(bs * top_k, inter, dtype=torch.float32, device=dev) * 0.25).to(torch.bfloat16)
+    ids = torch.randint(0, num_experts, (bs, top_k), dtype=torch.int32, device=dev)
+    w = torch.full((bs, top_k), 0.5, dtype=torch.float32, device=dev)
+
+    y_row = _grouped_decode(a, dn.to(dev), dns.to(dev), ids, w, a_row_is_route=True, mul_routed_weight=True)
+    y_col = _grouped_decode_down_col(a, dn_col.to(dev), dns_col.to(dev), ids, w)
+    rel_err = (y_row.float() - y_col.float()).abs().mean().item() / max(1e-6, y_row.float().abs().mean().item())
+    assert rel_err < 1e-3, f"h={h} rel_err={rel_err}"
+
+
+def test_mxfp4_crelu2_trusted_prefill_rejects_short_banks_without_launch(monkeypatch):
+    """Whole-layer prefill must fail closed BEFORE any kernel launch if all 4 banks are shorter than view.n."""
+    from types import SimpleNamespace
+    import freetoken.moe.fused_crelu2 as fc
+    from freetoken.layers.quantization.moe.base import ExpertView
+    from freetoken.layers.quantization.moe.mxfp4 import ClampedRelu2Mxfp4MoEKernel
+
+    h, inter, num_experts, short_cap, top_k, t_len = 256, 512, 8, 7, 4, 32
+    gu, gus, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=short_cap, h=h, inter=inter, seed=97)
+    # Column-major shapes with all four banks having capacity 7 < view.n = 8
+    dn_col = torch.zeros((short_cap, inter, h // 2), dtype=torch.uint8)
+    dns_col = torch.full((short_cap, inter // 32, h), 127, dtype=torch.uint8)
+    x = torch.randn(t_len, h, dtype=torch.bfloat16)
+    ids = torch.full((t_len, top_k), 7, dtype=torch.int32)  # legal router ID in [0, 8), OOB for cap 7
+    w = torch.full((t_len, top_k), 0.25, dtype=torch.float32)
+    view = ExpertView(
+        tensors={"gate_up": gu, "gate_up_scale": gus, "down": dn_col, "down_scale": dns_col},
+        n=num_experts,
+    )
+    layer = SimpleNamespace(num_experts=num_experts, limit=7.0)
+    kern = ClampedRelu2Mxfp4MoEKernel()
+
+    launched = []
+    monkeypatch.setattr(fc, "_crelu2_routes", lambda *a, **kw: launched.append("routes"))
+    monkeypatch.setattr(fc, "_routed_experts_crelu2_prefill_chunk", lambda *a, **kw: launched.append("prefill_chunk"))
+
+    for gp in ("0", "1"):
+        monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", gp)
+        with pytest.raises(ValueError, match="invalid bank capacities"):
+            kern.apply(layer, x, w, ids, view, is_prefill=True)
+    assert launched == []
+
+    # Direct routed_experts_crelu2 trusted call with short banks also fails before launching
+    with pytest.raises(ValueError, match="invalid bank capacities"):
+        fc.routed_experts_crelu2(
+            x, ids, w, gu, gus, dn_col, dns_col, 7.0,
+            is_prefill=True, _validated_allow_inactive=False, _validated_num_experts=num_experts,
+        )
+    assert launched == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for async prefill sync check")
+def test_mxfp4_crelu2_trusted_prefill_skips_host_item_sync(monkeypatch):
+    """Whole-layer prefill (view.slots is None, view.n == layer.num_experts) must not trigger host .item()
+    syncs on either GP=0 or real GP=1 grouped dispatch (T*top_k >= 1280), and must match the checked path."""
+    from types import SimpleNamespace
+    from freetoken.kernel import _cpu_moe
+    from freetoken.layers.quantization.moe.base import ExpertView
+    from freetoken.layers.quantization.moe.mxfp4 import ClampedRelu2Mxfp4MoEKernel
+    from freetoken.moe.fused_crelu2 import routed_experts_crelu2, routed_experts_crelu2_prefill
+
+    h, inter, num_experts, top_k, t_len = 256, 512, 8, 4, 320  # 320 * 4 = 1280 routes -> real grouped GP=1
+    gu, gus, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=91)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    dev = torch.device("cuda")
+    gu_g, gus_g = gu.to(dev), gus.to(dev)
+    dnc_g, dnsc_g = dn_col.to(dev), dns_col.to(dev)
+    torch.manual_seed(91)
+    x = (torch.randn(t_len, h, dtype=torch.float32, device=dev) * 0.25).to(torch.bfloat16)
+    ids = torch.randint(0, num_experts, (t_len, top_k), dtype=torch.int32, device=dev)
+    w = torch.full((t_len, top_k), 0.25, dtype=torch.float32, device=dev)
+    view = ExpertView(
+        tensors={"gate_up": gu_g, "gate_up_scale": gus_g, "down": dnc_g, "down_scale": dnsc_g},
+        n=num_experts,
+    )
+    layer = SimpleNamespace(num_experts=num_experts, limit=7.0)
+    kern = ClampedRelu2Mxfp4MoEKernel()
+
+    # Reference outputs from full checked paths (before poisoning Tensor.item)
+    ref_gp0 = routed_experts_crelu2(x, ids, w, gu_g, gus_g, dnc_g, dnsc_g, 7.0, is_prefill=True)
+    ref_gp1 = routed_experts_crelu2_prefill(x, ids, w, gu_g, gus_g, dnc_g, dnsc_g, 7.0, num_experts)
+
+    # Poison Tensor.item on CUDA int tensors to assert zero GPU->CPU syncs during trusted whole-layer prefill.
+    orig_item = torch.Tensor.item
+
+    def _no_cuda_int_sync(self):
+        if self.is_cuda and self.dtype in (torch.int32, torch.int64):
+            raise AssertionError("Unexpected GPU->CPU .item() sync during trusted whole-layer prefill")
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", _no_cuda_int_sync)
+    for gp, ref in (("0", ref_gp0), ("1", ref_gp1)):
+        monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", gp)
+        out = kern.apply(layer, x, w, ids, view, is_prefill=True)
+        assert out.shape == (t_len, h)
+        assert torch.equal(out, ref)
+
+    # Non-None view.slots MUST stay on the untrusted checked path (triggers .item() sync / validation)
+    view_with_slots = ExpertView(
+        tensors=view.tensors, n=num_experts, slots=torch.arange(num_experts, dtype=torch.int32, device=dev)
+    )
+    monkeypatch.setenv("FREETOKEN_CRELU2_GROUPED_PREFILL", "0")
+    with pytest.raises(AssertionError, match="Unexpected GPU->CPU .item"):
+        kern.apply(layer, x, w, ids, view_with_slots, is_prefill=True)

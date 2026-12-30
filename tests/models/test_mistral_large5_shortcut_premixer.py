@@ -539,7 +539,8 @@ def test_mistral_large5_speculative_token_map_keep_rows(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton fused_recurrent GDP verify test")
-def test_gdp_verify_store_final_state_false_bit_exact_and_no_mutation():
+@pytest.mark.parametrize("inplace_final_state", [False, True])
+def test_gdp_verify_store_final_state_false_bit_exact_and_no_mutation(inplace_final_state):
     """Verify store_final_state=False skips dead state writes bit-exactly without mutating initial_state."""
     from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
 
@@ -551,24 +552,26 @@ def test_gdp_verify_store_final_state_false_bit_exact_and_no_mutation():
     v = torch.randn((1, T, hv, dv), dtype=torch.bfloat16, device=dev) * 0.2
     g = -torch.rand((1, T, hv), dtype=torch.float32, device=dev) * 0.5
     beta = torch.rand((1, T, hv), dtype=torch.float32, device=dev)
-    h0 = torch.randn((2, hv, dv, dk), dtype=torch.float32, device=dev) * 0.1
-    h0_ref = h0.clone()
+    h0_base = torch.randn((2, hv, dv, dk), dtype=torch.float32, device=dev) * 0.1
     cu = torch.tensor([0, T], dtype=torch.int64, device=dev)
-    ssm_idx = torch.tensor([[1]], dtype=torch.int64, device=dev)
+    ssm_idx = torch.full((1, T), 1, dtype=torch.int64, device=dev)
 
+    h0_ref_in = h0_base.clone()
     o_ref, ht_ref = fused_recurrent_gated_delta_rule(
         q=q, k=k, v=v, g=g, beta=beta, scale=dk**-0.5,
-        initial_state=h0, inplace_final_state=False, cu_seqlens=cu,
+        initial_state=h0_ref_in, inplace_final_state=inplace_final_state, cu_seqlens=cu,
         ssm_state_indices=ssm_idx, use_qk_l2norm_in_kernel=True, store_final_state=True,
     )
     assert ht_ref is not None
-    assert torch.equal(h0, h0_ref)
+    if not inplace_final_state:
+        assert torch.equal(h0_ref_in, h0_base)
 
+    h0_fast = h0_base.clone()
     o_fast, ht_fast = fused_recurrent_gated_delta_rule(
         q=q, k=k, v=v, g=g, beta=beta, scale=dk**-0.5,
-        initial_state=h0, inplace_final_state=False, cu_seqlens=cu,
+        initial_state=h0_fast, inplace_final_state=inplace_final_state, cu_seqlens=cu,
         ssm_state_indices=ssm_idx, use_qk_l2norm_in_kernel=True, store_final_state=False,
     )
     assert ht_fast is None
-    assert torch.equal(h0, h0_ref)
+    assert torch.equal(h0_fast, h0_base)
     assert torch.equal(o_fast, o_ref)

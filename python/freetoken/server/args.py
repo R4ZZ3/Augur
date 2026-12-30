@@ -1098,7 +1098,7 @@ def parse_args(
         "--spec-token-map",
         type=str,
         default=ServerArgs.speculative_token_map,
-        help="File of little-endian int32 token ids the draft may propose (mtp only). The draft computes logits over those LM head rows alone; the target still verifies over the whole vocabulary. Off by default.",
+        help="Little-endian int32 draft token-id map for MTP: local file path, 'auto' (model default from HF Hub with SHA-256 check), 'hf://<org>/<repo>/<file>', or 'none'/'off'. The draft computes logits over those LM head rows alone; the target still verifies over the whole vocabulary. Off by default.",
     )
 
     parser.add_argument(

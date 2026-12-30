@@ -40,6 +40,7 @@ def _parse_bench_argv(bench_argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None)
     ap.add_argument("--ple-cache-mb", type=int, default=None)
     ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None)
+    ap.add_argument("--speculative-token-map", default=None)
     ap.add_argument("--max-fetch", type=int, default=None)
     ap.add_argument("--max-prefill-length", type=int, default=None)
     assert bench_argv[:2] == ["python", "scripts/bench_ab.py"]
@@ -968,7 +969,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert uri_def == "hf://RASMUS/nemochonk-nano-95b-mxfp4-spec-predictor/predictor_nemochonk_mxfp4_v3_premix_default_w256_d96.pt"
     assert uri_gnm == uri_def
 
-    # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 1,216 slots + MTP_EXPERTS_CPU=1 + overlap prefill
+    # Hardware probe: 16 GB / 64 GB Native Windows -> fixed 1,152 slots (with 24K draft map) + MTP_EXPERTS_CPU=1 + overlap prefill
     doc16 = recommend_profile(
         _hw(gpu_name="RTX 4080", vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=52.0),
         preset="nemochonk-nano-95b",
@@ -978,7 +979,8 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["max_seq_len"] == 16384
     assert doc16["settings"]["speculative_num_steps"] == 3
     assert doc16["settings"]["moe_cache_auto"] is False
-    assert doc16["settings"]["moe_cache_size"] == 1216
+    assert doc16["settings"]["moe_cache_size"] == 1152
+    assert doc16["settings"]["speculative_token_map"] == "auto"
     assert doc16["settings"]["disable_moe_prefill_overlap"] is False
     assert doc16["settings"]["moe_strategy"] == "hybrid"
     assert doc16["settings"]["moe_hybrid_max_fetch"] == 2
@@ -992,7 +994,10 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ADMIT_GATE"] == "1"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_VICTIM_QUEUE"] == "1"
-    assert doc16["settings"]["recommended_env"]["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_OVERLAP_RESIDENT"] == "0"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
+    assert doc16["settings"]["recommended_env"]["FREETOKEN_MTP_ROW_SELECT"] == "1"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_ROW_WEIGHT"] == "1.0"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_FETCH_SCRATCH"] == "4"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "2"
@@ -1003,11 +1008,11 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc16["settings"]["recommended_env"]["FREETOKEN_BANK_CUDA_ALLOC"] == "1"
     assert doc16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
     assert doc16["settings"]["opt_in_auto_split_env"] is None
-    assert "--slots 1216" in (doc16["bench_command"] or "")
+    assert "--slots 1152" in (doc16["bench_command"] or "")
 
     from freetoken.probe import _format_human
     human16 = _format_human(doc16)
-    assert "--moe-cache-size 1216" in human16
+    assert "--moe-cache-size 1152" in human16
     assert "--disable-moe-prefill-overlap" not in human16
     assert "--moe-cache-auto" not in human16
     assert "Adaptive PCIe/CPU Split" not in human16
@@ -1072,7 +1077,7 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
 
     bench_ab = _load_bench_ab()
     parsed16 = _parse_bench_argv(doc16["bench_argv"])
-    assert parsed16.slots == 1216
+    assert parsed16.slots == 1152
     base_cmd, common_env, augur_env = bench_ab.build_preset(parsed16, 16376)
     assert "--disable-moe-prefill-overlap" not in base_cmd
     assert "--moe-demand-copy-stripes" not in base_cmd
@@ -1080,8 +1085,12 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert "--max-prefill-length" in base_cmd and "1536" in base_cmd
     assert "--num-pages" in base_cmd and base_cmd[base_cmd.index("--num-pages") + 1] == "16384"
     assert "--max-seq-len-override" in base_cmd and base_cmd[base_cmd.index("--max-seq-len-override") + 1] == "16384"
+    assert "--speculative-token-map" in base_cmd and base_cmd[base_cmd.index("--speculative-token-map") + 1] == "auto"
     assert "--tool-call-parser" in base_cmd and "mistral_large5" in base_cmd
     assert common_env["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
+    assert common_env["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert common_env["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
+    assert common_env["FREETOKEN_MTP_ROW_SELECT"] == "1"
 
     # Verify explicit --num-pages / --max-seq-len / --slots overrides and tier slot defaults
     custom_args = SimpleNamespace(
@@ -1102,7 +1111,8 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     custom_cmd, _, _ = bench_ab.build_preset(custom_args, 16376)
     assert custom_cmd[custom_cmd.index("--num-pages") + 1] == "20480"
     assert custom_cmd[custom_cmd.index("--max-seq-len-override") + 1] == "24576"
-    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 1216
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376) == 1152
+    assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 16376, has_token_map=False) == 1216
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 768, 16376) == 768
     assert bench_ab._resolve_effective_slots("nemochonk-nano-95b", 0, 32768) == 0
     cmd32, common32, _ = bench_ab.build_preset(custom_args, 32768)
@@ -1628,13 +1638,19 @@ def test_serve_config_deduplicates_flags_and_merges_tier_extra_env(capsys):
             assert toks.count(flag) == 1, (vram, flag, toks)
         if vram == 16:
             assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "1"
-            assert toks[toks.index("--moe-cache-size") + 1] == "1216"
             assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "2"
             assert "--moe-cache-auto" not in toks
+            if sys.platform == "win32":
+                assert toks[toks.index("--moe-cache-size") + 1] == "1152"
+                assert toks[toks.index("--speculative-token-map") + 1] == "auto"
+            else:
+                assert toks[toks.index("--moe-cache-size") + 1] == "1216"
+                assert "--speculative-token-map" not in toks
         else:
             assert doc["env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
             assert "--moe-cache-auto" in toks
             assert toks[toks.index("--moe-hybrid-max-fetch") + 1] == "3"
+            assert "--speculative-token-map" not in toks
 
 
 def test_nemochonk_arm_cmd_overlap_and_platform_bank_cuda_alloc(monkeypatch, capsys):
@@ -2096,6 +2112,10 @@ def test_nemochonk_unified_resolver_thresholds_feasibility_and_hostile_env(monke
     assert "--moe-hybrid-max-fetch 3" in doc_sc_wsl32["server_flags"]
     assert doc_sc_wsl32["env"]["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "0"
     assert doc_sc_wsl32["env"]["FREETOKEN_MTP_ROW_SELECT"] == "0"
+    assert doc_sc_wsl32["env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert doc_sc_wsl32["env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert doc_sc_wsl32["env"]["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert "--speculative-token-map" not in doc_sc_wsl32["server_flags"]
 
     sc_args_16 = SimpleNamespace(**{**vars(sc_args_32), "vram": 16})
     assert cli_mod.cmd_serve_config(sc_args_16) == 0
@@ -2202,7 +2222,7 @@ def test_nemochonk_unified_resolver_thresholds_feasibility_and_hostile_env(monke
     assert doc_rt16["settings"]["embed_weights"] == "host"
     assert "--embed-weights" in doc_rt16["bench_argv"]
     assert doc_rt16["bench_argv"][doc_rt16["bench_argv"].index("--embed-weights") + 1] == "host"
-    assert "--embed-weights host --pin-budget-gb 47" in _format_human(doc_rt16)
+    assert "--embed-weights host --speculative-token-map auto --pin-budget-gb 47" in _format_human(doc_rt16)
     rt_args = _parse_bench_argv(doc_rt16["bench_argv"])
     rt_cmd, _, _ = bench_ab.build_preset(rt_args, 16376, ram_gib=(64.0, 54.0))
     assert rt_cmd[rt_cmd.index("--embed-weights") + 1] == "host"
@@ -2368,20 +2388,47 @@ def test_nemochonk_ps_quoting_try_finally_and_scan_all_misses(monkeypatch):
     assert doc["settings"]["recommended_env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "1"
 
     monkeypatch.delenv("FREETOKEN_SPEC_SCAN_ALL_MISSES", raising=False)
-    doc_def = recommend_profile(
+    # 32 GB tier keeps turbo bundle opt-in pending direct 5090 validation; 16 GB Native Windows enables it by default.
+    doc_def32 = recommend_profile(
         _hw(platform_name="Windows Native", is_wddm=True, vram_gib=32.0, ram_total_gib=64.0, ram_avail_gib=54.0),
         preset="nemochonk-nano-95b",
     )
-    assert doc_def["settings"]["recommended_env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "0"
-    assert doc_def["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
-    assert doc_def["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert doc_def32["settings"]["recommended_env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "0"
+    assert doc_def32["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert doc_def32["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert doc_def32["settings"]["recommended_env"]["FREETOKEN_MTP_ROW_SELECT"] == "0"
+    assert doc_def32["settings"]["recommended_env"]["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert doc_def32["settings"]["speculative_token_map"] is None
 
-    # 3. Phase 2 opt-in flags pass through equally to both A/B arms and validate fail-closed.
-    monkeypatch.setenv("FREETOKEN_ML5_PREMIXER_OVERLAP", "1")
-    monkeypatch.setenv("FREETOKEN_CPU_MOE_SPARSE_WDOWN", "1")
+    doc_def16 = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_def16["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert doc_def16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
+    assert doc_def16["settings"]["recommended_env"]["FREETOKEN_MTP_ROW_SELECT"] == "1"
+    assert doc_def16["settings"]["recommended_env"]["FREETOKEN_OVERLAP_RESIDENT"] == "0"
+    assert doc_def16["settings"]["speculative_token_map"] == "auto"
+    assert doc_def16["settings"]["moe_cache_size"] == 1152
+
+    # 16 GB Linux keeps turbo bundle opt-in at 1,216 slots
+    doc_lin16 = recommend_profile(
+        _hw(platform_name="Linux", is_wddm=False, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_lin16["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert doc_lin16["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert doc_lin16["settings"]["speculative_token_map"] is None
+    assert doc_lin16["settings"]["moe_cache_size"] == 1216
+
+    # 3. Option A flags pass through equally to both A/B arms (including explicit =0 opt-out & OVERLAP_RESIDENT auto-flip).
+    monkeypatch.setenv("FREETOKEN_ML5_PREMIXER_OVERLAP", "0")
+    monkeypatch.setenv("FREETOKEN_CPU_MOE_SPARSE_WDOWN", "0")
+    monkeypatch.delenv("FREETOKEN_OVERLAP_RESIDENT", raising=False)
     _, cenv2, aenv2 = bench_ab.build_preset(args, 16376, ram_gib=(64.0, 54.0))
-    assert cenv2["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
-    assert cenv2["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
+    assert cenv2["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert cenv2["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert aenv2["FREETOKEN_OVERLAP_RESIDENT"] == "1"
     assert "FREETOKEN_ML5_PREMIXER_OVERLAP" not in aenv2
     assert "FREETOKEN_CPU_MOE_SPARSE_WDOWN" not in aenv2
     monkeypatch.setenv("FREETOKEN_ML5_PREMIXER_OVERLAP", "bogus")
@@ -2390,3 +2437,152 @@ def test_nemochonk_ps_quoting_try_finally_and_scan_all_misses(monkeypatch):
             _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
             preset="nemochonk-nano-95b",
         )
+
+
+def test_resolve_token_map_path_and_nemochonk_optout(monkeypatch, tmp_path, capsys):
+    """Verify auto/hf:///none draft token-map resolution, cwd shadow safety, SHA-256 checks, fallback consistency, and quoting."""
+    import dataclasses
+    import hashlib
+    import importlib.util
+    from types import SimpleNamespace
+    import huggingface_hub
+    from freetoken.moe.model_registry import MODEL_SPECS, resolve_token_map_path
+    from freetoken.probe import _format_human
+    from freetoken.spec.mtp.proposer import MTPProposer
+
+    # 1. Opt-out tokens return empty string without hitting HF Hub
+    for opt_out in ("", "none", "OFF", "0", "false"):
+        assert resolve_token_map_path(opt_out, model_hint="nemochonk-nano-95b") == ""
+
+    # 2. Existing local file returned unchanged
+    local_bin = tmp_path / "custom_map.bin"
+    local_bytes = (b"\x00\x00\x00\x00\x01\x00\x00\x00")
+    local_bin.write_bytes(local_bytes)
+    assert resolve_token_map_path(str(local_bin), model_hint="nemochonk-nano-95b") == str(local_bin)
+
+    # 3. Models without a registered draft map return "" for "auto"
+    assert resolve_token_map_path("auto", model_hint="qwen4-mtp") == ""
+    assert resolve_token_map_path("auto", model_hint="unknown-model-xyz") == ""
+
+    # 4. Stray cwd file named 'auto' must NOT shadow reserved 'auto' resolution; './auto' stays local!
+    nc_spec = MODEL_SPECS["nemochonk-nano-95b"]
+    good_file = tmp_path / nc_spec.default_spec_token_map_file
+    good_file.write_bytes(local_bytes)
+    good_sha = hashlib.sha256(local_bytes).hexdigest()
+    shadow_auto = tmp_path / "auto"
+    shadow_auto.write_bytes(b"shadow_garbage")
+    monkeypatch.chdir(tmp_path)
+
+    dl_calls: list[tuple[str, str]] = []
+
+    def _fake_dl(*, repo_id: str, filename: str):
+        dl_calls.append((repo_id, filename))
+        return str(good_file)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+    # Explicit ./auto resolves locally without hitting HF Hub
+    assert resolve_token_map_path("./auto", model_hint="nemochonk-nano-95b") == "./auto"
+    assert dl_calls == []
+
+    # Bare 'auto' MUST still hit HF Hub and fail closed on SHA-256 mismatch despite cwd/auto existing!
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        resolve_token_map_path("auto", model_hint="nemochonk-nano-95b")
+    assert dl_calls == [(nc_spec.predictor_hf_repo, nc_spec.default_spec_token_map_file)]
+
+    # Explicit hf:// URI also fails closed on SHA-256 mismatch
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        resolve_token_map_path(f"hf://{nc_spec.predictor_hf_repo}/{nc_spec.default_spec_token_map_file}")
+
+    # Matching SHA-256 succeeds for both "auto" and explicit "hf://"
+    patched_spec = dataclasses.replace(nc_spec, default_spec_token_map_sha256=good_sha)
+    monkeypatch.setitem(MODEL_SPECS, "nemochonk-nano-95b", patched_spec)
+    assert resolve_token_map_path("auto", model_hint="mistralai/NemoChonk-Nano-95B-A7B-Preview") == str(good_file)
+    assert resolve_token_map_path(
+        f"hf://{nc_spec.predictor_hf_repo}/{nc_spec.default_spec_token_map_file}"
+    ) == str(good_file)
+
+    # 5. MTPProposer.adjust_config resolves "auto" -> local file and "none" -> None via override()
+    overrides: dict[str, object] = {}
+
+    class _DummyDraft:
+        @staticmethod
+        def check_source(_p, _t):
+            return None
+
+    monkeypatch.setattr(MTPProposer, "_draft_class", classmethod(lambda cls, _cfg: _DummyDraft))
+    base_cfg = SimpleNamespace(
+        tp_info=SimpleNamespace(size=1),
+        hf_config=SimpleNamespace(architectures=["MistralLarge5ForCausalLM"]),
+        model_spec=SimpleNamespace(spec_drafts=(("mtp", "dummy:Dummy"),)),
+        use_dummy_weight=False,
+        speculative_draft_model_path=None,
+        model_path="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        speculative_algorithm="mtp",
+        speculative_token_map="auto",
+        model_config=SimpleNamespace(tie_word_embeddings=False, vocab_size=262144, model_type="mistral_large5"),
+    )
+    MTPProposer.adjust_config(base_cfg, lambda k, v: overrides.__setitem__(k, v))
+    assert overrides["speculative_token_map"] == str(good_file)
+
+    overrides.clear()
+    base_cfg.speculative_token_map = "none"
+    MTPProposer.adjust_config(base_cfg, lambda k, v: overrides.__setitem__(k, v))
+    assert overrides["speculative_token_map"] is None
+
+    # 6. Opting out via FREETOKEN_SPEC_TOKEN_MAP=none restores 1,216 slots on 16 GB across probe, bench_ab, serve-config
+    monkeypatch.setenv("FREETOKEN_SPEC_TOKEN_MAP", "none")
+    doc_nomap = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert doc_nomap["status"] == "ok"
+    assert doc_nomap["settings"]["speculative_token_map"] is None
+    assert doc_nomap["settings"]["moe_cache_size"] == 1216
+    assert "--slots 1216" in (doc_nomap["bench_command"] or "")
+    assert "--speculative-token-map none" in (doc_nomap["bench_command"] or "")
+    assert "--speculative-token-map none" in _format_human(doc_nomap)
+
+    # Custom map path with spaces & quotes is safely quoted in probe Serve Config hint
+    tricky_map = r"E:\My Maps\map 'v3' & test.bin"
+    monkeypatch.setenv("FREETOKEN_SPEC_TOKEN_MAP", tricky_map)
+    doc_custom_win = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+    )
+    assert "--speculative-token-map 'E:\\My Maps\\map ''v3'' & test.bin'" in _format_human(doc_custom_win)
+    monkeypatch.setenv("FREETOKEN_SPEC_TOKEN_MAP", "none")
+
+    bench_ab = _load_bench_ab()
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    parsed_nomap = _parse_bench_argv(doc_nomap["bench_argv"])
+    cmd_nomap, _, _ = bench_ab.build_preset(parsed_nomap, 16376, ram_gib=(64.0, 54.0))
+    assert "--speculative-token-map" not in cmd_nomap
+
+    cli_path = _REPO_ROOT / "tools" / "predictor_cli.py"
+    spec = importlib.util.spec_from_file_location("predictor_cli_tmap_test", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+    monkeypatch.setattr(sys, "platform", "win32")
+    rc = cli_mod.cmd_serve_config(
+        SimpleNamespace(
+            model="nemochonk-nano-95b", vram=16, port=8000, collect="", record_dir="", state_dir=".",
+            profile="auto", embed_weights=None, pin_budget_gb=None, speculative_token_map=None,
+        )
+    )
+    assert rc == 0
+    doc_sc_nomap = json.loads(capsys.readouterr().out)
+    assert "--speculative-token-map" not in doc_sc_nomap["server_flags"]
+    assert "--moe-cache-size 1216" in doc_sc_nomap["server_flags"]
+
+    # 7. Plain-LRU fallback on 16 GB Native Windows (insufficient pin budget) uses full vocab + 1,216 slots cleanly
+    monkeypatch.delenv("FREETOKEN_SPEC_TOKEN_MAP", raising=False)
+    doc_fb16 = recommend_profile(
+        _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+        preset="nemochonk-nano-95b",
+        pin_budget_gb=40.0,
+    )
+    assert doc_fb16["status"] == "insufficient"
+    assert doc_fb16["fallback_lru_argv"] is not None
+    assert "--speculative-token-map" not in doc_fb16["fallback_lru_argv"]
+    assert doc_fb16["fallback_lru_argv"][doc_fb16["fallback_lru_argv"].index("--moe-cache-size") + 1] == "1216"
