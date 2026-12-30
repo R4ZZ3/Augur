@@ -149,7 +149,7 @@ class CacheManager:
         if self.is_hybrid:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
             m = self.prefix_cache.match_prefix(ids)
-            if self.nvme_store is not None:
+            if self.nvme_store is not None and getattr(req, "cache_priority", None) != "ephemeral":
                 m = self._maybe_restore_from_nvme(ids, m)
             return MatchResult(
                 HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value)
@@ -277,6 +277,8 @@ class CacheManager:
             return
         pool = self.linear_state_pool
         for r in reqs:
+            if getattr(r, "cache_priority", None) == "ephemeral":
+                continue
             a = r.toolcall_anchor_len
             if (
                 a is None

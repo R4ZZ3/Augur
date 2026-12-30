@@ -1717,3 +1717,350 @@ def test_ephemeral_cache_priority_bypasses_radix_prefix_cache():
     # 4. Warm pin prefix remains 100% intact and tree integrity holds
     assert cm.prefix_cache.match_prefix(pin_ids).cuda_handle.cached_len == 8
     cm.check_integrity()
+
+
+def test_general_client_isolation_omits_etp_fields_and_invalid_peak_fallback():
+    from starlette.requests import Request
+    from freetoken.core import ReqStats
+    from freetoken.server.openai_api import (
+        _augur_response_headers,
+        _augur_start_headers,
+        _build_augur_telemetry,
+    )
+
+    # Standard OpenAI client: no x-gnomon-* / x-augur-* headers, FREETOKEN_REPORT_ENTROPY off
+    plain_req = Request({"type": "http", "headers": []})
+    state = SimpleNamespace(
+        config=SimpleNamespace(enable_cache_report=True, enable_timings_report=True, max_running_req=1),
+        stats=SimpleNamespace(kv_used_pages=10, kv_total_pages=100, waiting_requests=0),
+        cache_pools={"moe_cache_size": 1024},
+    )
+    rs = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    timings = rs.finish(5)
+    assert timings is not None
+    assert "mean_entropy" not in timings and "max_entropy" not in timings
+
+    start_h = _augur_start_headers(state, plain_req)
+    tele = _build_augur_telemetry(state, timings, prompt_tokens=100, cached_tokens=50)
+    resp_h = _augur_response_headers(start_h, tele)
+
+    for key in ("mean_entropy", "max_entropy", "compute_budget", "cache_priority", "agent_phase", "session_id"):
+        assert key not in tele
+    for hdr in (
+        "x-augur-mean-entropy",
+        "x-augur-max-entropy",
+        "x-augur-compute-budget",
+        "x-augur-cache-priority",
+        "x-augur-agent-phase",
+        "x-augur-session-id",
+    ):
+        assert hdr not in start_h
+        assert hdr not in resp_h
+
+    # Invariant check: valid value + invalid peak falls back to value so max_entropy >= mean_entropy
+    rs_bad_peak = ReqStats(enqueued_at=0.0, first_chunk_at=0.01, first_token_at=0.02, last_token_at=0.12)
+    rs_bad_peak.add_entropy(0.50, 2, peak=float("nan"))
+    rs_bad_peak.add_entropy(0.30, 1, peak=float("inf"))
+    t_bp = rs_bad_peak.finish(3)
+    assert t_bp is not None
+    assert abs(t_bp["max_entropy"] - 0.50) < 1e-9
+    assert t_bp["max_entropy"] >= t_bp["mean_entropy"]
+
+
+def test_ephemeral_cache_priority_bypasses_hybrid_radix_and_nvme():
+    from freetoken.core import Req
+    from freetoken.scheduler.cache import CacheManager
+
+    class _FakeLinearStatePool:
+        def __init__(self, num_slots: int = 12) -> None:
+            self.num_slots = num_slots
+            self.padding_slot = 0
+            self._free_slots = list(range(1, num_slots))
+            self.copy_calls: list[tuple[int, int]] = []
+
+        @property
+        def num_free_slots(self) -> int:
+            return len(self._free_slots)
+
+        def alloc(self, n: int) -> list[int]:
+            assert len(self._free_slots) >= n
+            return [self._free_slots.pop() for _ in range(n)]
+
+        def free(self, slots: list[int]) -> None:
+            for s in slots:
+                assert s not in self._free_slots and s != self.padding_slot
+                self._free_slots.append(s)
+
+        def copy_from(self, src: int, dst: int) -> None:
+            self.copy_calls.append((src, dst))
+
+    class _SpyNvmeStore:
+        def __init__(self) -> None:
+            self.lookup_calls = 0
+
+        def lookup(self, ids: torch.Tensor, min_len: int = 0):
+            self.lookup_calls += 1
+            return None
+
+    page_size = 4
+    num_pages = 16
+    page_table = torch.zeros((4, 32), dtype=torch.int32)
+    lsp = _FakeLinearStatePool(num_slots=12)
+    nvme = _SpyNvmeStore()
+    cm = CacheManager(
+        num_pages=num_pages,
+        page_size=page_size,
+        page_table=page_table,
+        type="hybrid_radix",
+        linear_state_pool=lsp,
+        nvme_store=nvme,
+    )
+
+    # 1. General/pin request inserts normally and is allowed to check NVMe
+    pin_ids = torch.arange(10, 18, dtype=torch.int32)
+    pin_mr = cm.match_req(SimpleNamespace(input_ids=pin_ids, input_len=len(pin_ids), cache_priority="pin"))
+    assert nvme.lookup_calls == 1
+    pin_req = Req(
+        input_ids=pin_ids,
+        table_idx=0,
+        cached_len=0,
+        output_len=1,
+        uid=1,
+        sampling_params=SimpleNamespace(),
+        cache_handle=pin_mr.cuda_handle,
+        cache_priority="pin",
+    )
+    pin_req.linear_slot_idx = lsp.alloc(1)[0]
+    pin_req.mamba_ping_pong = tuple(lsp.alloc(2))
+    cm.lock(pin_req.cache_handle)
+    cm.allocate_paged([pin_req])
+    pin_req.cached_len = 8
+    cm.cache_req(pin_req, finished=True)
+    assert cm.prefix_cache.match_prefix(pin_ids).cached_len == 8
+    pages_after_pin = len(cm.free_slots)
+    slots_after_pin = lsp.num_free_slots
+    assert slots_after_pin == 10  # 11 allocatable - 1 donated tree snapshot
+
+    # 2. Ephemeral burst: skips NVMe lookup, skips tool-call GDN snapshot copy,
+    #    bypasses hybrid_radix insert on both unfinished & finished, and frees all 3 GDN slots + KV pages
+    for idx in range(4):
+        eph_ids = torch.arange(100 + idx * 16, 108 + idx * 16, dtype=torch.int32)
+        mr = cm.match_req(SimpleNamespace(input_ids=eph_ids, input_len=len(eph_ids), cache_priority="ephemeral"))
+        assert nvme.lookup_calls == 1  # NVMe promotion skipped for ephemeral
+        assert mr.cuda_handle.cached_len == 0
+        eph_req = Req(
+            input_ids=eph_ids,
+            table_idx=1,
+            cached_len=0,
+            output_len=1,
+            uid=20 + idx,
+            sampling_params=SimpleNamespace(),
+            cache_handle=mr.cuda_handle,
+            cache_priority="ephemeral",
+        )
+        eph_req.linear_slot_idx = lsp.alloc(1)[0]
+        eph_req.mamba_ping_pong = tuple(lsp.alloc(2))
+        cm.lock(eph_req.cache_handle)
+        cm.allocate_paged([eph_req])
+        eph_req.cached_len = 8
+        eph_req.mamba_last_track_seqlen = 4
+        cm.cache_req(eph_req, finished=False)
+        assert eph_req.mamba_last_track_seqlen is None
+        assert cm.prefix_cache.match_prefix(eph_ids).cached_len == 0
+        eph_req.toolcall_anchor_len = 8
+        cm.snapshot_toolcall_anchor([eph_req])
+        assert len(lsp.copy_calls) == 0  # no wasted GPU copy for ephemeral
+        cm.cache_req(eph_req, finished=True)
+        assert cm.prefix_cache.match_prefix(eph_ids).cached_len == 0
+        assert len(cm.free_slots) == pages_after_pin
+        assert lsp.num_free_slots == slots_after_pin
+
+    # 3. Shared-prefix ephemeral request reuses warm pin prefix without freeing it
+    shared_ids = torch.cat([pin_ids[:8], torch.arange(500, 504, dtype=torch.int32)])
+    sm = cm.match_req(SimpleNamespace(input_ids=shared_ids, input_len=len(shared_ids), cache_priority="ephemeral"))
+    assert nvme.lookup_calls == 1
+    assert sm.cuda_handle.cached_len == 8
+    page_table[2, :8] = sm.cuda_handle.get_matched_indices()
+    s_req = Req(
+        input_ids=shared_ids,
+        table_idx=2,
+        cached_len=8,
+        output_len=1,
+        uid=99,
+        sampling_params=SimpleNamespace(),
+        cache_handle=sm.cuda_handle,
+        cache_priority="ephemeral",
+    )
+    s_req.linear_slot_idx = lsp.alloc(1)[0]
+    s_req.mamba_ping_pong = tuple(lsp.alloc(2))
+    cm.lock(s_req.cache_handle)
+    cm.allocate_paged([s_req])
+    s_req.cached_len = 12
+    cm.cache_req(s_req, finished=True)
+    assert cm.prefix_cache.match_prefix(shared_ids).cached_len == 8
+    assert len(cm.free_slots) == pages_after_pin
+    assert lsp.num_free_slots == slots_after_pin
+
+    # 4. General request (cache_priority=None) still checks NVMe normally
+    cm.match_req(SimpleNamespace(input_ids=torch.arange(700, 708, dtype=torch.int32), input_len=8, cache_priority=None))
+    assert nvme.lookup_calls == 2
+    assert cm.prefix_cache.match_prefix(pin_ids).cached_len == 8
+    cm.check_integrity()
+
+
+def test_ephemeral_cache_priority_bypasses_swa_radix_two_tier():
+    from freetoken.core import Req
+    from freetoken.scheduler.cache import CacheManager
+
+    class _FakeSwaPool:
+        def __init__(self, full_tokens: int, swa_tokens: int = 65, tier2_rows: int = 65) -> None:
+            self.swa_paged = True
+            self.swa_num_tokens = swa_tokens
+            self.window_states = (SimpleNamespace(name="tier2", window=4),)
+            self._full_to_swa = torch.zeros(full_tokens + 8, dtype=torch.int64)
+            self._swa_free = torch.arange(1, swa_tokens, dtype=torch.int32)
+            self._t2_map = torch.zeros(full_tokens + 8, dtype=torch.int64)
+            self._t2_free = torch.arange(1, tier2_rows, dtype=torch.int32)
+            self._t2_cap = tier2_rows - 1
+
+        def alloc_swa(self, full_indices: torch.Tensor) -> None:
+            n = int(full_indices.numel())
+            if n == 0:
+                return
+            assert n <= self._swa_free.numel()
+            self._full_to_swa[full_indices.to(torch.int64)] = self._swa_free[:n].to(torch.int64)
+            self._swa_free = self._swa_free[n:]
+
+        def free_swa(self, full_indices: torch.Tensor) -> None:
+            if full_indices.numel() == 0:
+                return
+            fi = full_indices.to(torch.int64)
+            rows = self._full_to_swa[fi]
+            rows = rows[rows > 0]
+            if rows.numel():
+                self._swa_free = torch.cat([self._swa_free, rows.to(torch.int32)])
+            self._full_to_swa[fi] = 0
+
+        def swa_available_size(self) -> int:
+            return int(self._swa_free.numel())
+
+        def alloc_window(self, level: int, full_indices: torch.Tensor) -> None:
+            if level == 1:
+                return self.alloc_swa(full_indices)
+            assert level == 2
+            n = int(full_indices.numel())
+            if n == 0:
+                return
+            assert n <= self._t2_free.numel()
+            self._t2_map[full_indices.to(torch.int64)] = self._t2_free[:n].to(torch.int64)
+            self._t2_free = self._t2_free[n:]
+
+        def free_window(self, level: int, full_indices: torch.Tensor) -> None:
+            if level == 1:
+                return self.free_swa(full_indices)
+            assert level == 2
+            if full_indices.numel() == 0:
+                return
+            fi = full_indices.to(torch.int64)
+            rows = self._t2_map[fi]
+            rows = rows[rows > 0]
+            if rows.numel():
+                self._t2_free = torch.cat([self._t2_free, rows.to(torch.int32)])
+            self._t2_map[fi] = 0
+
+        def window_available_size(self, level: int) -> int:
+            return self.swa_available_size() if level == 1 else int(self._t2_free.numel())
+
+        def window_capacity(self, level: int) -> int:
+            return (self.swa_num_tokens - 1) if level == 1 else self._t2_cap
+
+    page_size = 4
+    num_pages = 16
+    page_table = torch.zeros((4, 32), dtype=torch.int32)
+    swa_pool = _FakeSwaPool(full_tokens=num_pages * page_size)
+    cm = CacheManager(
+        num_pages=num_pages,
+        page_size=page_size,
+        page_table=page_table,
+        type="swa_radix",
+        swa_pool=swa_pool,
+        sliding_window_size=8,
+    )
+
+    # 1. Insert warm pin prefix (8 tokens = 2 pages across full + tier-1 SWA + tier-2 state)
+    pin_ids = torch.arange(10, 18, dtype=torch.int32)
+    pin_mr = cm.match_req(SimpleNamespace(input_ids=pin_ids, input_len=len(pin_ids), cache_priority="pin"))
+    pin_req = Req(
+        input_ids=pin_ids,
+        table_idx=0,
+        cached_len=0,
+        output_len=1,
+        uid=1,
+        sampling_params=SimpleNamespace(),
+        cache_handle=pin_mr.cuda_handle,
+        cache_priority="pin",
+    )
+    cm.lock(pin_req.cache_handle)
+    cm.allocate_paged([pin_req])
+    pin_req.cached_len = 8
+    cm.cache_req(pin_req, finished=True)
+    assert cm.prefix_cache.match_prefix(pin_ids).cached_len == 8
+    pages_after_pin = len(cm.free_slots)
+    swa_after_pin = swa_pool.swa_available_size()
+    t2_after_pin = swa_pool.window_available_size(2)
+
+    # 2. Ephemeral burst (unfinished + finished) must not insert and must return all 3 pool tiers
+    for idx in range(4):
+        eph_ids = torch.arange(100 + idx * 16, 108 + idx * 16, dtype=torch.int32)
+        mr = cm.match_req(SimpleNamespace(input_ids=eph_ids, input_len=len(eph_ids), cache_priority="ephemeral"))
+        assert mr.cuda_handle.cached_len == 0
+        eph_req = Req(
+            input_ids=eph_ids,
+            table_idx=1,
+            cached_len=0,
+            output_len=1,
+            uid=30 + idx,
+            sampling_params=SimpleNamespace(),
+            cache_handle=mr.cuda_handle,
+            cache_priority="ephemeral",
+        )
+        cm.lock(eph_req.cache_handle)
+        cm.allocate_paged([eph_req])
+        eph_req.cached_len = 8
+        cm.cache_req(eph_req, finished=False)
+        assert cm.prefix_cache.match_prefix(eph_ids).cached_len == 0
+        cm.cache_req(eph_req, finished=True)
+        assert cm.prefix_cache.match_prefix(eph_ids).cached_len == 0
+        assert len(cm.free_slots) == pages_after_pin
+        assert swa_pool.swa_available_size() == swa_after_pin
+        assert swa_pool.window_available_size(2) == t2_after_pin
+
+    # 3. Shared-prefix ephemeral request preserves warm pin prefix and leaks 0 slots
+    shared_ids = torch.cat([pin_ids[:4], torch.arange(500, 504, dtype=torch.int32)])
+    sm = cm.match_req(SimpleNamespace(input_ids=shared_ids, input_len=len(shared_ids), cache_priority="ephemeral"))
+    assert sm.cuda_handle.cached_len == 4
+    page_table[2, :4] = sm.cuda_handle.get_matched_indices()
+    s_req = Req(
+        input_ids=shared_ids,
+        table_idx=2,
+        cached_len=4,
+        output_len=1,
+        uid=99,
+        sampling_params=SimpleNamespace(),
+        cache_handle=sm.cuda_handle,
+        cache_priority="ephemeral",
+    )
+    cm.lock(s_req.cache_handle)
+    cm.allocate_paged([s_req])
+    s_req.cached_len = 8
+    cm.cache_req(s_req, finished=False)
+    assert cm.prefix_cache.match_prefix(shared_ids).cached_len == 4
+    cm.cache_req(s_req, finished=True)
+    assert cm.prefix_cache.match_prefix(shared_ids).cached_len == 4
+    assert len(cm.free_slots) == pages_after_pin
+    assert swa_pool.swa_available_size() == swa_after_pin
+    assert swa_pool.window_available_size(2) == t2_after_pin
+
+    # 4. Exact pool conservation across full, tier-1 SWA, and tier-2 state rows
+    assert cm.prefix_cache.match_prefix(pin_ids).cached_len == 8
+    cm.check_integrity()

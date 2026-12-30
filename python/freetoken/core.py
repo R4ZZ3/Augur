@@ -65,7 +65,9 @@ class ReqStats:
         self.entropy_sum += float(value) * count
         self.entropy_n += count
         p = float(value) if peak is None else float(peak)
-        if p == p and p >= 0.0 and p != float("inf") and p > self.entropy_max:
+        if not (p == p and p >= 0.0 and p != float("inf")):
+            p = float(value)
+        if p > self.entropy_max:
             self.entropy_max = p
 
     def stamp_token(self, now: float) -> None:

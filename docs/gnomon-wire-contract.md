@@ -21,8 +21,9 @@ Long multi-turn agentic prompts (16k-32k context) can spend several seconds in p
 | Header / Field | Direction | Behavior |
 |---|---|---|
 | `x-session-id` (fallbacks: `x-engine-session-id`, `x-augur-session-id`, `x-opencode-session`) | Client -> Augur | Optional session correlation ID. Sanitized to `[A-Za-z0-9._:/-]` (max 128 chars; CR/LF and unsafe chars stripped) and echoed as `x-augur-session-id` and `augur_telemetry.session_id`. |
-| `x-gnomon-cache-priority` (aliases: `x-augur-cache-priority`, `x-cache-priority`) | Client -> Augur | Optional hint validated strictly against `pin` or `ephemeral` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). When supplied and valid, echoed as `x-augur-cache-priority` and `augur_telemetry.cache_priority` (omitted otherwise). |
+| `x-gnomon-cache-priority` (aliases: `x-augur-cache-priority`, `x-cache-priority`) | Client -> Augur | Optional hint validated strictly against `pin` or `ephemeral` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). When supplied and valid, echoed as `x-augur-cache-priority` and `augur_telemetry.cache_priority` (omitted otherwise). Requests tagged `ephemeral` can still read already-in-VRAM warm prefixes for free, but bypass prefix-cache insertion on `radix`, `hybrid_radix`, and `swa_radix`, skip cold NVMe prefix promotion, skip tool-call GDN snapshot copies, and keep `SpecRouteHooks` session EMA isolated. General requests without `ephemeral` are completely unaffected. |
 | `x-gnomon-phase` (aliases: `x-augur-agent-phase`, `x-agent-phase`) | Client -> Augur | Optional agent phase hint validated strictly against `explore`, `plan`, `edit`, or `verify` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). When supplied and valid, echoed as `x-augur-agent-phase` and `augur_telemetry.agent_phase` (omitted otherwise). |
+| `x-gnomon-compute-budget` (aliases: `x-augur-compute-budget`, `x-compute-budget`) | Client -> Augur | Optional ETP v1 compute-budget hint validated strictly against `low`, `standard`, or `high` (unknown values ignored; precedence `x-gnomon-*` > `x-augur-*` > generic). Currently echo-only: when supplied and valid, echoed as `x-augur-compute-budget` (start + response headers) and `augur_telemetry.compute_budget` (omitted otherwise). |
 | `reasoning_effort` | Client -> Augur | Standard OpenAI effort field (`none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`). Maps cleanly onto the model's `enable_thinking` chat-template toggle. |
 | `stream_options.include_usage` | Client -> Augur | Recommended `true` on streaming calls so token usage and `augur_telemetry` ride cleanly on the dedicated final summary chunk before `data: [DONE]`. |
 
@@ -70,6 +71,8 @@ Non-streamed responses return a single final header set (no separate start-of-st
 | `x-augur-decode-tps` | `64.20` | Requires `--enable-timings-report`. |
 | `x-augur-spec-accept-rate` | `0.7500` | Requires `--enable-timings-report`; omitted when speculative decoding is inactive. |
 | `x-augur-mean-entropy` | `0.8423` | Optional; requires `--enable-timings-report` and `FREETOKEN_REPORT_ENTROPY=1` (default `0`, raw-logit `T=1.0` Shannon entropy in nats; omitted when unset/absent). |
+| `x-augur-max-entropy` | `1.9250` | Optional; requires `--enable-timings-report` and `FREETOKEN_REPORT_ENTROPY=1` (default `0`, peak per-committed-token raw-logit `T=1.0` Shannon entropy in nats; omitted when unset/absent). |
+| `x-augur-compute-budget` | `low` | Optional echo of incoming `x-gnomon-compute-budget` (`low`, `standard`, or `high`; omitted when absent or invalid). |
 | `x-augur-kv-used-pct` | `42.50` | Pre-free batch KV occupancy (%) at turn completion. |
 | `x-augur-moe-demand-copies-per-step` | `18.250` | Requires `--enable-timings-report` and `--max-running-requests 1`; omitted on dense, multi-pool, or `max_running_requests > 1` configurations. |
 
@@ -106,6 +109,8 @@ Non-streamed responses return a single final header set (no separate start-of-st
 - `moe_demand_copies_per_step` (`number | null`): Mean GPU demand-copy misses per verify/decode step on supported single-request offload paths (`--max-running-requests 1`, single-pool cache), or `null` when unavailable (dense model, multi-pool bypass, `--max-running-requests > 1`, or `--moe-demand-copy-stripes 0` without a predictor). Gated on `--enable-timings-report`.
 - `moe_slots` (`integer`): Active GPU MoE expert cache slot capacity.
 - `mean_entropy` (`number`, optional): Present only when `--enable-timings-report` is enabled and `FREETOKEN_REPORT_ENTROPY=1` (default `0`) populates a finite non-negative `timings["mean_entropy"]` (mean per-committed-token raw-logit `T=1.0` Shannon entropy in nats; omitted when disabled, `None`, `NaN`, or `±Inf` so default clients stay unchanged).
+- `max_entropy` (`number`, optional): Present only when `--enable-timings-report` is enabled and `FREETOKEN_REPORT_ENTROPY=1` (default `0`) populates a finite non-negative `timings["max_entropy"]` (peak per-committed-token raw-logit `T=1.0` Shannon entropy in nats across both plain decode and speculative verify steps; omitted when disabled so default clients stay unchanged).
+- `compute_budget` (`string`, optional): Present only when a valid `x-gnomon-compute-budget` (`low`, `standard`, or `high`) header was supplied.
 - `session_id` (`string`, optional): Present only when a valid `x-session-id` header was supplied.
 
 ### Readiness Probe (`GET /ready`)
@@ -150,7 +155,10 @@ For multi-turn coding agents (such as `gnomonharness`) relying on warm radix KV 
 - **Measured Warm-Prefix Cost (Fixed-Trajectory Diagnostic, `Qwen4-FP8`, `2,150` slots):** On ~15.9k warm contexts (`n=2` per condition per Block 2 arm), steady `high -> high` averaged `15,829.5` shared prefix tokens with `15,776` cached (`99.38%`), whereas switching `high -> low/off` dropped to `9` shared tokens and `0` cached (`0.0%`), increasing median prefill duration by **`4,845.2` to `5,027.5 ms`** (`+4.85 to +5.03 s` rounded).
 - **Client Recommendation:** Keep `reasoning_effort` constant for the lifetime of a warm multi-turn session. Only change effort at natural cold-prefix boundaries (new session or immediately after context compaction).
 
-## 5. Co-Design Scope Note (HTTP Header Plumbing vs. Engine Transport)
+## 8. Gnomon vs. General Activation Boundary
 
-- **Wired now:** HTTP validation/echo for `x-gnomon-cache-priority` (`pin` | `ephemeral`), `x-gnomon-phase` (`explore` | `plan` | `edit` | `verify`), `x-engine-session-id` / `x-augur-session-id` session fallbacks, and `SpecRouteHooks.begin_request(..., ephemeral=..., phase=...)` keeping `_session_ema[session_id]` isolated from ephemeral side-ops.
-- **Deferred (follow-up ZMQ PR):** Propagating `ephemeral`/`phase` flags across `FrontendManager -> Scheduler -> Engine` over ZMQ alongside `DELETE /v1/sessions/{session_id}` (matching PR #17's scope boundary).
+All ETP v1 / Gnomon extensions are strictly opt-in so standard OpenAI/Anthropic/general clients see zero behavior or wire-format regressions:
+
+- **Header-gated per request:** `cache_priority`, `agent_phase`, and `compute_budget` activate and echo ONLY when explicitly sent in request headers (`x-gnomon-*` > `x-augur-*` > generic) with valid allowlisted values. Absent or unrecognized values are omitted from headers, `augur_telemetry`, and engine routing.
+- **Env-gated telemetry:** `mean_entropy` and `max_entropy` require `FREETOKEN_REPORT_ENTROPY=1` (default `0`) plus `--enable-timings-report`; when unset, zero entropy math runs and neither field is emitted.
+- **Cache isolation:** `ephemeral` KV bypass (radix, hybrid-radix, SWA-radix, NVMe restore skip, tool-call GDN snapshot skip, and `SpecRouteHooks` session EMA isolation) triggers ONLY for requests tagged `cache_priority="ephemeral"`. General requests without `ephemeral` retain full prefix caching and NVMe restore behavior.
