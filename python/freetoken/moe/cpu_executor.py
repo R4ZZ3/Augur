@@ -299,6 +299,10 @@ class CpuMoeExecutor:
         self.isa = self._ext.isa_name()
         self.spin_wait = _spin_wait_ok(core_ids, coord_core)
         self._ext.set_spin_wait(self.spin_wait)
+        self._log_stats = os.environ.get("FREETOKEN_CPU_MOE_LOG_STATS", "0").strip() == "1"
+        self._last_stats_logged_tasks = 0
+        if self._log_stats and hasattr(self._ext, "set_stats_enabled"):
+            self._ext.set_stats_enabled(True)
 
         spare = len(physical_core_cpus()) - nthreads - (1 if coord_core >= 0 else 0) - 1
         clamp = max(1, min(torch.get_num_threads(), spare))
@@ -735,6 +739,39 @@ class CpuMoeExecutor:
         out.copy_(self._io["y"][:bs], non_blocking=True)
         return out if add_to is None else add_to + out
 
+    def stats_summary(self) -> dict:
+        if not hasattr(self._ext, "stats_summary"):
+            return {}
+        out = dict(self._ext.stats_summary())
+        out["coord_core"] = self._coord_core
+        return out
+
+    def reset_stats(self) -> None:
+        if hasattr(self._ext, "reset_stats"):
+            self._ext.reset_stats()
+        self._last_stats_logged_tasks = 0
+
+    def log_stats_if_due(self, *, force: bool = False, min_delta_tasks: int = 256) -> None:
+        if not self._log_stats or not hasattr(self._ext, "stats_summary"):
+            return
+        s = self.stats_summary()
+        total = int(s.get("total_tasks", 0))
+        if not force and (total - self._last_stats_logged_tasks) < min_delta_tasks:
+            return
+        if total == 0:
+            return
+        self._last_stats_logged_tasks = total
+        logger.info_rank0(
+            f"cpu-moe stats: isa={s.get('isa_name')} threads={s.get('num_threads')} "
+            f"coord_core={s.get('coord_core')} tasks={total} "
+            f"total_p50={s.get('submit_to_done_p50_us', 0.0):.1f}us "
+            f"total_p95={s.get('submit_to_done_p95_us', 0.0):.1f}us "
+            f"p1_p95={s.get('p1_p95_us', 0.0):.1f}us "
+            f"bar_p95={s.get('bar_p95_us', 0.0):.1f}us "
+            f"p2_p95={s.get('p2_p95_us', 0.0):.1f}us "
+            f"mean_uniq={s.get('mean_active_unique', 0.0):.1f} mean_routes={s.get('mean_active_routes', 0.0):.1f}"
+        )
+
     def _watchdog_tick(self, suspect: dict) -> None:
         """One watchdog sampling round (called every 2 s by ``_watchdog_main``).
 
@@ -747,6 +784,7 @@ class CpuMoeExecutor:
         holds (first_seen, served_at_first_sight) and persists across ticks."""
         if not self._ext.flag_pending():
             suspect.clear()
+            self.log_stats_if_due()
             return
         now = time.monotonic()
         served = self._ext.flag_served()

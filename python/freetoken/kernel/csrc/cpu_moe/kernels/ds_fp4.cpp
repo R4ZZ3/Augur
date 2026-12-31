@@ -459,7 +459,10 @@ class DsFp4Format final : public MoeFormat {
 class Mxfp4Crelu2Format final : public MoeFormat {
  public:
   Mxfp4Crelu2Format(const MoeParams& p, const FormatArgs& a)
-      : MoeFormat(p), dot_(select_dsdot()), use_avx512_(pick_isa() >= ISA_AVX512) {
+      : MoeFormat(p),
+        dot_(select_dsdot()),
+        use_avx512_(pick_isa() >= ISA_AVX512),
+        use_avx2_(pick_isa() >= ISA_AVX2) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     down_ = a.bank("down");
@@ -678,6 +681,66 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     _mm512_storeu_ps(out32, acc_lo);
     _mm512_storeu_ps(out32 + 16, acc_hi);
   }
+
+  CPU_MOE_TARGET("avx2,fma")
+  static inline __m256 decode_e8m0_8_avx2(const uint8_t* p) {
+    __m256i codes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    __m256i clamped = _mm256_min_epi32(codes, _mm256_set1_epi32(254));
+    __m256i bits = _mm256_slli_epi32(clamped, 23);
+    __m256i is_zero = _mm256_cmpeq_epi32(clamped, _mm256_setzero_si256());
+    bits = _mm256_blendv_epi8(bits, _mm256_set1_epi32(0x00400000), is_zero);
+    return _mm256_castsi256_ps(bits);
+  }
+
+  CPU_MOE_TARGET("avx2,fma")
+  static void down_col_sparse_avx2(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0,
+                                   int nb_i, const uint8_t* blk_cnt, const uint8_t* blk_idx,
+                                   const float* blk_val, const float* e2m1, float* out32) {
+    const __m256 mag8 = _mm256_loadu_ps(e2m1);
+    const __m256i loma = _mm256_set1_epi32(0xF);
+    const size_t tile_off = (size_t)(h0 / 32) * 16;
+    __m256 acc_lo0 = _mm256_setzero_ps();
+    __m256 acc_lo1 = _mm256_setzero_ps();
+    __m256 acc_hi0 = _mm256_setzero_ps();
+    __m256 acc_hi1 = _mm256_setzero_ps();
+    for (int b = 0; b < nb_i; ++b) {
+      const int cnt = blk_cnt[b];
+      if (cnt == 0) continue;
+      const size_t b0 = (size_t)b * 32;
+      const uint8_t* bi = blk_idx + b0;
+      const float* bv = blk_val + b0;
+      __m256 blk_lo0 = _mm256_setzero_ps();
+      __m256 blk_lo1 = _mm256_setzero_ps();
+      __m256 blk_hi0 = _mm256_setzero_ps();
+      __m256 blk_hi1 = _mm256_setzero_ps();
+      for (int k = 0; k < cnt; ++k) {
+        if (k + 4 < cnt) {
+          _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+        }
+        const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + tile_off;
+        const __m256 vv = _mm256_set1_ps(bv[k]);
+        const __m256i wi0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col)));
+        const __m256 vlo0 = e2m1_decode8(_mm256_and_si256(wi0, loma), mag8);
+        const __m256 vhi0 = e2m1_decode8(_mm256_srli_epi32(wi0, 4), mag8);
+        blk_lo0 = _mm256_fmadd_ps(vlo0, vv, blk_lo0);
+        blk_hi0 = _mm256_fmadd_ps(vhi0, vv, blk_hi0);
+        const __m256i wi1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 8)));
+        const __m256 vlo1 = e2m1_decode8(_mm256_and_si256(wi1, loma), mag8);
+        const __m256 vhi1 = e2m1_decode8(_mm256_srli_epi32(wi1, 4), mag8);
+        blk_lo1 = _mm256_fmadd_ps(vlo1, vv, blk_lo1);
+        blk_hi1 = _mm256_fmadd_ps(vhi1, vv, blk_hi1);
+      }
+      const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
+      acc_lo0 = _mm256_fmadd_ps(blk_lo0, decode_e8m0_8_avx2(sc_ptr), acc_lo0);
+      acc_lo1 = _mm256_fmadd_ps(blk_lo1, decode_e8m0_8_avx2(sc_ptr + 8), acc_lo1);
+      acc_hi0 = _mm256_fmadd_ps(blk_hi0, decode_e8m0_8_avx2(sc_ptr + 16), acc_hi0);
+      acc_hi1 = _mm256_fmadd_ps(blk_hi1, decode_e8m0_8_avx2(sc_ptr + 24), acc_hi1);
+    }
+    _mm256_storeu_ps(out32, acc_lo0);
+    _mm256_storeu_ps(out32 + 8, acc_lo1);
+    _mm256_storeu_ps(out32 + 16, acc_hi0);
+    _mm256_storeu_ps(out32 + 24, acc_hi1);
+  }
 #endif
 
   void down_col_sparse_scalar(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0, int h1,
@@ -728,6 +791,10 @@ class Mxfp4Crelu2Format final : public MoeFormat {
           down_col_sparse_avx512(dp_e, ds_e, H, Hh, h0, nb_i_, blk_cnt, blk_idx, blk_val, e2m1_lut_, out_j);
           continue;
         }
+        if (use_avx2_ && (h1 - h0) == 32 && (h0 & 31) == 0) {
+          down_col_sparse_avx2(dp_e, ds_e, H, Hh, h0, nb_i_, blk_cnt, blk_idx, blk_val, e2m1_lut_, out_j);
+          continue;
+        }
 #endif
         down_col_sparse_scalar(dp_e, ds_e, H, Hh, h0, h1, nb_i_, blk_cnt, blk_idx, blk_val, out_j);
       }
@@ -774,6 +841,7 @@ class Mxfp4Crelu2Format final : public MoeFormat {
  private:
   dsdot_fn dot_;
   bool use_avx512_ = false;
+  bool use_avx2_ = false;
   bool down_col_major_ = false;
   int nb_i_ = 0;
   const uint64_t* gate_up_ = nullptr;

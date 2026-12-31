@@ -36,3 +36,57 @@ def test_32gb_wsl2_default_cap_is_still_rejected():
     assert plan.ram_ok is False
     assert plan.host_ram_viable is False
     assert any("Total host RAM" in b for b in plan.blocking)
+
+
+def test_reserve_host_cores_passthrough_and_validation():
+    import pytest
+
+    # Default is 0 on both arms
+    plan0 = resolve_nemochonk_launch(
+        platform_name="Windows Native",
+        is_wddm=True,
+        vram_gib=16.0,
+        ram_total_gib=63.8,
+        ram_avail_gib=52.0,
+        env={},
+    )
+    assert plan0.common_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+    assert plan0.track1_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+
+    # Validated overrides 1, 2, 8 propagate cleanly to both arms
+    for val in ("1", "2", "8"):
+        plan = resolve_nemochonk_launch(
+            platform_name="WSL2",
+            is_wddm=True,
+            vram_gib=31.8,
+            ram_total_gib=54.9,
+            ram_avail_gib=53.0,
+            env={"FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": val},
+        )
+        assert plan.common_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == val
+        assert plan.track1_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == val
+
+    # Fallback LRU command also honors override when pin budget fails
+    plan_fb = resolve_nemochonk_launch(
+        platform_name="WSL2",
+        is_wddm=True,
+        vram_gib=16.0,
+        ram_total_gib=54.9,
+        ram_avail_gib=53.0,
+        env={"FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "2"},
+    )
+    assert plan_fb.full_pin_ok is False
+    assert plan_fb.fallback_lru_env is not None
+    assert plan_fb.fallback_lru_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "2"
+
+    # Invalid values fail closed
+    for bad in ("-1", "9", "abc"):
+        with pytest.raises(ValueError, match="FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"):
+            resolve_nemochonk_launch(
+                platform_name="Windows Native",
+                is_wddm=True,
+                vram_gib=16.0,
+                ram_total_gib=63.8,
+                ram_avail_gib=52.0,
+                env={"FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": bad},
+            )
