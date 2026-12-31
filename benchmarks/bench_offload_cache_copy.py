@@ -110,12 +110,15 @@ def make_cache(profile: ModelProfile, cache_slots: int, device: torch.device) ->
     # would demand -- and allocate against -- the full per-layer banks). Per the
     # per-layer host bank contract, bank_sources/banks hold a list of per-layer
     # sources; only index 0 (LAYER_ID) is ever populated/read here.
+    slot_caches: list[torch.Tensor] = []
     for name, (elems, dtype) in bank_specs(profile).items():
         source = torch.empty(profile.experts, elems, dtype=dtype, device="cpu", pin_memory=True)
         slot_cache = torch.empty(cache_slots, elems, dtype=dtype, device=device)
         cache.bank_sources[name] = [source]
         cache.bank_caches[name] = slot_cache
         cache.banks.append(([source], slot_cache))
+        slot_caches.append(slot_cache)
+    cache._pool_bank_views = [tuple(slot_caches)]
     return cache
 
 

@@ -90,3 +90,52 @@ def test_reserve_host_cores_passthrough_and_validation():
                 ram_avail_gib=52.0,
                 env={"FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": bad},
             )
+
+
+def test_32gb_gen5_defaults_promoted_with_sparse_wdown_off():
+    for plat in ("WSL2", "Windows Native"):
+        plan = resolve_nemochonk_launch(
+            platform_name=plat,
+            is_wddm=True,
+            vram_gib=31.8,
+            ram_total_gib=54.9 if plat == "WSL2" else 63.8,
+            ram_avail_gib=53.0,
+            env={},
+        )
+        assert plan.max_fetch == 10
+        assert plan.speculative_token_map == "auto"
+        assert plan.common_env["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
+        assert plan.common_env["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+        assert plan.common_env["FREETOKEN_MTP_ROW_SELECT"] == "1"
+        assert plan.common_env["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+        assert plan.common_env["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+        assert plan.track1_env["FREETOKEN_OVERLAP_RESIDENT"] == "0"
+        assert plan.track1_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "10"
+        assert plan.track1_env["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+
+
+def test_32gb_explicit_cli_and_env_opt_outs_win():
+    plan = resolve_nemochonk_launch(
+        platform_name="WSL2",
+        is_wddm=True,
+        vram_gib=31.8,
+        ram_total_gib=54.9,
+        ram_avail_gib=53.0,
+        cli_max_fetch=3,
+        cli_speculative_token_map="none",
+        env={
+            "FREETOKEN_ML5_PREMIXER_OVERLAP": "0",
+            "FREETOKEN_MTP_ROW_SELECT": "0",
+            "FREETOKEN_CRELU2_GROUPED_PREFILL": "0",
+            "FREETOKEN_SPEC_FETCH_SCRATCH": "4",
+            "FREETOKEN_SPEC_SCRATCH_MIN_ROWS": "2",
+        },
+    )
+    assert plan.max_fetch == 3
+    assert plan.speculative_token_map is None
+    assert plan.common_env["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
+    assert plan.common_env["FREETOKEN_MTP_ROW_SELECT"] == "0"
+    assert plan.common_env["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "0"
+    assert plan.track1_env["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    assert plan.track1_env["FREETOKEN_SPEC_FETCH_SCRATCH"] == "4"
+    assert plan.track1_env["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "2"

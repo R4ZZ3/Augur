@@ -225,13 +225,15 @@ def resolve_nemochonk_launch(
     if vram_gib >= NEMO_VRAM_32_CUTOFF_GIB:
         tier_gb = 32
         is_16g = False
+        is_32g = True
         default_pages = 65536
-        default_mf = 3
+        default_mf = 10
         default_mpl = 4096
         default_mtp_cpu = "0"
     elif vram_gib >= NEMO_VRAM_24_CUTOFF_GIB:
         tier_gb = 24
         is_16g = False
+        is_32g = False
         default_pages = 32768
         default_mf = 3
         default_mpl = 4096
@@ -239,6 +241,7 @@ def resolve_nemochonk_launch(
     else:
         tier_gb = 16
         is_16g = True
+        is_32g = False
         default_pages = 16384
         default_mf = 2
         default_mpl = 1536
@@ -269,7 +272,11 @@ def resolve_nemochonk_launch(
     # 16 GB Native Windows CPU-MTP tier; keep 24/32 GB resident-MTP and WSL2/Linux opt-in via
     # explicit CLI/env flags pending direct hardware/memory validation.
     turbo_bundle_default = bool(is_16g and platform_name == "Windows Native")
-    default_tmap: str | None = "auto" if turbo_bundle_default else None
+    # Promote the hardware-verified RTX 5090 32 GB PCIe Gen5 bundle (Arm 6, PR #46 @ b6d2468):
+    # PREMIXER_OVERLAP=1, ROW_SELECT=1, GROUPED_PREFILL=1, max_fetch=10, SCRATCH=10, MIN_ROWS=1,
+    # --speculative-token-map auto, while keeping SPARSE_WDOWN=0 (see comment below).
+    gen5_32g_default = bool(is_32g)
+    default_tmap: str | None = "auto" if (turbo_bundle_default or gen5_32g_default) else None
 
     # Draft vocab token-map precedence: CLI > FREETOKEN_SPEC_TOKEN_MAP > tier/platform default.
     raw_tmap = (
@@ -423,7 +430,11 @@ def resolve_nemochonk_launch(
 
     # 4. Validated environment knobs (shared vs Track-1 Arm B only)
     mtp_cpu = _parse_mtp_cpu(src_env.get("FREETOKEN_MTP_EXPERTS_CPU"), default_mtp_cpu)
-    grouped_prefill = _parse_bool_flag("FREETOKEN_CRELU2_GROUPED_PREFILL", src_env.get("FREETOKEN_CRELU2_GROUPED_PREFILL"), "0")
+    grouped_prefill = _parse_bool_flag(
+        "FREETOKEN_CRELU2_GROUPED_PREFILL",
+        src_env.get("FREETOKEN_CRELU2_GROUPED_PREFILL"),
+        "1" if gen5_32g_default else "0",
+    )
     prefill_tile = _parse_int_flag(
         "FREETOKEN_ML5_PREFILL_TILE",
         src_env.get("FREETOKEN_ML5_PREFILL_TILE"),
@@ -432,12 +443,16 @@ def resolve_nemochonk_launch(
         multiple_of=64,
     )
     default_turbo_flag = "1" if turbo_bundle_default else "0"
+    default_overlap_flag = "1" if (turbo_bundle_default or gen5_32g_default) else "0"
     mtp_row_select = _parse_bool_flag(
-        "FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), default_turbo_flag
+        "FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), default_overlap_flag
     )
     premixer_overlap = _parse_bool_flag(
-        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), default_turbo_flag
+        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), default_overlap_flag
     )
+    # Keep SPARSE_WDOWN=0 on 32 GB (avx512 / Ryzen 9 9950X3D): PR #46 cpu-moe stats showed
+    # down_col_sparse_avx512 (16B loads per 64B cache line at 384B strides) inflated p2_p95
+    # 5.2x-6.2x warm (773 -> 4,022-4,799 us) and 7.8x cold (8.79 -> 68.66 ms).
     sparse_wdown = _parse_bool_flag(
         "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), default_turbo_flag
     )
@@ -454,14 +469,14 @@ def resolve_nemochonk_launch(
     fetch_scratch = _parse_int_flag(
         "FREETOKEN_SPEC_FETCH_SCRATCH",
         src_env.get("FREETOKEN_SPEC_FETCH_SCRATCH"),
-        4,
+        10 if gen5_32g_default else 4,
         min_val=0,
         max_val=64,
     )
     scratch_min_rows = _parse_int_flag(
         "FREETOKEN_SPEC_SCRATCH_MIN_ROWS",
         src_env.get("FREETOKEN_SPEC_SCRATCH_MIN_ROWS"),
-        2,
+        1 if gen5_32g_default else 2,
         min_val=1,
         max_val=16,
     )

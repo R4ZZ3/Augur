@@ -795,9 +795,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ),
             32: VramTierSpec(
                 32, 65536, 65536, 0.88,
-                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "3", "--max-prefill-length", "4096", "--num-pages", "65536", "--max-seq-len-override", "65536"),
+                extra_cli_flags=("--moe-cache-auto", "--moe-hybrid-max-fetch", "10", "--max-prefill-length", "4096", "--num-pages", "65536", "--max-seq-len-override", "65536"),
                 extra_env={"FREETOKEN_MTP_EXPERTS_CPU": "0"},
-                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; --moe-cache-auto, 4096-token prefill chunks, max_fetch=3, resident GPU MTP. Keeps PREMIXER_OVERLAP, SPARSE_WDOWN, ROW_SELECT, and --speculative-token-map auto opt-in pending direct 5090/WSL2 validation. On 64 GB WSL2, uses Elja's tested --embed-weights gpu + FREETOKEN_PIN_BUDGET_GB=45 recipe (28/28 pinned layers, Track 1 active). Separate RTX 5090 observations on dedf8c0: opt-in FREETOKEN_CRELU2_GROUPED_PREFILL=1 (BM=16) cut cold 2k/4k/8k TTFT -28.7% to -35.9%, and Track 1 --moe-hybrid-max-fetch 6 reached 62.12 tot / 64.48 med tok/s (+5.45% vs LRU mf=3).",
+                note="32 GB sm_89+ cards (RTX 5090) + 64 GB+ RAM; promotes verified PR #46 Arm 6 Gen5 defaults (--moe-cache-auto, max_fetch=10, SCRATCH=10, MIN_ROWS=1, GROUPED_PREFILL=1, PREMIXER_OVERLAP=1, ROW_SELECT=1, OVERLAP_RESIDENT=0, --speculative-token-map auto, SPARSE_WDOWN=0, resident GPU MTP; 83.23 med / 82.69 tot / 96.3 peak tok/s, +27.86% [+21.00, +35.99], 6/6 wins on RTX 5090 WSL2 3,272 slots, 19.7x fewer CPU MoE tasks). On 64 GB WSL2, uses --embed-weights gpu + FREETOKEN_PIN_BUDGET_GB=45. Keeps SPARSE_WDOWN=0 because down_col_sparse_avx512 16B/64B strided loads inflated p2_p95 5.2x-6.2x on 9950X3D. To reproduce the prior conservative mf=3 baseline: pass --max-fetch 3 --speculative-token-map none and set FREETOKEN_ML5_PREMIXER_OVERLAP=0 FREETOKEN_MTP_ROW_SELECT=0 FREETOKEN_OVERLAP_RESIDENT=1 FREETOKEN_CRELU2_GROUPED_PREFILL=0 FREETOKEN_SPEC_FETCH_SCRATCH=4 FREETOKEN_SPEC_SCRATCH_MIN_ROWS=2.",
             ),
         },
         traces=(
