@@ -1036,8 +1036,16 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
     assert doc32["settings"]["pin_budget_gb"] is None
     assert doc32["settings"]["moe_cache_auto"] is True
     assert doc32["settings"]["moe_cache_size"] is None
-    assert doc32["settings"]["moe_hybrid_max_fetch"] == 3
+    assert doc32["settings"]["is_gen5_32g"] is True
+    assert doc32["settings"]["moe_hybrid_max_fetch"] == 10
+    assert doc32["settings"]["speculative_token_map"] == "auto"
     assert doc32["settings"]["recommended_env"]["FREETOKEN_MTP_EXPERTS_CPU"] == "0"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_SPEC_FETCH_SCRATCH"] == "10"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+    assert doc32["settings"]["recommended_env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "1"
     assert "FREETOKEN_BANK_CUDA_ALLOC" not in doc32["settings"]["recommended_env"]
     assert doc32["settings"]["opt_in_auto_split_env"] is None
     assert "--slots" not in (doc32["bench_command"] or "")

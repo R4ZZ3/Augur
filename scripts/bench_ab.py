@@ -98,6 +98,32 @@ def query_gpu() -> tuple[str, int, int, str]:
         return "Unknown GPU", 0, 0, "sm_??"
 
 
+def query_gpu_pcie_gen() -> int | None:
+    """Query max supported PCIe link generation (never current ASPM idle gen)."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=pcie.link.gen.max", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=10,
+        ).strip().splitlines()[0].strip()
+        if out.isdigit():
+            val = int(out)
+            return val if val > 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def _parse_sm_major(sm: str) -> int | None:
+    m = re.match(r"^sm_(\d+)$", (sm or "").strip())
+    if not m:
+        return None
+    digits = m.group(1)
+    if len(digits) >= 2:
+        return int(digits[:-1])
+    return int(digits)
+
+
 def query_host_ram_gb() -> tuple[float, float]:
     """Return (total_ram_gb, available_ram_gb) cross-platform without external deps."""
     if sys.platform == "win32":
@@ -190,6 +216,8 @@ def build_preset(
     gpu_mib: int,
     *,
     ram_gib: tuple[float, float] | None = None,
+    pcie_gen: int | None = None,
+    compute_major: int | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, str]]:
     req_mf = getattr(args, "max_fetch", None)
     if req_mf is not None:
@@ -457,6 +485,8 @@ def build_preset(
                 cli_slots=getattr(args, "slots", 0) or None,
                 cli_memory_ratio=ratio,
                 cli_speculative_token_map=req_tmap,
+                pcie_gen=pcie_gen,
+                compute_major=compute_major,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
@@ -920,11 +950,16 @@ def main() -> int:
     args = ap.parse_args()
 
     gpu_name, gpu_tot, _, sm = query_gpu()
+    pcie_gen = query_gpu_pcie_gen()
+    sm_major = _parse_sm_major(sm)
     plat = detect_platform()
     ram_tot, ram_avail = query_host_ram_gb()
-    print(f"[Augur A/B] {gpu_name} ({gpu_tot} MiB, {sm}) | {plat} | preset={args.preset}", flush=True)
+    pcie_lbl = f", PCIe Gen{pcie_gen}" if pcie_gen else ""
+    print(f"[Augur A/B] {gpu_name} ({gpu_tot} MiB, {sm}{pcie_lbl}) | {plat} | preset={args.preset}", flush=True)
     ram_arg = (ram_tot, ram_avail) if (ram_tot > 0 and ram_avail > 0) else None
-    base_cmd, common_env, augur_env = build_preset(args, gpu_tot, ram_gib=ram_arg)
+    base_cmd, common_env, augur_env = build_preset(
+        args, gpu_tot, ram_gib=ram_arg, pcie_gen=pcie_gen, compute_major=sm_major
+    )
     prompts = PROMPTS[: max(1, min(args.num_prompts, len(PROMPTS)))]
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -948,6 +983,7 @@ def main() -> int:
         "gpu": gpu_name,
         "gpu_mib": gpu_tot,
         "sm": sm,
+        "pcie_gen": pcie_gen,
         "preset": args.preset,
         "effective_config": {
             "common_env": common_env,

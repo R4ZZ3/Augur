@@ -43,6 +43,7 @@ class HardwareInfo:
     ram_total_gib: float
     ram_avail_gib: float
     disk_free_gib: float
+    pcie_gen: int | None = None
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,33 @@ def detect_platform() -> tuple[str, bool]:
     return "Linux", False
 
 
-def _query_gpu() -> tuple[str, int, int, str, int, int]:
+def _query_gpu() -> tuple[str, int, int, str, int, int, int | None]:
+    def _parse_pcie_gen(raw: str) -> int | None:
+        s = raw.strip()
+        if s.isdigit():
+            val = int(s)
+            return val if val > 0 else None
+        return None
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free,compute_cap,pcie.link.gen.max",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=10,
+        ).strip().splitlines()[0]
+        parts_csv = [x.strip() for x in out.split(",")]
+        name, tot, free, cc = parts_csv[:4]
+        pcie_gen = _parse_pcie_gen(parts_csv[4]) if len(parts_csv) > 4 else None
+        parts = cc.split(".")
+        maj = int(parts[0]) if parts and parts[0].isdigit() else 0
+        min_ = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        return name, int(tot), int(free), f"sm_{maj}{min_}", maj, min_, pcie_gen
+    except Exception:
+        pass
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,compute_cap", "--format=csv,noheader,nounits"],
@@ -198,9 +225,9 @@ def _query_gpu() -> tuple[str, int, int, str, int, int]:
         parts = cc.split(".")
         maj = int(parts[0]) if parts and parts[0].isdigit() else 0
         min_ = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-        return name, int(tot), int(free), f"sm_{maj}{min_}", maj, min_
+        return name, int(tot), int(free), f"sm_{maj}{min_}", maj, min_, None
     except Exception:
-        return "Unknown GPU", 0, 0, "sm_00", 0, 0
+        return "Unknown GPU", 0, 0, "sm_00", 0, 0, None
 
 
 def _query_nvcc() -> tuple[str | None, bool]:
@@ -270,7 +297,7 @@ def _query_phys_cores() -> tuple[int, int]:
 
 def probe_hardware(path_for_disk: str | None = None) -> HardwareInfo:
     plat, is_wddm = detect_platform()
-    gname, vtot, vfree, cc, cmaj, cmin = _query_gpu()
+    gname, vtot, vfree, cc, cmaj, cmin, pcie_gen = _query_gpu()
     nvcc_v, nvcc_ok = _query_nvcc()
     phys, logical = _query_phys_cores()
     rtot, ravail = _query_ram_gib()
@@ -295,6 +322,7 @@ def probe_hardware(path_for_disk: str | None = None) -> HardwareInfo:
         ram_total_gib=rtot,
         ram_avail_gib=ravail,
         disk_free_gib=disk_free,
+        pcie_gen=pcie_gen,
     )
 
 
@@ -352,6 +380,8 @@ def _mode_fits(hw: HardwareInfo, spec: ModelTierSpec, *, ple_backend: str) -> tu
             vram_gib=hw.vram_total_mib / 1024.0 if hw.vram_total_mib > 0 else 16.0,
             ram_total_gib=hw.ram_total_gib,
             ram_avail_gib=hw.ram_avail_gib,
+            pcie_gen=hw.pcie_gen,
+            compute_major=hw.compute_major if hw.compute_major > 0 else None,
         )
         if not plan.full_pin_ok:
             reason = " ".join(plan.blocking) if plan.blocking else "NemoChonk full-pin host budget infeasible."
@@ -529,6 +559,8 @@ def recommend_profile(
                 cli_embed_weights=embed_weights,
                 cli_pin_budget_gb=pin_budget_gb,
                 cli_memory_ratio=mem_ratio,
+                pcie_gen=hw.pcie_gen,
+                compute_major=hw.compute_major if hw.compute_major > 0 else None,
             )
             ple_est = "n/a"
             warnings.extend(nemo_plan.notes)
@@ -654,6 +686,8 @@ def recommend_profile(
                     bench_argv += ["--slots", str(nemo_plan.moe_cache_size)]
                 elif vram_gib < 22.0:
                     bench_argv += ["--slots", "1152" if hw.platform_name == "Windows Native" else "1216"]
+                if nemo_plan is not None and nemo_plan.is_gen5_32g:
+                    bench_argv += ["--max-fetch", str(nemo_plan.max_fetch)]
                 default_tmap = "auto" if (vram_gib < 22.0 and hw.platform_name == "Windows Native") else None
                 env_tmap = (os.environ.get("FREETOKEN_SPEC_TOKEN_MAP") or "").strip()
                 if nemo_plan is not None and (nemo_plan.speculative_token_map != default_tmap or env_tmap):
@@ -706,6 +740,7 @@ def recommend_profile(
                     "moe_strategy": "hybrid",
                     "moe_hybrid_max_fetch": (nemo_plan.max_fetch if nemo_plan is not None else (2 if vram_gib < 22.0 else 3)),
                     "max_prefill_length": (nemo_plan.max_prefill_length if nemo_plan is not None else (1536 if vram_gib < 22.0 else 4096)),
+                    "is_gen5_32g": (nemo_plan.is_gen5_32g if nemo_plan is not None else False),
                     "mm_disable": "vision",
                 }
                 if spec.preset == "nemochonk-nano-95b"
@@ -734,10 +769,11 @@ def _format_human(doc: dict[str, Any]) -> str:
     s = doc["settings"]
     cache_flag = "--moe-cache-auto" if s["moe_cache_auto"] else f"--moe-cache-size {s['moe_cache_size']}"
     extra_flag = "  --disable-moe-prefill-overlap" if s.get("disable_moe_prefill_overlap") else ""
+    pcie_note = f", PCIe Gen{hw['pcie_gen']}" if hw.get("pcie_gen") else ""
     lines = [
         f"Augur Hardware Probe & Auto-Configuration [status={doc['status']}]",
         f"  Platform:     {hw['platform_name']} (WDDM={hw['is_wddm']})",
-        f"  GPU:          {hw['gpu_name']} ({hw['vram_total_mib']} MiB total, {hw['vram_free_mib']} MiB free, {hw['compute_cap']})",
+        f"  GPU:          {hw['gpu_name']} ({hw['vram_total_mib']} MiB total, {hw['vram_free_mib']} MiB free, {hw['compute_cap']}{pcie_note})",
         f"  CUDA nvcc:    {hw['nvcc_version'] or 'NOT FOUND'} ({'OK >= 13.0' if hw['nvcc_ok'] else 'REQUIRED >= 13.0'})",
         f"  CPU:          {hw['phys_cores']} physical cores / {hw['logical_cpus']} logical CPUs",
         f"  Host RAM:     {hw['ram_avail_gib']:.1f} GiB available / {hw['ram_total_gib']:.1f} GiB total",
@@ -778,6 +814,8 @@ def _format_human(doc: dict[str, Any]) -> str:
                     f"--embed-weights {s['embed_weights']} "
                     f"--speculative-token-map {q_fn(tmap_arg)}"
                 )
+                if s.get("is_gen5_32g"):
+                    sc_cmd += " --pcie-gen 5"
                 if s.get("pin_budget_gb") is not None:
                     pin_arg = _format_pin_budget(float(s["pin_budget_gb"]))
                     if pin_arg is not None:

@@ -144,6 +144,10 @@ class MoeFormat {
   // Pass 2: out[j * kRowBlock + h - h0] for h in [h0, h1) (at most kRowBlock rows) and each of the n routes, before the router weight.
   // Visiting the routes' rows h together keeps n weight streams in flight, which the down GEMV needs to reach DRAM bandwidth.
   virtual void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const = 0;
+  // Route-parallel 128-channel (64-byte full cache-line) Pass 2 for column-major sparse formats.
+  // Eliminates 16 B / 64 B cache-line amplification while exposing active_routes * (H / 128) items.
+  virtual bool supports_down_route_tile128() const { return false; }
+  virtual void down_route_tile128(int /*layer*/, int /*e*/, int64_t /*r*/, int /*h0*/, float* /*out128*/) const {}
   // Round each router-weighted down output to bf16 before the sum over routes.
   virtual bool rounds_routes() const { return false; }
 

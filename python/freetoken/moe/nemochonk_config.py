@@ -171,6 +171,7 @@ class NemoChonkLaunchPlan:
     vram_gib: float
     tier_gb: int
     is_16g: bool
+    is_gen5_32g: bool
     memory_ratio: float
     embed_weights: str
     required_pin_gib: float
@@ -215,11 +216,16 @@ def resolve_nemochonk_launch(
     cli_slots: int | None = None,
     cli_memory_ratio: float | None = None,
     cli_speculative_token_map: str | None = None,
+    pcie_gen: int | None = None,
+    compute_major: int | None = None,
 ) -> NemoChonkLaunchPlan:
     """Resolve NemoChonk-Nano-95B launch settings and full-pin feasibility across OS and VRAM tiers."""
     src_env = os.environ if env is None else env
     notes: list[str] = []
     blocking: list[str] = []
+
+    if pcie_gen is not None and pcie_gen < 1:
+        raise ValueError(f"pcie_gen must be >= 1 (got {pcie_gen})")
 
     # 1. VRAM tier & geometry
     if vram_gib >= NEMO_VRAM_32_CUTOFF_GIB:
@@ -244,6 +250,31 @@ def resolve_nemochonk_launch(
         default_mpl = 1536
         default_mtp_cpu = "1"
 
+    is_32g = tier_gb >= 32
+    # Detect 32 GB+ PCIe Gen5 hosts (e.g. RTX 5090). Inside WSL2 nvidia-smi may report
+    # pcie.link.gen.max as [N/A], so fall back to compute_major >= 12 (sm_120 Blackwell)
+    # ONLY when pcie_gen is unavailable; an explicit pcie_gen < 5 (e.g. Gen4 riser) is honored.
+    is_gen5_32g = bool(
+        is_32g
+        and (
+            (pcie_gen is not None and pcie_gen >= 5)
+            or (pcie_gen is None and compute_major is not None and compute_major >= 12)
+        )
+    )
+    if is_gen5_32g:
+        default_mf = 10
+        notes.append(
+            "PCIe Gen5 32 GB+ tier enables the verified RTX 5090 recipe "
+            "(max_fetch=10, FETCH_SCRATCH=10, SCRATCH_MIN_ROWS=1, SCAN_ALL_MISSES=1, "
+            "PREMIXER_OVERLAP=1, MTP_ROW_SELECT=1, GROUPED_PREFILL=1, "
+            "--speculative-token-map auto, SPARSE_WDOWN=0)."
+        )
+    elif is_32g and pcie_gen is None and compute_major is None:
+        notes.append(
+            "Static 32 GB config uses conservative PCIe Gen4 defaults (max_fetch=3); "
+            "pass --pcie-gen 5 (or run `ft probe --preset nemochonk-nano-95b`) on PCIe Gen5 GPUs such as RTX 5090."
+        )
+
     if cli_max_fetch is not None and cli_max_fetch < 0:
         raise ValueError(
             f"--max-fetch must be >= 0 (got {cli_max_fetch}; -1 bandwidth auto is unsupported "
@@ -264,12 +295,14 @@ def resolve_nemochonk_launch(
     else:
         memory_ratio = 0.86 if vram_gib <= 12.5 else 0.88
 
-    # Scope the promoted hybrid turbo bundle (PREMIXER_OVERLAP=1, SPARSE_WDOWN=1, ROW_SELECT=1,
-    # OVERLAP_RESIDENT=0, --speculative-token-map auto, 1,152 slots) to the directly verified
-    # 16 GB Native Windows CPU-MTP tier; keep 24/32 GB resident-MTP and WSL2/Linux opt-in via
-    # explicit CLI/env flags pending direct hardware/memory validation.
+    # Scope the promoted 16 GB Native Windows turbo bundle (PREMIXER_OVERLAP=1, SPARSE_WDOWN=1,
+    # ROW_SELECT=1, OVERLAP_RESIDENT=0, --speculative-token-map auto, 1,152 slots) to the directly
+    # verified 16 GB Native Windows CPU-MTP tier, and scope the 32 GB PCIe Gen5 Arm 6 recipe
+    # (PREMIXER_OVERLAP=1, ROW_SELECT=1, GROUPED_PREFILL=1, SPARSE_WDOWN=0, OVERLAP_RESIDENT=0,
+    # --speculative-token-map auto, mf=10, SCRATCH=10, MIN_ROWS=1, SCAN_ALL_MISSES=1) to verified
+    # 32 GB+ Gen5 hosts; keep 24 GB / 32 GB Gen4 / 16 GB Linux opt-in via explicit CLI/env flags.
     turbo_bundle_default = bool(is_16g and platform_name == "Windows Native")
-    default_tmap: str | None = "auto" if turbo_bundle_default else None
+    default_tmap: str | None = "auto" if (turbo_bundle_default or is_gen5_32g) else None
 
     # Draft vocab token-map precedence: CLI > FREETOKEN_SPEC_TOKEN_MAP > tier/platform default.
     raw_tmap = (
@@ -423,7 +456,11 @@ def resolve_nemochonk_launch(
 
     # 4. Validated environment knobs (shared vs Track-1 Arm B only)
     mtp_cpu = _parse_mtp_cpu(src_env.get("FREETOKEN_MTP_EXPERTS_CPU"), default_mtp_cpu)
-    grouped_prefill = _parse_bool_flag("FREETOKEN_CRELU2_GROUPED_PREFILL", src_env.get("FREETOKEN_CRELU2_GROUPED_PREFILL"), "0")
+    grouped_prefill = _parse_bool_flag(
+        "FREETOKEN_CRELU2_GROUPED_PREFILL",
+        src_env.get("FREETOKEN_CRELU2_GROUPED_PREFILL"),
+        "1" if is_gen5_32g else "0",
+    )
     prefill_tile = _parse_int_flag(
         "FREETOKEN_ML5_PREFILL_TILE",
         src_env.get("FREETOKEN_ML5_PREFILL_TILE"),
@@ -431,15 +468,16 @@ def resolve_nemochonk_launch(
         min_val=0,
         multiple_of=64,
     )
-    default_turbo_flag = "1" if turbo_bundle_default else "0"
+    default_premixer_flag = "1" if (turbo_bundle_default or is_gen5_32g) else "0"
+    default_sparse_wdown_flag = "1" if turbo_bundle_default else "0"
     mtp_row_select = _parse_bool_flag(
-        "FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), default_turbo_flag
+        "FREETOKEN_MTP_ROW_SELECT", src_env.get("FREETOKEN_MTP_ROW_SELECT"), default_premixer_flag
     )
     premixer_overlap = _parse_bool_flag(
-        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), default_turbo_flag
+        "FREETOKEN_ML5_PREMIXER_OVERLAP", src_env.get("FREETOKEN_ML5_PREMIXER_OVERLAP"), default_premixer_flag
     )
     sparse_wdown = _parse_bool_flag(
-        "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), default_turbo_flag
+        "FREETOKEN_CPU_MOE_SPARSE_WDOWN", src_env.get("FREETOKEN_CPU_MOE_SPARSE_WDOWN"), default_sparse_wdown_flag
     )
     # Pre-mixer overlap already hides resident GPU compute behind async CPU + PCIe fetch;
     # keep OVERLAP_RESIDENT=0 when PREMIXER_OVERLAP=1 (auto-restoring 1 when PREMIXER_OVERLAP=0).
@@ -454,21 +492,21 @@ def resolve_nemochonk_launch(
     fetch_scratch = _parse_int_flag(
         "FREETOKEN_SPEC_FETCH_SCRATCH",
         src_env.get("FREETOKEN_SPEC_FETCH_SCRATCH"),
-        4,
+        10 if is_gen5_32g else 4,
         min_val=0,
         max_val=64,
     )
     scratch_min_rows = _parse_int_flag(
         "FREETOKEN_SPEC_SCRATCH_MIN_ROWS",
         src_env.get("FREETOKEN_SPEC_SCRATCH_MIN_ROWS"),
-        2,
+        1 if is_gen5_32g else 2,
         min_val=1,
         max_val=16,
     )
     scan_all_misses = _parse_bool_flag(
         "FREETOKEN_SPEC_SCAN_ALL_MISSES",
         src_env.get("FREETOKEN_SPEC_SCAN_ALL_MISSES"),
-        "0",
+        "1" if is_gen5_32g else "0",
     )
     reserve_host_cores = _parse_int_flag(
         "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES",
@@ -599,6 +637,7 @@ def resolve_nemochonk_launch(
         vram_gib=vram_gib,
         tier_gb=tier_gb,
         is_16g=is_16g,
+        is_gen5_32g=is_gen5_32g,
         memory_ratio=memory_ratio,
         embed_weights=embed_weights,
         required_pin_gib=required_pin_gib,

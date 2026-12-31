@@ -774,3 +774,69 @@ def test_gpu_triton_down_col_splitk_production_768x4096_graph_replay(bs):
     g_cap.replay()
     torch.cuda.synchronize()
     assert torch.equal(y_graph, y_eager)
+
+
+@pytest.mark.parametrize("h,bs,num_threads", [(768, 4, 1), (768, 4, 6), (768, 1, 6), (192, 4, 4)])
+def test_cpu_moe_sparse_wdown_64b_route_tile128_parity_and_determinism(h: int, bs: int, num_threads: int, monkeypatch):
+    """Verify 64-byte 128-ch route-parallel Pass 2 (H=768) and 32-ch fallback (H=192) match row-major
+    and are bit-exact deterministic across thread counts with colliding experts and inactive (-1) routes.
+    """
+    from types import SimpleNamespace
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    monkeypatch.delenv("FREETOKEN_CPU_MOE_ISA", raising=False)
+    inter, num_experts, top_k = 1024, 12, 10
+    gu, gus, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=313 + h + bs)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    torch.manual_seed(401 + h + bs)
+    x = (torch.randn(bs, h, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+    # Build routes with deliberate expert collisions across tokens AND inactive (-1) entries
+    ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(bs)]).to(torch.int32)
+    if bs > 1:
+        ids[1, :4] = ids[0, :4]
+    ids[0, 0] = -1
+    if bs > 1:
+        ids[-1, :] = -1
+    w = torch.linspace(0.05, 0.20, bs * top_k, dtype=torch.float32).view(bs, top_k)
+
+    def _run(down_t, down_s_t, threads: int):
+        cache = SimpleNamespace(
+            num_layers=1,
+            num_experts=num_experts,
+            quant_format="mxfp4_crelu2",
+            bank_sources={
+                "gate_up": [gu],
+                "gate_up_scale": [gus],
+                "down": [down_t],
+                "down_scale": [down_s_t],
+            },
+        )
+        ex = CpuMoeExecutor(
+            cache,
+            top_k=top_k,
+            activation="clamped_relu2_no_mul",
+            apply_router_weight_on_input=False,
+            num_threads=threads,
+            max_tokens=bs,
+            device=torch.device("cpu"),
+            swiglu_limit=7.0,
+        )
+        ex._io["x"][:bs].copy_(x)
+        ex._io["ids"][:bs].copy_(ids)
+        ex._io["w"][:bs].copy_(w)
+        ex._ext.run(0, bs)
+        return ex._io["y"][:bs].clone()
+
+    y_row = _run(dn, dns, 1)
+    y_col_1t = _run(dn_col, dns_col, 1)
+    y_col_mt = _run(dn_col, dns_col, num_threads)
+    # Exact bit-for-bit determinism across thread counts (strict k-order reduction)
+    assert torch.equal(y_col_1t, y_col_mt)
+    if bs > 1:
+        assert torch.all(y_col_mt[-1] == 0)
+    rel_err = (y_row.float() - y_col_mt.float()).abs().mean().item() / max(1e-6, y_row.float().abs().mean().item())
+    assert rel_err < 1e-3, f"h={h} bs={bs} t={num_threads} rel_err={rel_err}"
