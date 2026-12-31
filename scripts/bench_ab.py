@@ -248,6 +248,14 @@ def build_preset(
         raise SystemExit(
             f"--speculative-token-map is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
         )
+    req_pcie_gen = getattr(args, "pcie_gen", None)
+    if req_pcie_gen is not None:
+        if args.preset != "nemochonk-nano-95b":
+            raise SystemExit(
+                f"--pcie-gen is only supported with --preset nemochonk-nano-95b (got --preset {args.preset})"
+            )
+        if req_pcie_gen < 1:
+            raise SystemExit(f"--pcie-gen must be >= 1 (got {req_pcie_gen})")
     reg = _import_model_registry()
     effective_profile = reg.resolve_profile(getattr(args, "profile", None))
     ratio = args.memory_ratio
@@ -485,7 +493,7 @@ def build_preset(
                 cli_slots=getattr(args, "slots", 0) or None,
                 cli_memory_ratio=ratio,
                 cli_speculative_token_map=req_tmap,
-                pcie_gen=pcie_gen,
+                pcie_gen=(req_pcie_gen if req_pcie_gen is not None else pcie_gen),
                 compute_major=compute_major,
             )
         except ValueError as exc:
@@ -940,6 +948,7 @@ def main() -> int:
     ap.add_argument("--max-prefill-length", type=int, default=None, help="NemoChonk only: override --max-prefill-length (> 0; default 1536 on 16 GB, 4096 on 24/32 GB+)")
     ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="NemoChonk only: override --embed-weights ('host' or 'gpu', applied equally to both arms)")
     ap.add_argument("--speculative-token-map", default=None, help="NemoChonk only: draft vocab map path, 'auto' (default 24K v3 map), 'hf://...', or 'none'/'off'")
+    ap.add_argument("--pcie-gen", type=int, default=None, help="NemoChonk only: override detected PCIe link generation (e.g. 4 or 5 on 32 GB+ GPUs)")
     ap.add_argument("--pin-budget-gb", type=float, default=None)
     ap.add_argument("--ple-backend", choices=("pinned", "disk"), default=None, help="Override PLE backend (use 'disk' on 32 GB RAM PCs)")
     ap.add_argument("--ple-cache-mb", type=int, default=None, help="Override Hot-PLE RAM cache in MiB (auto: 2048 on NVFP4 disk with >=30 GB RAM, else 0)")

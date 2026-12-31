@@ -202,13 +202,16 @@ def test_32gb_pcie_gen5_autoconfig_matrix_and_overrides(monkeypatch, capsys):
     assert plan_ovr.common_env["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "1"
     assert plan_ovr.common_env["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "0"
     assert plan_ovr.track1_env["FREETOKEN_OVERLAP_RESIDENT"] == "1"
+    # Resolved Gen5 note must reflect overrides cleanly and distinguish queried vs inferred
+    assert any("queried PCIe Gen5" in n and "max_fetch=6" in n and "SPARSE_WDOWN=1" in n and "token_map=none" in n for n in plan_ovr.notes)
+    assert any("inferred from sm_120" in n for n in plan_wsl_na.notes)
 
     with pytest.raises(ValueError, match="pcie_gen"):
         resolve_nemochonk_launch(
             platform_name="Linux", is_wddm=False, vram_gib=32.0, pcie_gen=0
         )
 
-    # 6. End-to-end probe -> bench_ab & serve-config --pcie-gen 5 consistency
+    # 6. End-to-end probe -> bench_ab (--pcie-gen round-trip) & serve-config --pcie-gen 5 consistency
     hw5090 = HardwareInfo(
         platform_name="WSL2",
         is_wddm=True,
@@ -230,14 +233,59 @@ def test_32gb_pcie_gen5_autoconfig_matrix_and_overrides(monkeypatch, capsys):
     doc = recommend_profile(hw5090, preset="nemochonk-nano-95b")
     assert doc["status"] == "ok"
     assert doc["settings"]["is_gen5_32g"] is True
+    assert doc["settings"]["pcie_gen_source"] == "inferred_sm120"
     assert doc["settings"]["moe_hybrid_max_fetch"] == 10
     assert doc["settings"]["speculative_token_map"] == "auto"
+    assert "--pcie-gen 5" in (doc["bench_command"] or "")
     assert "--max-fetch 10" in (doc["bench_command"] or "")
     assert "--speculative-token-map auto" in (doc["bench_command"] or "")
     human = _format_human(doc)
     assert "--pcie-gen 5" in human
 
+    # Explicit --pcie-gen 4 override on sm_120 forces conservative Gen4 defaults & propagates to bench_argv
+    doc_g4 = recommend_profile(hw5090, preset="nemochonk-nano-95b", pcie_gen=4)
+    assert doc_g4["settings"]["is_gen5_32g"] is False
+    assert doc_g4["settings"]["pcie_gen_source"] == "queried"
+    assert doc_g4["settings"]["moe_hybrid_max_fetch"] == 3
+    assert "--pcie-gen 4" in (doc_g4["bench_command"] or "")
+
+    # Round-trip bench_argv through bench_ab.build_preset WITHOUT passing compute_major/pcie_gen
     repo_root = Path(__file__).resolve().parents[2]
+    b_spec = importlib.util.spec_from_file_location("bench_ab_gen5_rt", repo_root / "scripts" / "bench_ab.py")
+    assert b_spec is not None and b_spec.loader is not None
+    bench_ab = importlib.util.module_from_spec(b_spec)
+    b_spec.loader.exec_module(bench_ab)
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "WSL2")
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--preset", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--draft", default=None)
+    ap.add_argument("--predictor", default="auto")
+    ap.add_argument("--profile", default=None)
+    ap.add_argument("--slots", type=int, default=0)
+    ap.add_argument("--auto-slots-b", action="store_true")
+    ap.add_argument("--memory-ratio", type=float, default=None)
+    ap.add_argument("--num-pages", type=int, default=None)
+    ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--pin-budget-gb", type=float, default=None)
+    ap.add_argument("--ple-backend", default=None)
+    ap.add_argument("--ple-cache-mb", type=int, default=None)
+    ap.add_argument("--embed-weights", default=None)
+    ap.add_argument("--speculative-token-map", default=None)
+    ap.add_argument("--pcie-gen", type=int, default=None)
+    ap.add_argument("--max-fetch", type=int, default=None)
+    ap.add_argument("--max-prefill-length", type=int, default=None)
+    rt_args = ap.parse_args(doc["bench_argv"][2:])
+    rt_cmd, rt_cenv, rt_aenv = bench_ab.build_preset(rt_args, 32607, ram_gib=(55.0, 53.0))
+    assert rt_cmd[rt_cmd.index("--moe-hybrid-max-fetch") + 1] == "10"
+    assert rt_cenv["FREETOKEN_ML5_PREMIXER_OVERLAP"] == "1"
+    assert rt_cenv["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
+    assert rt_cenv["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    assert rt_aenv["FREETOKEN_SPEC_FETCH_SCRATCH"] == "10"
+    assert rt_aenv["FREETOKEN_SPEC_SCRATCH_MIN_ROWS"] == "1"
+    assert rt_aenv["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "1"
+
     spec = importlib.util.spec_from_file_location("predictor_cli_gen5_test", repo_root / "tools" / "predictor_cli.py")
     assert spec is not None and spec.loader is not None
     cli_mod = importlib.util.module_from_spec(spec)
@@ -261,3 +309,7 @@ def test_32gb_pcie_gen5_autoconfig_matrix_and_overrides(monkeypatch, capsys):
     assert sc_doc["env"]["FREETOKEN_SPEC_SCAN_ALL_MISSES"] == "1"
     assert sc_doc["env"]["FREETOKEN_CRELU2_GROUPED_PREFILL"] == "1"
     assert sc_doc["env"]["FREETOKEN_CPU_MOE_SPARSE_WDOWN"] == "0"
+    # Regression guard: tier_note and policies must not contradict Gen5 32 GB defaults
+    assert "pending direct 5090/WSL2 validation" not in sc_doc["tier_note"]
+    assert "max_fetch=10" in sc_doc["tier_note"]
+    assert "fetch_scratch=10" in sc_doc["policies"]["admission_gate"]

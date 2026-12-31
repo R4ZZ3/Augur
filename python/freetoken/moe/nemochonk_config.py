@@ -172,6 +172,7 @@ class NemoChonkLaunchPlan:
     tier_gb: int
     is_16g: bool
     is_gen5_32g: bool
+    pcie_gen_source: str
     memory_ratio: float
     embed_weights: str
     required_pin_gib: float
@@ -251,24 +252,20 @@ def resolve_nemochonk_launch(
         default_mtp_cpu = "1"
 
     is_32g = tier_gb >= 32
-    # Detect 32 GB+ PCIe Gen5 hosts (e.g. RTX 5090). Inside WSL2 nvidia-smi may report
-    # pcie.link.gen.max as [N/A], so fall back to compute_major >= 12 (sm_120 Blackwell)
-    # ONLY when pcie_gen is unavailable; an explicit pcie_gen < 5 (e.g. Gen4 riser) is honored.
-    is_gen5_32g = bool(
-        is_32g
-        and (
-            (pcie_gen is not None and pcie_gen >= 5)
-            or (pcie_gen is None and compute_major is not None and compute_major >= 12)
-        )
-    )
+    # Detect 32 GB+ PCIe Gen5 hosts (e.g. RTX 5090). When link generation is absent
+    # (for example [N/A] inside WSL2), fall back heuristically to compute_major >= 12
+    # (sm_120); explicit pcie_gen < 5 (e.g. Gen4 riser or --pcie-gen 4) is always honored.
+    if pcie_gen is not None:
+        pcie_gen_source = "queried"
+        is_gen5_32g = bool(is_32g and pcie_gen >= 5)
+    elif is_32g and compute_major is not None and compute_major >= 12:
+        pcie_gen_source = "inferred_sm120"
+        is_gen5_32g = True
+    else:
+        pcie_gen_source = "unknown"
+        is_gen5_32g = False
     if is_gen5_32g:
         default_mf = 10
-        notes.append(
-            "PCIe Gen5 32 GB+ tier enables the verified RTX 5090 recipe "
-            "(max_fetch=10, FETCH_SCRATCH=10, SCRATCH_MIN_ROWS=1, SCAN_ALL_MISSES=1, "
-            "PREMIXER_OVERLAP=1, MTP_ROW_SELECT=1, GROUPED_PREFILL=1, "
-            "--speculative-token-map auto, SPARSE_WDOWN=0)."
-        )
     elif is_32g and pcie_gen is None and compute_major is None:
         notes.append(
             "Static 32 GB config uses conservative PCIe Gen4 defaults (max_fetch=3); "
@@ -516,6 +513,23 @@ def resolve_nemochonk_launch(
         max_val=8,
     )
 
+    if is_gen5_32g:
+        src_desc = (
+            f"queried PCIe Gen{pcie_gen}"
+            if pcie_gen_source == "queried"
+            else "inferred from sm_120 (PCIe link generation unavailable; pass --pcie-gen 4 to opt out)"
+        )
+        tmap_lbl = speculative_token_map or "none"
+        notes.append(
+            f"32 GB+ PCIe Gen5 preset defaults active ({src_desc}; validated on RTX 5090 WSL2, "
+            f"SPARSE_WDOWN kept 0 by default on 32 GB pending 64 B kernel trial). "
+            f"Resolved settings: max_fetch={max_fetch}, FETCH_SCRATCH={fetch_scratch}, "
+            f"SCRATCH_MIN_ROWS={scratch_min_rows}, SCAN_ALL_MISSES={scan_all_misses}, "
+            f"PREMIXER_OVERLAP={premixer_overlap}, MTP_ROW_SELECT={mtp_row_select}, "
+            f"GROUPED_PREFILL={grouped_prefill}, SPARSE_WDOWN={sparse_wdown}, "
+            f"token_map={tmap_lbl}."
+        )
+
     # Native Windows BANK_CUDA_ALLOC default=1 with explicit "0" opt-out; opt-in on WSL2/Linux
     raw_bank_alloc = src_env.get("FREETOKEN_BANK_CUDA_ALLOC")
     bank_alloc_val: str | None = None
@@ -638,6 +652,7 @@ def resolve_nemochonk_launch(
         tier_gb=tier_gb,
         is_16g=is_16g,
         is_gen5_32g=is_gen5_32g,
+        pcie_gen_source=pcie_gen_source,
         memory_ratio=memory_ratio,
         embed_weights=embed_weights,
         required_pin_gib=required_pin_gib,

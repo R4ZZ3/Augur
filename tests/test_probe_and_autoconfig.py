@@ -41,6 +41,7 @@ def _parse_bench_argv(bench_argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--ple-cache-mb", type=int, default=None)
     ap.add_argument("--embed-weights", choices=("host", "gpu"), default=None)
     ap.add_argument("--speculative-token-map", default=None)
+    ap.add_argument("--pcie-gen", type=int, default=None)
     ap.add_argument("--max-fetch", type=int, default=None)
     ap.add_argument("--max-prefill-length", type=int, default=None)
     assert bench_argv[:2] == ["python", "scripts/bench_ab.py"]

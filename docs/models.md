@@ -153,11 +153,17 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   `--speculative-token-map none` (auto-restores `1,216` slots) and set
   `FREETOKEN_ML5_PREMIXER_OVERLAP=0 FREETOKEN_CPU_MOE_SPARSE_WDOWN=0 FREETOKEN_MTP_ROW_SELECT=0 FREETOKEN_OVERLAP_RESIDENT=1`
   (`--max-prefill-length 1024` is a tighter-memory fallback and may change greedy outputs).
-  On **24 GB / 32 GB VRAM tiers** (RTX 4090 / RTX 5090, resident GPU MTP `FREETOKEN_MTP_EXPERTS_CPU=0`)
-  and **WSL2 / Linux**, the turbo bundle (`PREMIXER_OVERLAP`, `SPARSE_WDOWN`, `ROW_SELECT`, and
-  `--speculative-token-map auto`) remains opt-in pending direct hardware/memory validation; defaults
-  use `--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3` on 24/32 GB (`1,216` slots
-  on 16 GB Linux) with `OVERLAP_RESIDENT=1`, `ROW_SELECT=0`, and `GROUPED=0`. On 64 GB WSL2 + 32 GB
+  On **32 GB+ PCIe Gen5 / `sm_120` GPUs** (RTX 5090, resident GPU MTP `FREETOKEN_MTP_EXPERTS_CPU=0`,
+  or explicit `--pcie-gen 5`), `probe`/`bench_ab`/`serve-config` promote Elja's tested RTX 5090 WSL2
+  recipe (`--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 10 --speculative-token-map auto`
+  with `FREETOKEN_ML5_PREMIXER_OVERLAP=1`, `FREETOKEN_MTP_ROW_SELECT=1`,
+  `FREETOKEN_CRELU2_GROUPED_PREFILL=1`, `FREETOKEN_OVERLAP_RESIDENT=0`,
+  `FREETOKEN_SPEC_FETCH_SCRATCH=10`, `FREETOKEN_SPEC_SCRATCH_MIN_ROWS=1`,
+  `FREETOKEN_SPEC_SCAN_ALL_MISSES=1`, and `FREETOKEN_CPU_MOE_SPARSE_WDOWN=0` kept off on 32 GB pending
+  64 B kernel verification on Zen 5; pass `--pcie-gen 4` to force conservative Gen4 defaults).
+  On **24 GB**, **32 GB Gen4 / static `serve-config --vram 32` without `--pcie-gen 5`**, and
+  **16 GB Linux**, the turbo bundle and draft vocab map remain opt-in (`--moe-cache-auto --max-prefill-length 4096 --moe-hybrid-max-fetch 3`
+  on 24/32 GB, `1,216` slots on 16 GB Linux, `OVERLAP_RESIDENT=1`, `ROW_SELECT=0`, `GROUPED=0`). On 64 GB WSL2 + 32 GB
   GPUs, `probe`/`bench_ab`/`serve-config` select Elja's tested `--embed-weights gpu` +
   `FREETOKEN_PIN_BUDGET_GB=45` recipe (`28/28` pinned layers, Track 1 active; plain Linux omits
   `FREETOKEN_PIN_BUDGET_GB`, Native Windows uses `47` with host embeds, and WSL2 `16/24 GB` on 64 GB

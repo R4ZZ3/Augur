@@ -483,6 +483,7 @@ def recommend_profile(
     profile: str | None = None,
     embed_weights: str | None = None,
     pin_budget_gb: float | None = None,
+    pcie_gen: int | None = None,
 ) -> dict[str, Any]:
     """Compute a complete, hardware-adaptive configuration dictionary for ``hw``."""
     from freetoken.moe.model_registry import resolve_model_spec, resolve_profile
@@ -549,6 +550,7 @@ def recommend_profile(
     hw_prereqs_ok = len(blocking) == 0
     if not hw_unknown:
         if spec.preset == "nemochonk-nano-95b":
+            eff_pcie_gen = pcie_gen if pcie_gen is not None else hw.pcie_gen
             nemo_plan = resolve_nemochonk_launch(
                 platform_name=hw.platform_name,
                 is_wddm=hw.is_wddm,
@@ -559,7 +561,7 @@ def recommend_profile(
                 cli_embed_weights=embed_weights,
                 cli_pin_budget_gb=pin_budget_gb,
                 cli_memory_ratio=mem_ratio,
-                pcie_gen=hw.pcie_gen,
+                pcie_gen=eff_pcie_gen,
                 compute_major=hw.compute_major if hw.compute_major > 0 else None,
             )
             ple_est = "n/a"
@@ -687,7 +689,10 @@ def recommend_profile(
                 elif vram_gib < 22.0:
                     bench_argv += ["--slots", "1152" if hw.platform_name == "Windows Native" else "1216"]
                 if nemo_plan is not None and nemo_plan.is_gen5_32g:
+                    bench_argv += ["--pcie-gen", str(eff_pcie_gen if eff_pcie_gen is not None else 5)]
                     bench_argv += ["--max-fetch", str(nemo_plan.max_fetch)]
+                elif pcie_gen is not None:
+                    bench_argv += ["--pcie-gen", str(pcie_gen)]
                 default_tmap = "auto" if (vram_gib < 22.0 and hw.platform_name == "Windows Native") else None
                 env_tmap = (os.environ.get("FREETOKEN_SPEC_TOKEN_MAP") or "").strip()
                 if nemo_plan is not None and (nemo_plan.speculative_token_map != default_tmap or env_tmap):
@@ -741,6 +746,7 @@ def recommend_profile(
                     "moe_hybrid_max_fetch": (nemo_plan.max_fetch if nemo_plan is not None else (2 if vram_gib < 22.0 else 3)),
                     "max_prefill_length": (nemo_plan.max_prefill_length if nemo_plan is not None else (1536 if vram_gib < 22.0 else 4096)),
                     "is_gen5_32g": (nemo_plan.is_gen5_32g if nemo_plan is not None else False),
+                    "pcie_gen_source": (nemo_plan.pcie_gen_source if nemo_plan is not None else "unknown"),
                     "mm_disable": "vision",
                 }
                 if spec.preset == "nemochonk-nano-95b"
@@ -868,6 +874,12 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft probe") -> int:
         default=None,
         help="Optional explicit host pinned-RAM budget override in GiB (NemoChonk)",
     )
+    ap.add_argument(
+        "--pcie-gen",
+        type=int,
+        default=None,
+        help="Optional PCIe link generation override (e.g. 4 or 5 for NemoChonk 32 GB+ tier)",
+    )
     ap.add_argument("--disk-path", default=None, help="Directory to check free disk space (default: HF_HUB_CACHE or cwd)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON for coding agents")
     args = ap.parse_args(list(argv) if argv is not None else None)
@@ -879,6 +891,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft probe") -> int:
         profile=args.profile,
         embed_weights=args.embed_weights,
         pin_budget_gb=args.pin_budget_gb,
+        pcie_gen=args.pcie_gen,
     )
     if args.as_json:
         print(json.dumps(doc, indent=2))
