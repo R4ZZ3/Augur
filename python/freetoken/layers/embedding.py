@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Dict
+from typing import Any, Dict
+import os
 
 import torch
 from freetoken.core import get_global_ctx
@@ -101,6 +102,84 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
+        # optional 2-bit screener + BF16 top-K rescore head (opt-in via FREETOKEN_LM_HEAD_2BIT_SCREEN=1|draft)
+        self.screener: Any = None
+
+    def maybe_build_2bit_screener(self, *, has_spec: bool = True) -> None:
+        """Build an opt-in 2-bit screener on large untied, unbiased BF16 LM heads.
+
+        In ``draft`` mode, only full-vocab speculative drafting consumes the screener
+        (pass ``--speculative-token-map none``); skip allocation when speculative decoding
+        is off or a reduced ``kept_rows`` draft head is active.
+        """
+        flag = os.environ.get("FREETOKEN_LM_HEAD_2BIT_SCREEN", "0").strip().lower()
+        if flag in ("1", "true", "yes", "on", "target"):
+            mode = "target"
+        elif flag == "draft":
+            mode = "draft"
+        else:
+            return
+        if mode == "draft" and (not has_spec or self.kept_rows is not None):
+            logger.warning(
+                "FREETOKEN_LM_HEAD_2BIT_SCREEN=draft skipped: requires full-vocab speculative drafting "
+                "(has_spec=%s, kept_rows=%s; pass --speculative-token-map none for draft-only screening)",
+                has_spec,
+                self.kept_rows is not None,
+            )
+            return
+        if self.tp_size != 1 or self.tied_embedding is not None or self.has_bias or self.bias is not None:
+            return
+        weight = getattr(self, "weight", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.ndim != 2
+            or weight.shape[0] < 65536
+            or weight.shape[0] != self.num_embeddings
+        ):
+            return
+        try:
+            group_size = int(os.environ.get("FREETOKEN_LM_HEAD_2BIT_GROUP_SIZE", "128"))
+            top_k = int(os.environ.get("FREETOKEN_LM_HEAD_2BIT_TOPK", "512"))
+        except ValueError:
+            logger.warning("FREETOKEN_LM_HEAD_2BIT_SCREEN skipped: non-integer group_size or top_k")
+            return
+        if group_size not in (64, 128) or weight.shape[1] % group_size != 0:
+            logger.warning(
+                "FREETOKEN_LM_HEAD_2BIT_SCREEN=%s skipped: unsupported group_size=%d for hidden_size=%d (expected 64 or 128 dividing hidden_size)",
+                flag,
+                group_size,
+                weight.shape[1],
+            )
+            return
+        if top_k < 16 or top_k > weight.shape[0]:
+            logger.warning(
+                "FREETOKEN_LM_HEAD_2BIT_SCREEN=%s skipped: top_k=%d must be in [16, %d]",
+                flag,
+                top_k,
+                weight.shape[0],
+            )
+            return
+        from freetoken.kernel.triton.lm_head_2bit_screen import LMHead2BitScreener
+
+        self.screener = LMHead2BitScreener(
+            weight.contiguous(),
+            group_size=group_size,
+            top_k=top_k,
+            bias=None,
+            mode=mode,
+        )
+        logger.info(
+            "LMHead 2-bit screener active (mode=%s): vocab=%d hidden=%d group_size=%d top_k=%d (%.1f MiB VRAM)",
+            mode,
+            self.screener.vocab_size,
+            self.screener.hidden_size,
+            self.screener.group_size,
+            self.screener.top_k,
+            self.screener.nbytes / (1024 * 1024),
+        )
 
     def finalize(self) -> None:
         if self.quant_method is not None:

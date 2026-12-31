@@ -763,6 +763,10 @@ class Engine:
         if config.speculative_algorithm is not None:
             _spec_runner().prepare_target(config, self.model)
         finalize_quant(self.model)
+        if getattr(self.model, "supports_lm_head_2bit_screen", False):
+            lm_head = getattr(self.model, "lm_head", None)
+            if lm_head is not None and hasattr(lm_head, "maybe_build_2bit_screener"):
+                lm_head.maybe_build_2bit_screener(has_spec=(config.speculative_algorithm is not None))
         if resident:
             self._load_resident_experts(config, resident)
 
@@ -1579,10 +1583,11 @@ class Engine:
                 if bs <= config.max_running_req
             ]
             verify = dict(rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
+        screener = self._lm_head_screener
         runner = GraphRunner(
             stream=self.stream,
             device=self.device,
-            forward=self.model.forward,
+            forward=self.model.forward_hidden if screener is not None else self.model.forward,
             attn_backend=self.attn_backend,
             cuda_graph_bs=cuda_graph_bs,
             cuda_graph_max_bs=config.cuda_graph_max_bs,
@@ -1591,7 +1596,7 @@ class Engine:
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
-            out_dtype=torch.float32,
+            out_dtype=self.dtype if screener is not None else torch.float32,
             linear_backend=self.linear_backend,
             **verify,
         )
@@ -1626,8 +1631,32 @@ class Engine:
                 # -> stale expert outputs) as a loud error instead of silent corruption.
                 ex.raise_if_unhealthy()
 
+    @property
+    def _lm_head_screener(self):
+        lm_head = getattr(self.model, "lm_head", None)
+        screener = getattr(lm_head, "screener", None)
+        if (
+            screener is not None
+            and getattr(screener, "mode", "target") == "target"
+            and hasattr(self.model, "forward_hidden")
+        ):
+            return screener
+        return None
+
+    def forward_hidden(self, batch: Batch) -> torch.Tensor:
+        """The batch's final hidden states from its captured graph, or eagerly when none fits."""
+        use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
+            hidden = self.graph_runner.replay(batch) if use_graph else self.model.forward_hidden()
+        self._check_cpu_moe_executors_healthy()
+        return hidden
+
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
+        if self._lm_head_screener is not None:
+            hidden = self.forward_hidden(batch)
+            # Match GraphRunner(out_dtype=torch.float32) fallback contract regardless of unemb_logits_in_fp32.
+            return self.model.lm_head.logits(hidden).float()
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
             logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
@@ -1647,14 +1676,27 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
-        logits = self.forward_logits(batch)
-
         has_decodable = any(req.can_decode for req in batch.reqs) if self._report_entropy else False
-        for req in batch.reqs:
-            req.complete_one()
-
-        batch_logits = logits[: batch.size]
-        next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        screener = self._lm_head_screener
+        use_screen = (
+            screener is not None
+            and args.temperatures is None
+            and not args.penalties
+            and not has_decodable
+            and 1 <= batch.size <= 4
+        )
+        if use_screen:
+            hidden = self.forward_hidden(batch)[: batch.size]
+            for req in batch.reqs:
+                req.complete_one()
+            next_tokens_gpu = screener.screen_argmax(hidden).to(torch.int32)
+            batch_logits = None
+        else:
+            logits = self.forward_logits(batch)
+            for req in batch.reqs:
+                req.complete_one()
+            batch_logits = logits[: batch.size]
+            next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         if hooks is not None and consumed is not None:
             hooks.after_decode(self._hooks_step, consumed, next_tokens_gpu)
             self._hooks_step += 1
@@ -1663,6 +1705,7 @@ class Engine:
         if has_decodable:
             from freetoken.engine.sample import token_entropy
 
+            assert batch_logits is not None
             entropies_cpu = token_entropy(batch_logits).to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)

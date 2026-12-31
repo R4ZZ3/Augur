@@ -43,6 +43,9 @@ from .vision import VisionEncoder
 
 # ML5_DENSE=1 forces the dense MQA path (indexer bypassed) for A/B debugging
 _ML5_DENSE = os.environ.get("ML5_DENSE", "") == "1"
+# Opt-in short-prefill indexer skip (same causal key set, chronological order vs score order).
+# Decode/verify always uses forward_keys_only() because q_idx/w_idx are discarded there.
+_ML5_SDSA_SKIP_Q = os.environ.get("FREETOKEN_ML5_SDSA_SKIP_Q", "0") == "1"
 
 
 class ParamBag(BaseOP):
@@ -559,6 +562,10 @@ class Indexer(BaseOP):
         w = torch.matmul(x, self._wproj.t()).float() * self._wscale
         return q_idx, k_idx, w
 
+    def forward_keys_only(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute only indexer keys ``k_idx`` when ``q_idx`` and ``w`` are not consumed."""
+        return self.k_norm.forward(torch.matmul(x, self._wk.t()))
+
 
 class _SparseState:
     """Per-forward scratch shared between a full block's indexer and its shared blocks."""
@@ -616,6 +623,22 @@ class SparseMQA(BaseOP):
         self.wv.weight = _empty
         if self.indexer is not None:
             self.indexer._finalize()
+
+    def _select_all_causal(self, batch: Any, device: torch.device) -> torch.Tensor:
+        """Exact causal selection when every request has ``device_len <= self.topk``."""
+        page_table = get_global_ctx().page_table
+        total = sum(int(req.extend_len) for req in batch.reqs)
+        sel = torch.full((total, self.topk), -1, dtype=torch.int32, device=device)
+        off = 0
+        for req in batch.reqs:
+            el, dl = int(req.extend_len), int(req.device_len)
+            rows = page_table[req.table_idx, :dl].int()
+            start_pos = dl - el
+            col_idx = torch.arange(dl, device=device).unsqueeze(0)
+            live = (start_pos + torch.arange(1, el + 1, device=device)).unsqueeze(1)
+            sel[off:off + el, :dl] = torch.where(col_idx < live, rows.unsqueeze(0), -1)
+            off += el
+        return sel
 
     def _select(self, q_idx: torch.Tensor, w_idx: torch.Tensor,
                 slab: torch.Tensor, batch: Any) -> torch.Tensor:
@@ -689,21 +712,31 @@ class SparseMQA(BaseOP):
                     loc = batch.out_loc[s:e]
                     kv_cache.store_kv(k.contiguous(), v.contiguous(), loc, self.layer_id)
                     del qkv, k, v
-                    q_idx, k_idx, w_idx = self.indexer.forward(xs)
-                    slab[loc] = k_idx
                     hist_len = dl - el + e
-                    rows = page_table[req.table_idx, :hist_len].long()
-                    picks = indexer_topk_streaming(
-                        q_idx.unsqueeze(0),
-                        slab[rows].unsqueeze(0),
-                        w_idx.unsqueeze(0),
-                        start_pos=dl - el + s,
-                        seqlen=L,
-                        topk=self.topk,
-                    )[0]
-                    gathered = rows.unsqueeze(0).expand(L, -1).gather(1, picks.clamp(min=0))
-                    sel_sub = gathered.int().masked_fill(picks < 0, -1)
-                    del q_idx, k_idx, w_idx, picks, gathered
+                    if _ML5_SDSA_SKIP_Q and hist_len <= self.topk:
+                        k_idx = self.indexer.forward_keys_only(xs)
+                        slab[loc] = k_idx
+                        rows = page_table[req.table_idx, :hist_len].int()
+                        col_idx = torch.arange(hist_len, device=xs.device).unsqueeze(0)
+                        live = (dl - el + s + torch.arange(1, L + 1, device=xs.device)).unsqueeze(1)
+                        sel_sub = torch.full((L, self.topk), -1, dtype=torch.int32, device=xs.device)
+                        sel_sub[:, :hist_len] = torch.where(col_idx < live, rows.unsqueeze(0), -1)
+                        del k_idx
+                    else:
+                        q_idx, k_idx, w_idx = self.indexer.forward(xs)
+                        slab[loc] = k_idx
+                        rows = page_table[req.table_idx, :hist_len].long()
+                        picks = indexer_topk_streaming(
+                            q_idx.unsqueeze(0),
+                            slab[rows].unsqueeze(0),
+                            w_idx.unsqueeze(0),
+                            start_pos=dl - el + s,
+                            seqlen=L,
+                            topk=self.topk,
+                        )[0]
+                        gathered = rows.unsqueeze(0).expand(L, -1).gather(1, picks.clamp(min=0))
+                        sel_sub = gathered.int().masked_fill(picks < 0, -1)
+                        del q_idx, k_idx, w_idx, picks, gathered
                     o_sub = ml5_sparse_mqa(q, k_rows, v_rows, sel_sub, scale)
                     out[s:e] = torch.matmul(o_sub.reshape(L, -1), self._wo.t())
                     del q, sel_sub, o_sub
@@ -724,10 +757,15 @@ class SparseMQA(BaseOP):
         ):
             sel = state.sel.get(leader.block_idx)
             if self.indexer is not None:
-                q_idx, k_idx, w_idx = self.indexer.forward(x)
                 slab = self._slab_for(state, leader, kv_cache)
-                slab[batch.out_loc] = k_idx
-                sel = self._select(q_idx, w_idx, slab, batch)
+                if _ML5_SDSA_SKIP_Q and batch.reqs and all(int(r.device_len) <= self.topk for r in batch.reqs):
+                    k_idx = self.indexer.forward_keys_only(x)
+                    slab[batch.out_loc] = k_idx
+                    sel = self._select_all_causal(batch, x.device)
+                else:
+                    q_idx, k_idx, w_idx = self.indexer.forward(x)
+                    slab[batch.out_loc] = k_idx
+                    sel = self._select(q_idx, w_idx, slab, batch)
                 if self.sel_followers:
                     state.sel[leader.block_idx] = sel
                     state.sel_remaining[leader.block_idx] = self.sel_followers
@@ -747,7 +785,8 @@ class SparseMQA(BaseOP):
             return torch.matmul(o.reshape(total, -1), self._wo.t())
         if self.indexer is not None and state is not None and leader is not None:
             # decode inside a captured graph: keep dense attention, keep the index rows fresh
-            _, k_idx, _ = self.indexer.forward(x)
+            # (q_idx/w_idx are unused here, so always compute keys only via the exact same _wk + k_norm)
+            k_idx = self.indexer.forward_keys_only(x)
             slab = state.slabs.get(leader.block_idx)
             if slab is not None:
                 slab[batch.out_loc] = k_idx
@@ -771,6 +810,7 @@ class ClampedReLU2FeedForward(BaseOP):
 
 class DecoderLayer(BaseOP):
     _premixer_overlap: bool = False
+    _fused_wide_conn: bool = False
 
     def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int,
                  mqa_dsa: tuple[int, str, int] | None = None):
@@ -795,6 +835,7 @@ class DecoderLayer(BaseOP):
         self.ffn_connection: WideConnection | None = None
         self.routed_expert_norm: RMSNorm | None = None
         self._premixer_overlap = os.environ.get("FREETOKEN_ML5_PREMIXER_OVERLAP", "0") == "1"
+        self._fused_wide_conn = os.environ.get("FREETOKEN_ML5_FUSED_WIDE_CONN", "0") == "1"
         if ffn == "moe":
             # the latent-moe parameters sit directly on the layer: the checkpoint
             # keys are layers.N.gate / routed_expert_* / shared_experts.w{1,2}
@@ -878,7 +919,50 @@ class DecoderLayer(BaseOP):
         routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
         return routed, shared
 
+    def _can_use_fused_wide(self, streams: torch.Tensor, norm: Any) -> bool:
+        return (
+            self._fused_wide_conn
+            and streams.is_cuda
+            and streams.is_contiguous()
+            and hasattr(norm, "weight")
+            and hasattr(norm, "eps")
+        )
+
+    def _wide_write(
+        self,
+        conn: WideConnection,
+        streams: torch.Tensor,
+        update: torch.Tensor,
+        extra: torch.Tensor | None = None,
+        *,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        if self._fused_wide_conn and streams.is_cuda and streams.is_contiguous() and update.is_contiguous() and (extra is None or extra.is_contiguous()):
+            from freetoken.kernel.triton.ml5_wide_conn import wide_write
+
+            return wide_write(
+                streams,
+                update,
+                conn.writer.write_logit,
+                conn.writer.discount.retention_logit,
+                conn.max_forget,
+                conn.n,
+                extra,
+                inplace=inplace,
+            )
+        return conn.write(streams, update, extra, inplace=inplace)
+
     def _read_shortcut_in(self, streams: torch.Tensor, *, inplace_streams: bool = False) -> torch.Tensor:
+        if self._can_use_fused_wide(streams, self.shortcut_moe_pre_norm):
+            from freetoken.kernel.triton.ml5_wide_conn import wide_read_rmsnorm
+
+            return wide_read_rmsnorm(
+                streams,
+                self.shortcut_moe_reader.read_logit,
+                self.shortcut_moe_pre_norm.weight,
+                self.shortcut_moe_pre_norm.eps,
+                self.args.num_residual_streams,
+            )
         sx = _read_streams(
             streams.view(-1, self.args.num_residual_streams, self.args.hidden_size),
             torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
@@ -897,19 +981,52 @@ class DecoderLayer(BaseOP):
             and self.ffn_connection is not None
             and self.routed_expert_norm is not None
         )
-        x, streams = self.attention_connection.unpack(streams)
+        use_premixer = bool(has_shortcut_moe and self._premixer_overlap and not get_global_ctx().batch.is_prefill)
         pending_routed = None
-        if has_shortcut_moe and self._premixer_overlap and not get_global_ctx().batch.is_prefill:
-            # Launch router + lat_down + async CPU AVX-512 MoE & PCIe H2D BEFORE the
-            # mixer (GDP/SparseMQA) and shared_experts so GPU attention + shared FFN
-            # overlap with CPU/PCIe expert execution (100% lossless / bit-exact).
-            shortcut_in = self._read_shortcut_in(streams, inplace_streams=inplace_streams)
+        if (
+            use_premixer
+            and self._can_use_fused_wide(streams, self.attention_norm)
+            and self._can_use_fused_wide(streams, self.shortcut_moe_pre_norm)
+        ):
+            from freetoken.kernel.triton.ml5_wide_conn import wide_dual_read_rmsnorm
+
+            normed, shortcut_in = wide_dual_read_rmsnorm(
+                streams,
+                self.attention_connection.reader.read_logit,
+                self.attention_norm.weight,
+                self.attention_norm.eps,
+                self.shortcut_moe_reader.read_logit,
+                self.shortcut_moe_pre_norm.weight,
+                self.shortcut_moe_pre_norm.eps,
+                self.attention_connection.n,
+            )
             pending_routed = self._begin_moe_routed(shortcut_in)
             if inplace_streams:
                 del shortcut_in
-        normed = self.attention_norm.forward(x)
-        if inplace_streams:
-            del x
+        else:
+            if self._can_use_fused_wide(streams, self.attention_norm):
+                from freetoken.kernel.triton.ml5_wide_conn import wide_read_rmsnorm
+
+                normed = wide_read_rmsnorm(
+                    streams,
+                    self.attention_connection.reader.read_logit,
+                    self.attention_norm.weight,
+                    self.attention_norm.eps,
+                    self.attention_connection.n,
+                )
+            else:
+                x, streams = self.attention_connection.unpack(streams)
+                normed = self.attention_norm.forward(x)
+                if inplace_streams:
+                    del x
+            if use_premixer:
+                # Launch router + lat_down + async CPU AVX-512 MoE & PCIe H2D BEFORE the
+                # mixer (GDP/SparseMQA) and shared_experts so GPU attention + shared FFN
+                # overlap with CPU/PCIe expert execution (100% lossless / bit-exact).
+                shortcut_in = self._read_shortcut_in(streams, inplace_streams=inplace_streams)
+                pending_routed = self._begin_moe_routed(shortcut_in)
+                if inplace_streams:
+                    del shortcut_in
         if isinstance(self.attention, GatedDeltaProduct):
             mixer_out = self.attention.forward(normed, get_global_ctx().linear_state_pool)
         else:
@@ -925,15 +1042,27 @@ class DecoderLayer(BaseOP):
             # Pre-mixer wide read for the shortcut MoE branch (shortcut_moe_pos1):
             # read pre-mixer streams BEFORE attention_connection.write updates them.
             shortcut_in = self._read_shortcut_in(streams, inplace_streams=inplace_streams)
-        streams = self.attention_connection.write(streams, mixer_out, inplace=inplace_streams)
+        streams = self._wide_write(self.attention_connection, streams, mixer_out, inplace=inplace_streams)
         if inplace_streams:
             del mixer_out
         if self.ffn_norm is None or self.ffn_connection is None:
             return streams
-        ffn_x, streams_r = self.ffn_connection.unpack(streams)
-        ffn_in = self.ffn_norm.forward(ffn_x)
-        if inplace_streams:
-            del ffn_x
+        if self._can_use_fused_wide(streams, self.ffn_norm):
+            from freetoken.kernel.triton.ml5_wide_conn import wide_read_rmsnorm
+
+            ffn_in = wide_read_rmsnorm(
+                streams,
+                self.ffn_connection.reader.read_logit,
+                self.ffn_norm.weight,
+                self.ffn_norm.eps,
+                self.ffn_connection.n,
+            )
+            streams_r = streams
+        else:
+            ffn_x, streams_r = self.ffn_connection.unpack(streams)
+            ffn_in = self.ffn_norm.forward(ffn_x)
+            if inplace_streams:
+                del ffn_x
         if pending_routed is not None:
             assert self.shared_experts is not None
             shared = _crelu2(
@@ -942,17 +1071,17 @@ class DecoderLayer(BaseOP):
             if inplace_streams:
                 del ffn_in
             routed = self._finish_moe_routed(pending_routed)
-            return self.ffn_connection.write(streams_r, routed, shared, inplace=inplace_streams)
+            return self._wide_write(self.ffn_connection, streams_r, routed, shared, inplace=inplace_streams)
         if shortcut_in is not None:
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
             if inplace_streams:
                 del ffn_in, shortcut_in
-            return self.ffn_connection.write(streams_r, routed, shared, inplace=inplace_streams)
+            return self._wide_write(self.ffn_connection, streams_r, routed, shared, inplace=inplace_streams)
         assert self.ffn is not None
         ffn_out = self.ffn.forward(ffn_in)
         if inplace_streams:
             del ffn_in
-        return self.ffn_connection.write(streams_r, ffn_out, inplace=inplace_streams)
+        return self._wide_write(self.ffn_connection, streams_r, ffn_out, inplace=inplace_streams)
 
 
 class MistralLarge5Model(BaseOP):
@@ -1004,6 +1133,7 @@ class MistralLarge5Model(BaseOP):
                 self._leaders[attn.leader].sel_followers += 1
         self.norm = RMSNorm(args.hidden_size, eps=args.norm_eps)
         self.wide_residual_readout = WideReader(args.num_residual_streams)
+        self._fused_wide_conn = os.environ.get("FREETOKEN_ML5_FUSED_WIDE_CONN", "0") == "1"
         self._sparse_state = _SparseState() if self._leaders else None
 
     def forward(self, input_ids: torch.Tensor, batch: Any) -> torch.Tensor:
@@ -1019,6 +1149,18 @@ class MistralLarge5Model(BaseOP):
             state.sel_remaining.clear()
         for layer in self.layers.op_list:
             streams = layer.forward(streams, state, self._leaders, inplace_streams=inplace_streams)
+        if self._fused_wide_conn and streams.is_cuda and streams.is_contiguous():
+            from freetoken.kernel.triton.ml5_wide_conn import wide_read_rmsnorm
+
+            out = wide_read_rmsnorm(
+                streams,
+                self.wide_residual_readout.read_logit,
+                self.norm.weight,
+                self.norm.eps,
+                self.n,
+            )
+            del streams
+            return out
         total = streams.shape[0]
         x = self.wide_residual_readout.forward(streams.view(total, self.n, -1))
         del streams
@@ -1031,6 +1173,7 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
     # under --moe-cache-auto's (1-memory_ratio) activation headroom; cap the chunk so
     # the peak stays inside the reserve.
     max_prefill_chunk = 4096
+    supports_lm_head_2bit_screen = True
 
     def __init__(self, config):
         self.config = config
@@ -1068,11 +1211,19 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
             torch.cuda.empty_cache()
         return result
 
-    def forward(self) -> torch.Tensor:
+    def forward_hidden(self) -> torch.Tensor:
         batch = get_global_ctx().batch
-        logits = self.lm_head.forward(
-            self.model.forward(batch.input_ids, batch)
-        )
+        x = self.model.forward(batch.input_ids, batch)
+        if (features := batch.features) is not None:
+            features.final_hidden(x)
+        if batch.is_prefill:
+            indices = batch.attn_metadata.get_last_indices(batch.size)
+            x = x[indices].contiguous()
+            del indices
+        return x
+
+    def forward(self) -> torch.Tensor:
+        logits = self.lm_head.logits(self.forward_hidden())
         if self.args.unemb_logits_in_fp32:
             logits = logits.float()
         return logits

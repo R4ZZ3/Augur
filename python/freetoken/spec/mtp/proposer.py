@@ -333,12 +333,22 @@ class MTPProposer(Proposer):
             return self.draft.forward_hidden(embeds, prev_hidden)
 
     def _draft_token(self, hidden: torch.Tensor) -> torch.Tensor:
-        token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
+        head_in = self.draft.head_input(hidden)
+        screener = getattr(self.lm_head, "screener", None)
+        if self.hot_ids is None and screener is not None and 1 <= head_in.shape[0] <= 4:
+            token = screener.screen_argmax(head_in)
+        else:
+            token = self.lm_head.logits(head_in).argmax(dim=-1)
         return token if self.hot_ids is None else self.hot_ids[token]
 
     def _draft_token_and_prob(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.lm_head.logits(self.draft.head_input(hidden))
-        top_vals, top_idx = torch.topk(logits, 16, dim=-1)
+        head_in = self.draft.head_input(hidden)
+        screener = getattr(self.lm_head, "screener", None)
+        if self.hot_ids is None and screener is not None and 1 <= head_in.shape[0] <= 4:
+            top_vals, top_idx = screener.screen_topk(head_in, 16)
+        else:
+            logits = self.lm_head.logits(head_in)
+            top_vals, top_idx = torch.topk(logits, 16, dim=-1)
         token = top_idx[:, 0]
         prob = torch.softmax(top_vals.float(), dim=-1)[:, 0]
         return (token if self.hot_ids is None else self.hot_ids[token]), prob

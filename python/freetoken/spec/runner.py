@@ -140,18 +140,38 @@ class SpecRunner:
             hooks.before_verify(batch, self.proposer)
         if timing is not None:
             timing.mark("forward_start")
-        logits = engine.forward_logits(batch)[: bs * width]
-        if timing is not None:
-            timing.mark("forward_end")
         proposal, self._proposal = self._proposal, None
         max_drafts = (hooks.active_rows - 1) if (hooks is not None and getattr(hooks, "conf_stop", 0.0) > 0.0) else None
-        if proposal.draft_support_probs is not None:
-            out, emitted = reject_with_draft_probs(
-                logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
-                max_drafts=max_drafts,
-            )
+        screener = getattr(engine, "_lm_head_screener", None)
+        use_screen = (
+            screener is not None
+            and proposal.draft_support_probs is None
+            and sample_args.temperatures is None
+            and not sample_args.penalties
+            and not getattr(engine, "_report_entropy", False)
+            and 1 <= bs * width <= 4
+        )
+        logits: torch.Tensor | None = None
+        if use_screen:
+            hidden = engine.forward_hidden(batch)[: bs * width]
+            out = screener.screen_argmax(hidden).view(bs, width).to(torch.int64)
+            if timing is not None:
+                timing.mark("forward_end")
+            match = drafts == out[:, : self.k]
+            if max_drafts is not None:
+                match = match & (torch.arange(self.k, device=drafts.device).unsqueeze(0) < max_drafts.view(-1, 1))
+            emitted = match.to(torch.int64).cumprod(dim=1).sum(dim=1)
         else:
-            out, emitted = reject(logits, drafts, sample_args, engine.sampler, max_drafts=max_drafts)
+            logits = engine.forward_logits(batch)[: bs * width]
+            if timing is not None:
+                timing.mark("forward_end")
+            if proposal.draft_support_probs is not None:
+                out, emitted = reject_with_draft_probs(
+                    logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
+                    max_drafts=max_drafts,
+                )
+            else:
+                out, emitted = reject(logits, drafts, sample_args, engine.sampler, max_drafts=max_drafts)
         if hooks is not None:
             hooks.after_verify(batch, out, emitted)
         host = self._host[:bs]
