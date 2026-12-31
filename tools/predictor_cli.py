@@ -260,6 +260,7 @@ def cmd_serve_config(args: argparse.Namespace) -> int:
                 cli_embed_weights=getattr(args, "embed_weights", None),
                 cli_pin_budget_gb=getattr(args, "pin_budget_gb", None),
                 cli_speculative_token_map=getattr(args, "speculative_token_map", None),
+                pcie_gen=getattr(args, "pcie_gen", None),
             )
             full_pin_ok = plan.full_pin_ok
             fallback_lru_env = plan.fallback_lru_env
@@ -541,6 +542,7 @@ def main() -> int:
     ps.add_argument("--embed-weights", choices=("host", "gpu"), default=None, help="Optional NemoChonk embedding placement override")
     ps.add_argument("--speculative-token-map", default=None, help="Optional NemoChonk draft vocab map override ('auto', path, 'hf://...', or 'none'/'off')")
     ps.add_argument("--pin-budget-gb", type=float, default=None, help="Optional explicit host pinned-RAM budget override in GiB (NemoChonk)")
+    ps.add_argument("--pcie-gen", type=int, default=None, help="Optional PCIe link generation (e.g. 5 for RTX 5090 Gen5 defaults on NemoChonk)")
     ps.add_argument("--collect", default="", help="Comma-separated trace types to enable (see `traces --model <name>`)")
     ps.add_argument("--profile", choices=sorted(PROFILES), default="auto")
     ps.add_argument("--port", type=int, default=8000)

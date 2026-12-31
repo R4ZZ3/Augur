@@ -108,6 +108,7 @@ struct CpuMoeExecutor {
   const float* io_w;
   bf16_t* io_y;
   AlignedVector<bf16_t> g_scratch;   // [max_tokens * top_k * I] intermediate
+  AlignedVector<float> down_part;    // [max_tokens * top_k * H] partial outputs for 128-ch route-parallel Pass 2
 
   // Worker pool.
   int num_threads;
@@ -135,8 +136,10 @@ struct CpuMoeExecutor {
   // Work split of the current task.
   alignas(64) std::atomic<int64_t> p1_next{0};
   alignas(64) std::atomic<int64_t> p2_next{0};
+  alignas(64) std::atomic<int64_t> p2_red_next{0};
   alignas(64) std::atomic<int64_t> prt_next{0};  // intermediate-row prep phase (prep_inter)
-  int64_t p1_total = 0, p2_total = 0, prt_total = 0;
+  int64_t p1_total = 0, p2_total = 0, p2_red_total = 0, prt_total = 0;
+  bool p2_route_128 = false;
   // Hybrid hands the CPU a few routes of a step: only these get work items, since a claim that finds nothing still costs a contended atomic.
   std::vector<int64_t> active_routes;  // intermediate rows tok * top_k + k whose route names an expert
   std::vector<int> active_tokens;      // tokens with at least one such route
@@ -222,6 +225,13 @@ struct CpuMoeExecutor {
     n_iblk = (params.I + kRowBlock - 1) / kRowBlock;
     n_hblk = (params.H + kRowBlock - 1) / kRowBlock;
     g_scratch.assign(static_cast<size_t>(params.max_tokens) * params.top_k * params.I, 0);
+    bool any_route_128 = false;
+    for (const auto& f : fmts) {
+      if (f->supports_down_route_tile128()) any_route_128 = true;
+    }
+    if (any_route_128) {
+      down_part.assign(static_cast<size_t>(params.max_tokens) * params.top_k * params.H, 0.0f);
+    }
     active_routes.reserve(static_cast<size_t>(params.max_tokens) * params.top_k);
     active_tokens.reserve(params.max_tokens);
     const size_t max_routes = static_cast<size_t>(params.max_tokens) * params.top_k;
@@ -402,6 +412,52 @@ struct CpuMoeExecutor {
         cur_t_p2_start_ns.compare_exchange_strong(expected, now_ns(), std::memory_order_relaxed);
       }
     }
+    if (p2_route_128) {
+      const MoeFormat& f = format_of(t);
+      const int layer = static_cast<int>(t.layer);
+      const int H = params.H, top_k = params.top_k;
+      const int64_t n_h128 = H / 128;
+      const int64_t* route_order = grouped ? expert_routes.data() : active_routes.data();
+      for (;;) {
+        const int64_t p = p2_next.fetch_add(1, std::memory_order_relaxed);
+        if (p >= p2_total) break;
+        const int64_t ri = p / n_h128;
+        const int64_t hb = p % n_h128;
+        const int64_t r = route_order[ri];
+        const int h0 = static_cast<int>(hb) * 128;
+        f.down_route_tile128(layer, io_ids[r], r, h0, down_part.data() + static_cast<size_t>(r) * H + h0);
+      }
+      barrier(local_sense, timing);
+      const bool rounds_routes = f.rounds_routes();
+      for (;;) {
+        const int64_t rp = p2_red_next.fetch_add(1, std::memory_order_relaxed);
+        if (rp >= p2_red_total) break;
+        const int tok = active_tokens[static_cast<size_t>(rp / n_h128)];
+        const int h0 = static_cast<int>(rp % n_h128) * 128;
+        const int h1 = h0 + 128;
+        const float* part_ptrs[kMaxTopK];
+        float w_out[kMaxTopK];
+        int n = 0;
+        for (int k = 0; k < top_k; ++k) {
+          const size_t r = static_cast<size_t>(tok) * top_k + k;
+          const int e = io_ids[r];
+          if (e < 0 || e >= num_experts) continue;
+          part_ptrs[n] = down_part.data() + r * H + h0;
+          w_out[n] = apply_on_input ? 1.0f : io_w[r];
+          ++n;
+        }
+        bf16_t* y_row = io_y + static_cast<size_t>(tok) * H;
+        for (int d = 0; d < h1 - h0; ++d) {
+          float acc = 0.0f;
+          for (int j = 0; j < n; ++j) {
+            const float v = part_ptrs[j][d] * w_out[j];
+            acc += rounds_routes ? bf16_to_f32(f32_to_bf16(v)) : v;
+          }
+          y_row[h0 + d] = f32_to_bf16(acc);
+        }
+      }
+      return;
+    }
     for (;;) {
       int64_t p = p2_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p2_total) break;
@@ -517,10 +573,19 @@ struct CpuMoeExecutor {
     p2_tokens = grouped && groups > 0 ? static_cast<int>((n_tok + groups - 1) / groups) : 1;
     const int64_t p1_items = grouped ? static_cast<int64_t>(expert_start.size()) - 1 : static_cast<int64_t>(active_routes.size());
     p1_total = p1_items * n_iblk;
-    p2_total = (n_tok + p2_tokens - 1) / p2_tokens * n_hblk;
+    p2_route_128 = fmt.supports_down_route_tile128();
+    if (p2_route_128) {
+      const int64_t n_h128 = params.H / 128;
+      p2_total = static_cast<int64_t>(active_routes.size()) * n_h128;
+      p2_red_total = n_tok * n_h128;
+    } else {
+      p2_total = (n_tok + p2_tokens - 1) / p2_tokens * n_hblk;
+      p2_red_total = 0;
+    }
     prt_total = fmt.preps_inter() ? static_cast<int64_t>(active_routes.size()) : 0;
     p1_next.store(0, std::memory_order_relaxed);
     p2_next.store(0, std::memory_order_relaxed);
+    p2_red_next.store(0, std::memory_order_relaxed);
     prt_next.store(0, std::memory_order_relaxed);
     done_count.store(0, std::memory_order_relaxed);
     bar_count.store(0, std::memory_order_relaxed);

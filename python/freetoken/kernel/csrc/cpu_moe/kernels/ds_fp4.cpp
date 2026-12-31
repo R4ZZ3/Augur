@@ -741,6 +741,124 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     _mm256_storeu_ps(out32 + 16, acc_hi0);
     _mm256_storeu_ps(out32 + 24, acc_hi1);
   }
+
+  // Full 64-byte cache-line (128 output channels) column-major sparse down kernel for AVX-512.
+  // Loads all 64 contiguous bytes of each nonzero column (4 x 16 B = 128 weights) once in 22/32 ZMM
+  // registers (zero register spill, 100% cache-line utilization, bit-exact with 4 x 32-ch tiles).
+  CPU_MOE_TARGET("avx512f")
+  static void down_col_sparse_128_avx512(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0,
+                                         int nb_i, const uint8_t* blk_cnt, const uint8_t* blk_idx,
+                                         const float* blk_val, const float* e2m1, float* out128) {
+    const __m512 lut = _mm512_loadu_ps(e2m1);
+    const __m512i loma = _mm512_set1_epi32(0xF);
+    const size_t tile_off = (size_t)(h0 / 32) * 16;  // (h0 / 128) * 64: 64-byte aligned when h0 % 128 == 0
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+    __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    for (int b = 0; b < nb_i; ++b) {
+      const int cnt = blk_cnt[b];
+      if (cnt == 0) continue;
+      const size_t b0 = (size_t)b * 32;
+      const uint8_t* bi = blk_idx + b0;
+      const float* bv = blk_val + b0;
+      __m512 b0_lo = _mm512_setzero_ps(), b0_hi = _mm512_setzero_ps();
+      __m512 b1_lo = _mm512_setzero_ps(), b1_hi = _mm512_setzero_ps();
+      __m512 b2_lo = _mm512_setzero_ps(), b2_hi = _mm512_setzero_ps();
+      __m512 b3_lo = _mm512_setzero_ps(), b3_hi = _mm512_setzero_ps();
+      for (int k = 0; k < cnt; ++k) {
+        if (k + 4 < cnt) {
+          _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+        }
+        const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + tile_off;
+        const __m512 vv = _mm512_set1_ps(bv[k]);
+        {
+          const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col)));
+          b0_lo = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut), vv, b0_lo);
+          b0_hi = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut), vv, b0_hi);
+        }
+        {
+          const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col + 16)));
+          b1_lo = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut), vv, b1_lo);
+          b1_hi = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut), vv, b1_hi);
+        }
+        {
+          const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col + 32)));
+          b2_lo = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut), vv, b2_lo);
+          b2_hi = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut), vv, b2_hi);
+        }
+        {
+          const __m512i wi = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col + 48)));
+          b3_lo = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(wi, loma), lut), vv, b3_lo);
+          b3_hi = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi, 4), loma), lut), vv, b3_hi);
+        }
+      }
+      const uint8_t* sc_ptr = ds_e + (size_t)b * H + h0;
+      a0 = _mm512_fmadd_ps(b0_lo, decode_e8m0_16_avx512(sc_ptr), a0);
+      a1 = _mm512_fmadd_ps(b0_hi, decode_e8m0_16_avx512(sc_ptr + 16), a1);
+      a2 = _mm512_fmadd_ps(b1_lo, decode_e8m0_16_avx512(sc_ptr + 32), a2);
+      a3 = _mm512_fmadd_ps(b1_hi, decode_e8m0_16_avx512(sc_ptr + 48), a3);
+      a4 = _mm512_fmadd_ps(b2_lo, decode_e8m0_16_avx512(sc_ptr + 64), a4);
+      a5 = _mm512_fmadd_ps(b2_hi, decode_e8m0_16_avx512(sc_ptr + 80), a5);
+      a6 = _mm512_fmadd_ps(b3_lo, decode_e8m0_16_avx512(sc_ptr + 96), a6);
+      a7 = _mm512_fmadd_ps(b3_hi, decode_e8m0_16_avx512(sc_ptr + 112), a7);
+    }
+    _mm512_storeu_ps(out128 + 0, a0);
+    _mm512_storeu_ps(out128 + 16, a1);
+    _mm512_storeu_ps(out128 + 32, a2);
+    _mm512_storeu_ps(out128 + 48, a3);
+    _mm512_storeu_ps(out128 + 64, a4);
+    _mm512_storeu_ps(out128 + 80, a5);
+    _mm512_storeu_ps(out128 + 96, a6);
+    _mm512_storeu_ps(out128 + 112, a7);
+  }
+
+  // Full 64-byte cache-line (128 output channels) column-major sparse down kernel for AVX2+FMA.
+  // Processes each 32-element block b across all 4 x 32-ch sub-tiles while the <= 2 KB of 64-byte
+  // columns stay L1-resident (zero YMM spills, 100% cache-line reuse).
+  CPU_MOE_TARGET("avx2,fma")
+  static void down_col_sparse_128_avx2(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0,
+                                       int nb_i, const uint8_t* blk_cnt, const uint8_t* blk_idx,
+                                       const float* blk_val, const float* e2m1, float* out128) {
+    std::memset(out128, 0, sizeof(float) * 128);
+    const __m256 mag8 = _mm256_loadu_ps(e2m1);
+    const __m256i loma = _mm256_set1_epi32(0xF);
+    const size_t tile_off = (size_t)(h0 / 32) * 16;
+    for (int b = 0; b < nb_i; ++b) {
+      const int cnt = blk_cnt[b];
+      if (cnt == 0) continue;
+      const size_t b0 = (size_t)b * 32;
+      const uint8_t* bi = blk_idx + b0;
+      const float* bv = blk_val + b0;
+      const uint8_t* sc_base = ds_e + (size_t)b * H + h0;
+      for (int sub = 0; sub < 4; ++sub) {
+        __m256 blk_lo0 = _mm256_setzero_ps();
+        __m256 blk_lo1 = _mm256_setzero_ps();
+        __m256 blk_hi0 = _mm256_setzero_ps();
+        __m256 blk_hi1 = _mm256_setzero_ps();
+        const size_t sub_off = tile_off + (size_t)sub * 16;
+        for (int k = 0; k < cnt; ++k) {
+          if (sub == 0 && k + 4 < cnt) {
+            _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+          }
+          const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + sub_off;
+          const __m256 vv = _mm256_set1_ps(bv[k]);
+          const __m256i wi0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col)));
+          blk_lo0 = _mm256_fmadd_ps(e2m1_decode8(_mm256_and_si256(wi0, loma), mag8), vv, blk_lo0);
+          blk_hi0 = _mm256_fmadd_ps(e2m1_decode8(_mm256_srli_epi32(wi0, 4), mag8), vv, blk_hi0);
+          const __m256i wi1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(col + 8)));
+          blk_lo1 = _mm256_fmadd_ps(e2m1_decode8(_mm256_and_si256(wi1, loma), mag8), vv, blk_lo1);
+          blk_hi1 = _mm256_fmadd_ps(e2m1_decode8(_mm256_srli_epi32(wi1, 4), mag8), vv, blk_hi1);
+        }
+        float* dst = out128 + sub * 32;
+        const uint8_t* sc_ptr = sc_base + sub * 32;
+        _mm256_storeu_ps(dst + 0, _mm256_fmadd_ps(blk_lo0, decode_e8m0_8_avx2(sc_ptr), _mm256_loadu_ps(dst + 0)));
+        _mm256_storeu_ps(dst + 8, _mm256_fmadd_ps(blk_lo1, decode_e8m0_8_avx2(sc_ptr + 8), _mm256_loadu_ps(dst + 8)));
+        _mm256_storeu_ps(dst + 16, _mm256_fmadd_ps(blk_hi0, decode_e8m0_8_avx2(sc_ptr + 16), _mm256_loadu_ps(dst + 16)));
+        _mm256_storeu_ps(dst + 24, _mm256_fmadd_ps(blk_hi1, decode_e8m0_8_avx2(sc_ptr + 24), _mm256_loadu_ps(dst + 24)));
+      }
+    }
+  }
 #endif
 
   void down_col_sparse_scalar(const uint8_t* dp_e, const uint8_t* ds_e, int H, int Hh, int h0, int h1,
@@ -833,6 +951,35 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       for (; h < h1; ++h) {
         out_j[h - h0] = dot_(dp_e + (size_t)h * Ih, ds_e + (size_t)h * Is, ge, go, I, e2m1_lut_, e8m0_lut_);
       }
+    }
+  }
+
+  bool supports_down_route_tile128() const override {
+    return down_col_major_ && (p.H & 127) == 0;
+  }
+
+  void down_route_tile128(int layer, int e, int64_t r, int h0, float* out128) const override {
+    const int H = p.H, I = p.I, Is = I / 32, Hh = H / 2;
+    const uint8_t* dn_packed_l = static_cast<const uint8_t*>(tbl_at(down_, layer));
+    const uint8_t* dn_scale_l = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
+    const uint8_t* dp_e = dn_packed_l + (size_t)e * (size_t)I * Hh;
+    const uint8_t* ds_e = dn_scale_l + (size_t)e * (size_t)Is * H;
+    const uint8_t* blk_cnt = nz_blk_cnt_.data() + (size_t)r * (size_t)nb_i_;
+    const uint8_t* blk_idx = nz_blk_idx_.data() + (size_t)r * (size_t)I;
+    const float* blk_val = nz_blk_val_.data() + (size_t)r * (size_t)I;
+#if CPU_MOE_X86
+    if (use_avx512_) {
+      down_col_sparse_128_avx512(dp_e, ds_e, H, Hh, h0, nb_i_, blk_cnt, blk_idx, blk_val, e2m1_lut_, out128);
+      return;
+    }
+    if (use_avx2_) {
+      down_col_sparse_128_avx2(dp_e, ds_e, H, Hh, h0, nb_i_, blk_cnt, blk_idx, blk_val, e2m1_lut_, out128);
+      return;
+    }
+#endif
+    for (int sub = 0; sub < 4; ++sub) {
+      down_col_sparse_scalar(dp_e, ds_e, H, Hh, h0 + sub * 32, h0 + (sub + 1) * 32, nb_i_,
+                             blk_cnt, blk_idx, blk_val, out128 + sub * 32);
     }
   }
 
