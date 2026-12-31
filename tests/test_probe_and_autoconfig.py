@@ -1130,7 +1130,8 @@ def test_nemochonk_registry_probe_and_bench_ab(monkeypatch):
         assert env_dict["FREETOKEN_SPEC_STAGE"] == "0"
         assert env_dict["FREETOKEN_HYBRID_FETCH"] == "recency"
         assert env_dict["FREETOKEN_MTP_OFFLOAD_SLOTS"] == "0"
-        assert env_dict["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "0"
+        # Validated FREETOKEN_CPU_MOE_RESERVE_HOST_CORES override passes through equally to both arms
+        assert env_dict["FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"] == "1"
     assert arm_a_env["FREETOKEN_SPEC_AUTO_SPLIT"] == "0"
     assert arm_b_env["FREETOKEN_SPEC_AUTO_SPLIT"] == "1"
     # Arm A (Plain LRU) disables all Track 1 flags even under hostile inherited env

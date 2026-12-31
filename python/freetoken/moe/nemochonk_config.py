@@ -470,6 +470,13 @@ def resolve_nemochonk_launch(
         src_env.get("FREETOKEN_SPEC_SCAN_ALL_MISSES"),
         "0",
     )
+    reserve_host_cores = _parse_int_flag(
+        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES",
+        src_env.get("FREETOKEN_CPU_MOE_RESERVE_HOST_CORES"),
+        0,
+        min_val=0,
+        max_val=8,
+    )
 
     # Native Windows BANK_CUDA_ALLOC default=1 with explicit "0" opt-out; opt-in on WSL2/Linux
     raw_bank_alloc = src_env.get("FREETOKEN_BANK_CUDA_ALLOC")
@@ -491,7 +498,7 @@ def resolve_nemochonk_launch(
         # Keep learned_evict override caps neutral so explicit CLI --moe-hybrid-max-fetch governs fixed-cap runs.
         "FREETOKEN_SPEC_MAX_FETCH": "0",
         "FREETOKEN_SPEC_FETCH_FRAC": "0",
-        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
+        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": str(reserve_host_cores),
         # Explicit prefill/MTP/decode knobs (default 0; validated env passthrough applies equally to both arms in A/B).
         "FREETOKEN_CRELU2_GROUPED_PREFILL": grouped_prefill,
         "FREETOKEN_ML5_PREFILL_TILE": str(prefill_tile),
@@ -531,7 +538,7 @@ def resolve_nemochonk_launch(
         "FREETOKEN_SPEC_MAX_FETCH": "0",
         "FREETOKEN_SPEC_FETCH_FRAC": "0",
         "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
-        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": "0",
+        "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": str(reserve_host_cores),
     }
 
     # 5. Plain-LRU fallback command ONLY when host RAM can hold the 44.63 GiB banks and pinning is the blocker.
@@ -578,6 +585,7 @@ def resolve_nemochonk_launch(
             "FREETOKEN_SPEC_HYBRID_3WAY": "0",
             "FREETOKEN_MTP_EXPERTS_CPU": mtp_cpu,
             "FREETOKEN_SPARSE_PREFILL": "1",
+            "FREETOKEN_CPU_MOE_RESERVE_HOST_CORES": str(reserve_host_cores),
         }
         if explicit_pin is not None:
             ep_str = _format_pin_budget(explicit_pin)

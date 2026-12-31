@@ -185,6 +185,62 @@ def test_cpu_moe_sparse_wdown_matches_row_major():
     assert rel_err < 1e-3, f"rel_err={rel_err} max_diff={max_diff}"
 
 
+@pytest.mark.parametrize("isa", ["scalar", "avx2", "avx512"])
+def test_cpu_moe_sparse_wdown_isa_tiers_match_scalar_reference(isa: str, monkeypatch):
+    """Verify down_col_sparse_avx2, down_col_sparse_avx512, and down_col_sparse_scalar match tightly."""
+    from types import SimpleNamespace
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    h, inter, num_experts, top_k, bs = 768, 4096, 8, 4, 2
+    gu, gus, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=53)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    torch.manual_seed(141)
+    x = (torch.randn(bs, h, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(bs)]).to(torch.int32)
+    w = torch.full((bs, top_k), 0.25, dtype=torch.float32)
+
+    def _run_with_isa(tier: str):
+        monkeypatch.setenv("FREETOKEN_CPU_MOE_ISA", tier)
+        cache = SimpleNamespace(
+            num_layers=1,
+            num_experts=num_experts,
+            quant_format="mxfp4_crelu2",
+            bank_sources={
+                "gate_up": [gu],
+                "gate_up_scale": [gus],
+                "down": [dn_col],
+                "down_scale": [dns_col],
+            },
+        )
+        ex = CpuMoeExecutor(
+            cache,
+            top_k=top_k,
+            activation="clamped_relu2_no_mul",
+            apply_router_weight_on_input=False,
+            num_threads=4,
+            max_tokens=bs,
+            device=torch.device("cpu"),
+            swiglu_limit=7.0,
+        )
+        ex._io["x"][:bs].copy_(x)
+        ex._io["ids"][:bs].copy_(ids)
+        ex._io["w"][:bs].copy_(w)
+        ex._ext.run(0, bs)
+        return ex.isa, ex._io["y"][:bs].clone()
+
+    _, y_ref = _run_with_isa("scalar")
+    got_isa, y_got = _run_with_isa(isa)
+    expected_prefix = {"scalar": "scalar", "avx2": "avx2", "avx512": "avx512f"}[isa]
+    if not got_isa.startswith(expected_prefix):
+        pytest.skip(f"host selected {got_isa} for requested {isa}")
+    rel_err = (y_got.float() - y_ref.float()).abs().mean().item() / max(1e-6, y_ref.float().abs().mean().item())
+    assert rel_err < 1e-3, f"isa={got_isa} rel_err={rel_err}"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gpu_triton_sparse_wdown_matches_row_major():
     from freetoken.kernel import _cpu_moe

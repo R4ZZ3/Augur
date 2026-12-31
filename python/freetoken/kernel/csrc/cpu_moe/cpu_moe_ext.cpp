@@ -153,6 +153,37 @@ struct CpuMoeExecutor {
   alignas(64) std::atomic<int> bar_count{0};
   alignas(64) std::atomic<int> bar_sense{0};
 
+  // Opt-in CPU MoE telemetry (FREETOKEN_CPU_MOE_LOG_STATS=1); minimal overhead when disabled.
+  static constexpr size_t kStatsRingSize = 4096;
+  struct TaskSample {
+    float total_us;
+    float p1_us;
+    float bar_us;
+    float p2_us;
+    int32_t routes;
+    int32_t unique;
+  };
+  static inline int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  static inline void atomic_max_i64(std::atomic<int64_t>& dst, int64_t v) {
+    int64_t cur = dst.load(std::memory_order_relaxed);
+    while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+  }
+  std::atomic<bool> stats_enabled{false};
+  int cur_active_unique = 0;
+  std::atomic<int64_t> cur_t_submit_ns{0};
+  std::atomic<int64_t> cur_t_p1_end_ns{0};
+  std::atomic<int64_t> cur_t_p2_start_ns{0};
+  std::atomic<int64_t> cur_t_p2_end_ns{0};
+  std::atomic<int64_t> cur_max_bar_ns{0};
+  std::mutex stats_mtx;
+  std::vector<TaskSample> stats_ring;
+  size_t stats_head = 0;
+  uint64_t stats_total = 0;
+
   // ---- Flag-based GPU<->CPU handshake (replaces the per-layer cudaLaunchHostFunc pair) ----
   // The GPU rings the doorbell with a task word at submit; this coordinator thread busy-polls it, runs the task on the worker pool, and completes it, which the GPU waits on at sync.
   // This removes the ~2x30-50us host-func dispatch round trips per MoE layer per decode step that otherwise idle the GPU (~6 ms/step on a 75-layer model).
@@ -248,13 +279,15 @@ struct CpuMoeExecutor {
     return false;
   }
 
-  void barrier(int& local_sense) {
+  void barrier(int& local_sense, bool timing = false) {
     local_sense ^= 1;
     if (bar_count.fetch_add(1) + 1 == num_threads) {
       bar_count.store(0);
       bar_sense.store(local_sense);
     } else {
+      const int64_t t0 = timing ? now_ns() : 0;
       while (bar_sense.load() != local_sense) cpu_relax();
+      if (timing) atomic_max_i64(cur_max_bar_ns, now_ns() - t0);
     }
   }
 
@@ -338,13 +371,21 @@ struct CpuMoeExecutor {
   }
 
   void run_task_body(const MoeTask& t) {
+    const bool timing = stats_enabled.load(std::memory_order_relaxed);
     int local_sense = 0;
     for (;;) {
       int64_t p = p1_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p1_total) break;
       do_pass1(t, p);
     }
-    barrier(local_sense);
+    barrier(local_sense, timing);
+    if (timing && cur_t_p1_end_ns.load(std::memory_order_relaxed) == 0) {
+      const int64_t now = now_ns();
+      int64_t expected = 0;
+      if (cur_t_p1_end_ns.compare_exchange_strong(expected, now, std::memory_order_relaxed) && prt_total == 0) {
+        cur_t_p2_start_ns.store(now, std::memory_order_relaxed);
+      }
+    }
     // Prepare the intermediate rows (per token,route) for the down GEMV, see prep_inter.
     // Needs all of pass1 done (a full row spans every iblk).
     if (prt_total > 0) {
@@ -355,7 +396,11 @@ struct CpuMoeExecutor {
         const int64_t r = active_routes[i];
         f.prep_inter(r, g_scratch.data() + (size_t)r * params.I);
       }
-      barrier(local_sense);
+      barrier(local_sense, timing);
+      if (timing && cur_t_p2_start_ns.load(std::memory_order_relaxed) == 0) {
+        int64_t expected = 0;
+        cur_t_p2_start_ns.compare_exchange_strong(expected, now_ns(), std::memory_order_relaxed);
+      }
     }
     for (;;) {
       int64_t p = p2_next.fetch_add(1, std::memory_order_relaxed);
@@ -396,6 +441,9 @@ struct CpuMoeExecutor {
       run_task_body(cur_task);
       last_active = wclk::now();
       if (done_count.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads) {
+        if (stats_enabled.load(std::memory_order_relaxed)) {
+          cur_t_p2_end_ns.store(now_ns(), std::memory_order_relaxed);
+        }
         completed.store(my_gen, std::memory_order_seq_cst);
         if (sync_waiters.load(std::memory_order_seq_cst) > 0) {
           std::lock_guard<std::mutex> lk(sync_mtx);
@@ -418,6 +466,7 @@ struct CpuMoeExecutor {
       }
       most = std::max(most, ++slot_count[s]);
     }
+    cur_active_unique = u;
     grouped = most > 1;
     if (!grouped) {
       for (int s = 0; s < u; ++s) expert_slot[slot_expert[s]] = -1;
@@ -479,6 +528,13 @@ struct CpuMoeExecutor {
     // Prepare the per-token input once, up front.
     // Single-threaded: tiny for decode, and done before the workers are woken below.
     for (const int tok : active_tokens) fmt.prep_input(tok, io_x + (size_t)tok * params.H);
+    if (stats_enabled.load(std::memory_order_relaxed)) {
+      cur_t_submit_ns.store(now_ns(), std::memory_order_relaxed);
+      cur_t_p1_end_ns.store(0, std::memory_order_relaxed);
+      cur_t_p2_start_ns.store(0, std::memory_order_relaxed);
+      cur_t_p2_end_ns.store(0, std::memory_order_relaxed);
+      cur_max_bar_ns.store(0, std::memory_order_relaxed);
+    }
     cur_task = t;
     ++cur_gen;
     submitted.store(cur_gen, std::memory_order_seq_cst);
@@ -486,6 +542,33 @@ struct CpuMoeExecutor {
       std::lock_guard<std::mutex> lk(task_mtx);
       task_cv.notify_all();
     }
+  }
+
+  void record_completed_task() {
+    if (!stats_enabled.load(std::memory_order_relaxed)) return;
+    if (active_routes.empty()) return;
+    const int64_t t_sub = cur_t_submit_ns.load(std::memory_order_relaxed);
+    const int64_t t_p2e = cur_t_p2_end_ns.load(std::memory_order_relaxed);
+    const int64_t t_done = (t_p2e > t_sub) ? t_p2e : now_ns();
+    const int64_t t_p1 = cur_t_p1_end_ns.load(std::memory_order_relaxed);
+    const int64_t t_p2s = cur_t_p2_start_ns.load(std::memory_order_relaxed);
+    const int64_t bar_ns = cur_max_bar_ns.load(std::memory_order_relaxed);
+    TaskSample s{
+        static_cast<float>(std::max<int64_t>(0, t_done - t_sub)) * 1e-3f,
+        static_cast<float>(t_p1 > t_sub ? (t_p1 - t_sub) : 0) * 1e-3f,
+        static_cast<float>(std::max<int64_t>(0, bar_ns)) * 1e-3f,
+        static_cast<float>(t_p2s > 0 && t_done > t_p2s ? (t_done - t_p2s) : 0) * 1e-3f,
+        static_cast<int32_t>(active_routes.size()),
+        static_cast<int32_t>(cur_active_unique),
+    };
+    std::lock_guard<std::mutex> lk(stats_mtx);
+    if (stats_ring.size() < kStatsRingSize) {
+      stats_ring.push_back(s);
+    } else {
+      stats_ring[stats_head] = s;
+      stats_head = (stats_head + 1) % kStatsRingSize;
+    }
+    ++stats_total;
   }
 
   // Only a coordinator on its own core may spin: host-func callbacks and eager calls share cores with the workers.
@@ -499,12 +582,77 @@ struct CpuMoeExecutor {
         cpu_relax();
         if ((++polls & 1023u) == 0 && sclk::now() - t0 > kSpinWindow) break;
       }
-      if (completed.load(std::memory_order_acquire) >= target) return;
+      if (completed.load(std::memory_order_acquire) >= target) {
+        record_completed_task();
+        return;
+      }
     }
-    std::unique_lock<std::mutex> lk(sync_mtx);
-    sync_waiters.fetch_add(1, std::memory_order_seq_cst);
-    sync_cv.wait(lk, [&] { return completed.load(std::memory_order_seq_cst) >= target; });
-    sync_waiters.fetch_sub(1, std::memory_order_seq_cst);
+    {
+      std::unique_lock<std::mutex> lk(sync_mtx);
+      sync_waiters.fetch_add(1, std::memory_order_seq_cst);
+      sync_cv.wait(lk, [&] { return completed.load(std::memory_order_seq_cst) >= target; });
+      sync_waiters.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    record_completed_task();
+  }
+
+  pybind11::dict stats_summary() {
+    std::vector<TaskSample> snap;
+    uint64_t tot = 0;
+    {
+      std::lock_guard<std::mutex> lk(stats_mtx);
+      snap = stats_ring;
+      tot = stats_total;
+    }
+    auto pct = [](std::vector<float>& v, double q) -> double {
+      if (v.empty()) return 0.0;
+      std::sort(v.begin(), v.end());
+      size_t idx = static_cast<size_t>(q * static_cast<double>(v.size() - 1));
+      if (idx >= v.size()) idx = v.size() - 1;
+      return static_cast<double>(v[idx]);
+    };
+    std::vector<float> v_tot, v_p1, v_bar, v_p2;
+    v_tot.reserve(snap.size());
+    v_p1.reserve(snap.size());
+    v_bar.reserve(snap.size());
+    v_p2.reserve(snap.size());
+    double sum_tot = 0.0, sum_r = 0.0, sum_u = 0.0;
+    for (const auto& s : snap) {
+      v_tot.push_back(s.total_us);
+      v_p1.push_back(s.p1_us);
+      v_bar.push_back(s.bar_us);
+      v_p2.push_back(s.p2_us);
+      sum_tot += s.total_us;
+      sum_r += s.routes;
+      sum_u += s.unique;
+    }
+    const double n = snap.empty() ? 1.0 : static_cast<double>(snap.size());
+    pybind11::dict d;
+    d["isa_name"] = isa_name();
+    d["num_threads"] = num_threads;
+    d["core_ids"] = core_ids;
+    d["spin_wait"] = spin_wait.load(std::memory_order_relaxed);
+    d["tasks_recorded"] = static_cast<int64_t>(snap.size());
+    d["total_tasks"] = static_cast<int64_t>(tot);
+    d["submit_to_done_p50_us"] = pct(v_tot, 0.50);
+    d["submit_to_done_p95_us"] = pct(v_tot, 0.95);
+    d["submit_to_done_mean_us"] = snap.empty() ? 0.0 : sum_tot / n;
+    d["p1_p50_us"] = pct(v_p1, 0.50);
+    d["p1_p95_us"] = pct(v_p1, 0.95);
+    d["bar_p50_us"] = pct(v_bar, 0.50);
+    d["bar_p95_us"] = pct(v_bar, 0.95);
+    d["p2_p50_us"] = pct(v_p2, 0.50);
+    d["p2_p95_us"] = pct(v_p2, 0.95);
+    d["mean_active_routes"] = snap.empty() ? 0.0 : sum_r / n;
+    d["mean_active_unique"] = snap.empty() ? 0.0 : sum_u / n;
+    return d;
+  }
+
+  void reset_stats() {
+    std::lock_guard<std::mutex> lk(stats_mtx);
+    stats_ring.clear();
+    stats_head = 0;
+    stats_total = 0;
   }
 
   void submit_with_cuda_stream(uintptr_t stream, int layer_id, int num_tokens) {
@@ -668,7 +816,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("set_spin_wait",
            [](CpuMoeExecutor& e, bool v) { e.spin_wait.store(v, std::memory_order_relaxed); },
            py::arg("enabled"))
-      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
+      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); })
+      .def("set_stats_enabled",
+           [](CpuMoeExecutor& e, bool v) { e.stats_enabled.store(v, std::memory_order_relaxed); },
+           py::arg("enabled"))
+      .def("stats_summary", &CpuMoeExecutor::stats_summary)
+      .def("reset_stats", &CpuMoeExecutor::reset_stats);
   freetoken::cpu_moe::bind_locked_fetch(m);
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
