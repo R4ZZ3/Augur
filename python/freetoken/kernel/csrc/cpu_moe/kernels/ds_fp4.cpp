@@ -218,6 +218,291 @@ void dot_dsfp4_multi_avx512(const uint8_t* packed, const uint8_t* scale, size_t 
   }
 }
 
+// 2-row tiled multi-token AVX-512 dot: decodes each 32-element MXFP4 weight block ONCE per row
+// across M colliding tokens (M in {2, 3, 4}, e.g. R=4 MTP verify) while loading xe[m]/xo[m]
+// once across 2 contiguous output rows. Preserves identical pair-sum, scale FMA, and separate
+// even/odd block accumulators (a, b) per (row, token) -> bit-exact batching invariance with
+// dot_dsfp4_avx512 / dot4_dsfp4_avx512 across M=1,2,3,4 even under extreme cancellation.
+template <int M>
+CPU_MOE_TARGET("avx512f")
+void dot2_dsfp4_multi_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
+                             const float* const xe[M], const float* const xo[M], int K,
+                             const float* e2m1, const float* e8m0, bool do_prefetch,
+                             float out0[M], float out1[M]) {
+  const __m512 lut = _mm512_loadu_ps(e2m1);
+  const __m512i loma = _mm512_set1_epi32(0xF);
+  __m512 a0[M], b0[M], a1[M], b1[M];
+  for (int m = 0; m < M; ++m) {
+    a0[m] = _mm512_setzero_ps();
+    b0[m] = _mm512_setzero_ps();
+    a1[m] = _mm512_setzero_ps();
+    b1[m] = _mm512_setzero_ps();
+  }
+  const uint8_t* p0 = packed;
+  const uint8_t* p1 = packed + row_p;
+  const uint8_t* s0 = scale;
+  const uint8_t* s1 = scale + row_s;
+  const int nb = K / 32;
+  int blk = 0;
+  for (; blk + 2 <= nb; blk += 2) {
+    const size_t off0 = (size_t)blk * 16;
+    if (do_prefetch && (blk & 3) == 0) {
+      _mm_prefetch(reinterpret_cast<const char*>(p0 + 4 * row_p + off0), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(p1 + 4 * row_p + off0), _MM_HINT_T0);
+    }
+    {
+      const __m512i wi0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + off0)));
+      const __m512 vlo0 = _mm512_permutexvar_ps(_mm512_and_si512(wi0, loma), lut);
+      const __m512 vhi0 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi0, 4), loma), lut);
+      const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk]]);
+      const __m512i wi1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + off0)));
+      const __m512 vlo1 = _mm512_permutexvar_ps(_mm512_and_si512(wi1, loma), lut);
+      const __m512 vhi1 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi1, 4), loma), lut);
+      const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk]]);
+      for (int m = 0; m < M; ++m) {
+        const __m512 vxeb = _mm512_loadu_ps(xe[m] + off0);
+        const __m512 vxob = _mm512_loadu_ps(xo[m] + off0);
+        a0[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo0, vxeb, _mm512_mul_ps(vhi0, vxob)), sc0, a0[m]);
+        a1[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo1, vxeb, _mm512_mul_ps(vhi1, vxob)), sc1, a1[m]);
+      }
+    }
+    const size_t off1 = off0 + 16;
+    {
+      const __m512i wi0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + off1)));
+      const __m512 vlo0 = _mm512_permutexvar_ps(_mm512_and_si512(wi0, loma), lut);
+      const __m512 vhi0 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi0, 4), loma), lut);
+      const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk + 1]]);
+      const __m512i wi1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + off1)));
+      const __m512 vlo1 = _mm512_permutexvar_ps(_mm512_and_si512(wi1, loma), lut);
+      const __m512 vhi1 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi1, 4), loma), lut);
+      const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk + 1]]);
+      for (int m = 0; m < M; ++m) {
+        const __m512 vxeb = _mm512_loadu_ps(xe[m] + off1);
+        const __m512 vxob = _mm512_loadu_ps(xo[m] + off1);
+        b0[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo0, vxeb, _mm512_mul_ps(vhi0, vxob)), sc0, b0[m]);
+        b1[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo1, vxeb, _mm512_mul_ps(vhi1, vxob)), sc1, b1[m]);
+      }
+    }
+  }
+  for (; blk < nb; ++blk) {
+    const size_t off = (size_t)blk * 16;
+    const __m512i wi0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + off)));
+    const __m512 vlo0 = _mm512_permutexvar_ps(_mm512_and_si512(wi0, loma), lut);
+    const __m512 vhi0 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi0, 4), loma), lut);
+    const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk]]);
+    const __m512i wi1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + off)));
+    const __m512 vlo1 = _mm512_permutexvar_ps(_mm512_and_si512(wi1, loma), lut);
+    const __m512 vhi1 = _mm512_permutexvar_ps(_mm512_and_si512(_mm512_srli_epi32(wi1, 4), loma), lut);
+    const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk]]);
+    for (int m = 0; m < M; ++m) {
+      const __m512 vxeb = _mm512_loadu_ps(xe[m] + off);
+      const __m512 vxob = _mm512_loadu_ps(xo[m] + off);
+      a0[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo0, vxeb, _mm512_mul_ps(vhi0, vxob)), sc0, a0[m]);
+      a1[m] = _mm512_fmadd_ps(_mm512_fmadd_ps(vlo1, vxeb, _mm512_mul_ps(vhi1, vxob)), sc1, a1[m]);
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    out0[m] = _mm512_reduce_add_ps(_mm512_add_ps(a0[m], b0[m]));
+    out1[m] = _mm512_reduce_add_ps(_mm512_add_ps(a1[m], b1[m]));
+  }
+}
+
+#ifdef CPU_MOE_HAS_AVX512BF16
+// Exact BF16 bit patterns for all 16 E2M1 codes (every E2M1 value is exact in BF16).
+alignas(64) static constexpr uint16_t kE2M1Bf16Lut[32] = {
+    0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,
+    0x8000, 0xBF00, 0xBF80, 0xBFC0, 0xC000, 0xC040, 0xC080, 0xC0C0,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+};
+
+CPU_MOE_TARGET("avx512bf16,avx512bw,avx512f")
+inline __m512bh load_bh_ds(const bf16_t* p) {
+  __m512i raw = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+  __m512bh out;
+  std::memcpy(&out, &raw, sizeof(out));
+  return out;
+}
+
+// Decode 16 packed bytes (32 E2M1 codes, low nibble = even K, high nibble = odd K) directly into
+// 32 contiguous BF16 values [w0..w31] matching contiguous bf16_t activations x[0..31].
+CPU_MOE_TARGET("avx512bf16,avx512bw,avx512f")
+inline __m512bh decode_e2m1_32_bf16(const uint8_t* pk, __m512i lut_bf16, __m128i mask0f) {
+  const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pk));
+  const __m128i lo = _mm_and_si128(raw, mask0f);
+  const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
+  const __m128i i0 = _mm_unpacklo_epi8(lo, hi);
+  const __m128i i1 = _mm_unpackhi_epi8(lo, hi);
+  const __m256i idx8 = _mm256_inserti128_si256(_mm256_castsi128_si256(i0), i1, 1);
+  const __m512i w16 = _mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(idx8), lut_bf16);
+  __m512bh w_bh;
+  std::memcpy(&w_bh, &w16, sizeof(w_bh));
+  return w_bh;
+}
+
+CPU_MOE_TARGET("avx512bf16,avx512bw,avx512f")
+float dot_dsfp4_avx512bf16(const uint8_t* packed, const uint8_t* scale, const bf16_t* x, int K,
+                           const float* e8m0) {
+  const __m512i lut_bf16 = _mm512_loadu_si512(reinterpret_cast<const void*>(kE2M1Bf16Lut));
+  const __m128i mask0f = _mm_set1_epi8(0x0F);
+  const __m512 zero = _mm512_setzero_ps();
+  __m512 acc0 = zero, acc1 = zero;
+  const int nb = K / 32;
+  int b = 0;
+  for (; b + 2 <= nb; b += 2) {
+    const __m512bh w0 = decode_e2m1_32_bf16(packed + (size_t)b * 16, lut_bf16, mask0f);
+    const __m512 prod0 = _mm512_dpbf16_ps(zero, w0, load_bh_ds(x + (size_t)b * 32));
+    acc0 = _mm512_fmadd_ps(prod0, _mm512_set1_ps(e8m0[scale[b]]), acc0);
+    const __m512bh w1 = decode_e2m1_32_bf16(packed + (size_t)(b + 1) * 16, lut_bf16, mask0f);
+    const __m512 prod1 = _mm512_dpbf16_ps(zero, w1, load_bh_ds(x + (size_t)(b + 1) * 32));
+    acc1 = _mm512_fmadd_ps(prod1, _mm512_set1_ps(e8m0[scale[b + 1]]), acc1);
+  }
+  for (; b < nb; ++b) {
+    const __m512bh w = decode_e2m1_32_bf16(packed + (size_t)b * 16, lut_bf16, mask0f);
+    const __m512 prod = _mm512_dpbf16_ps(zero, w, load_bh_ds(x + (size_t)b * 32));
+    acc0 = _mm512_fmadd_ps(prod, _mm512_set1_ps(e8m0[scale[b]]), acc0);
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+CPU_MOE_TARGET("avx512bf16,avx512bw,avx512f")
+void dot4_dsfp4_avx512bf16(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
+                           const bf16_t* x, int K, const float* e8m0, bool do_prefetch, float out4[4]) {
+  const __m512i lut_bf16 = _mm512_loadu_si512(reinterpret_cast<const void*>(kE2M1Bf16Lut));
+  const __m128i mask0f = _mm_set1_epi8(0x0F);
+  const __m512 zero = _mm512_setzero_ps();
+  __m512 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  __m512 b0 = zero, b1 = zero, b2 = zero, b3 = zero;
+  const uint8_t* p0 = packed;
+  const uint8_t* p1 = packed + row_p;
+  const uint8_t* p2 = packed + 2 * row_p;
+  const uint8_t* p3 = packed + 3 * row_p;
+  const uint8_t* s0 = scale;
+  const uint8_t* s1 = scale + row_s;
+  const uint8_t* s2 = scale + 2 * row_s;
+  const uint8_t* s3 = scale + 3 * row_s;
+  const int nb = K / 32;
+  int b = 0;
+  for (; b + 2 <= nb; b += 2) {
+    const size_t off0 = (size_t)b * 16;
+    if (do_prefetch && (b & 3) == 0) {
+      const uint8_t* pf = p0 + 4 * row_p + off0;
+      _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 2 * row_p), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pf + 3 * row_p), _MM_HINT_T0);
+    }
+    const __m512bh x0 = load_bh_ds(x + (size_t)b * 32);
+    a0 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p0 + off0, lut_bf16, mask0f), x0),
+                         _mm512_set1_ps(e8m0[s0[b]]), a0);
+    a1 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p1 + off0, lut_bf16, mask0f), x0),
+                         _mm512_set1_ps(e8m0[s1[b]]), a1);
+    a2 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p2 + off0, lut_bf16, mask0f), x0),
+                         _mm512_set1_ps(e8m0[s2[b]]), a2);
+    a3 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p3 + off0, lut_bf16, mask0f), x0),
+                         _mm512_set1_ps(e8m0[s3[b]]), a3);
+    const size_t off1 = off0 + 16;
+    const __m512bh x1 = load_bh_ds(x + (size_t)(b + 1) * 32);
+    b0 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p0 + off1, lut_bf16, mask0f), x1),
+                         _mm512_set1_ps(e8m0[s0[b + 1]]), b0);
+    b1 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p1 + off1, lut_bf16, mask0f), x1),
+                         _mm512_set1_ps(e8m0[s1[b + 1]]), b1);
+    b2 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p2 + off1, lut_bf16, mask0f), x1),
+                         _mm512_set1_ps(e8m0[s2[b + 1]]), b2);
+    b3 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p3 + off1, lut_bf16, mask0f), x1),
+                         _mm512_set1_ps(e8m0[s3[b + 1]]), b3);
+  }
+  for (; b < nb; ++b) {
+    const size_t off = (size_t)b * 16;
+    const __m512bh xb = load_bh_ds(x + (size_t)b * 32);
+    a0 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p0 + off, lut_bf16, mask0f), xb),
+                         _mm512_set1_ps(e8m0[s0[b]]), a0);
+    a1 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p1 + off, lut_bf16, mask0f), xb),
+                         _mm512_set1_ps(e8m0[s1[b]]), a1);
+    a2 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p2 + off, lut_bf16, mask0f), xb),
+                         _mm512_set1_ps(e8m0[s2[b]]), a2);
+    a3 = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, decode_e2m1_32_bf16(p3 + off, lut_bf16, mask0f), xb),
+                         _mm512_set1_ps(e8m0[s3[b]]), a3);
+  }
+  out4[0] = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+  out4[1] = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+  out4[2] = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+  out4[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+}
+
+template <int M>
+CPU_MOE_TARGET("avx512bf16,avx512bw,avx512f")
+void dot2_dsfp4_multi_avx512bf16(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
+                                 const bf16_t* const xs[M], int K, const float* e8m0, bool do_prefetch,
+                                 float out0[M], float out1[M]) {
+  const __m512i lut_bf16 = _mm512_loadu_si512(reinterpret_cast<const void*>(kE2M1Bf16Lut));
+  const __m128i mask0f = _mm_set1_epi8(0x0F);
+  const __m512 zero = _mm512_setzero_ps();
+  __m512 a0[M], b0[M], a1[M], b1[M];
+  for (int m = 0; m < M; ++m) {
+    a0[m] = zero;
+    b0[m] = zero;
+    a1[m] = zero;
+    b1[m] = zero;
+  }
+  const uint8_t* p0 = packed;
+  const uint8_t* p1 = packed + row_p;
+  const uint8_t* s0 = scale;
+  const uint8_t* s1 = scale + row_s;
+  const int nb = K / 32;
+  int blk = 0;
+  for (; blk + 2 <= nb; blk += 2) {
+    const size_t off0 = (size_t)blk * 16;
+    if (do_prefetch && (blk & 3) == 0) {
+      _mm_prefetch(reinterpret_cast<const char*>(p0 + 4 * row_p + off0), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(p1 + 4 * row_p + off0), _MM_HINT_T0);
+    }
+    {
+      const __m512bh w0 = decode_e2m1_32_bf16(p0 + off0, lut_bf16, mask0f);
+      const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk]]);
+      const __m512bh w1 = decode_e2m1_32_bf16(p1 + off0, lut_bf16, mask0f);
+      const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk]]);
+      const size_t xoff = (size_t)blk * 32;
+      for (int m = 0; m < M; ++m) {
+        const __m512bh xm = load_bh_ds(xs[m] + xoff);
+        a0[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, xm), sc0, a0[m]);
+        a1[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, xm), sc1, a1[m]);
+      }
+    }
+    const size_t off1 = off0 + 16;
+    {
+      const __m512bh w0 = decode_e2m1_32_bf16(p0 + off1, lut_bf16, mask0f);
+      const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk + 1]]);
+      const __m512bh w1 = decode_e2m1_32_bf16(p1 + off1, lut_bf16, mask0f);
+      const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk + 1]]);
+      const size_t xoff = (size_t)(blk + 1) * 32;
+      for (int m = 0; m < M; ++m) {
+        const __m512bh xm = load_bh_ds(xs[m] + xoff);
+        b0[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, xm), sc0, b0[m]);
+        b1[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, xm), sc1, b1[m]);
+      }
+    }
+  }
+  for (; blk < nb; ++blk) {
+    const size_t off = (size_t)blk * 16;
+    const __m512bh w0 = decode_e2m1_32_bf16(p0 + off, lut_bf16, mask0f);
+    const __m512 sc0 = _mm512_set1_ps(e8m0[s0[blk]]);
+    const __m512bh w1 = decode_e2m1_32_bf16(p1 + off, lut_bf16, mask0f);
+    const __m512 sc1 = _mm512_set1_ps(e8m0[s1[blk]]);
+    const size_t xoff = (size_t)blk * 32;
+    for (int m = 0; m < M; ++m) {
+      const __m512bh xm = load_bh_ds(xs[m] + xoff);
+      a0[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, xm), sc0, a0[m]);
+      a1[m] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, xm), sc1, a1[m]);
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    out0[m] = _mm512_reduce_add_ps(_mm512_add_ps(a0[m], b0[m]));
+    out1[m] = _mm512_reduce_add_ps(_mm512_add_ps(a1[m], b1[m]));
+  }
+}
+#endif  // CPU_MOE_HAS_AVX512BF16
+
 // Sparse 4-row tiled AVX-512 dot over only nonzero 32-element blocks (exact ReLU^2 zero-block skipping).
 CPU_MOE_TARGET("avx512f")
 void dot4_dsfp4_sparse_avx512(const uint8_t* packed, const uint8_t* scale, size_t row_p, size_t row_s,
@@ -461,6 +746,9 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   Mxfp4Crelu2Format(const MoeParams& p, const FormatArgs& a)
       : MoeFormat(p),
         dot_(select_dsdot()),
+#ifdef CPU_MOE_HAS_AVX512BF16
+        use_avx512_bf16_(pick_isa() >= ISA_AVX512BF16),
+#endif
         use_avx512_(pick_isa() >= ISA_AVX512),
         use_avx2_(pick_isa() >= ISA_AVX2) {
     gate_up_ = a.bank("gate_up");
@@ -492,6 +780,9 @@ class Mxfp4Crelu2Format final : public MoeFormat {
   std::string isa_name() const override { return tier_name(pick_isa()); }
 
   void prep_input(int tok, const bf16_t* x) override {
+#if CPU_MOE_X86 && defined(CPU_MOE_HAS_AVX512BF16)
+    if (use_avx512_bf16_) return;  // avx512bf16 Pass 1 consumes contiguous io_x directly
+#endif
     deinterleave_bf16_f32(x, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H);
   }
 
@@ -535,14 +826,12 @@ class Mxfp4Crelu2Format final : public MoeFormat {
     }
   }
 
-  void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float /*w_in*/,
+  void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* x, float /*w_in*/,
                bf16_t* g) const override {
     const int H = p.H, I = p.I;
     const uint8_t* gu_packed_l = static_cast<const uint8_t*>(tbl_at(gate_up_, layer));
     const uint8_t* gu_scale_l = static_cast<const uint8_t*>(tbl_at(gu_scale_, layer));
     const int Hh = H / 2, Hs = H / 32;
-    const float* xe = xe_.data() + (size_t)tok * (H / 2);
-    const float* xo = xo_.data() + (size_t)tok * (H / 2);
     const uint8_t* gp = gu_packed_l + (size_t)e * I * Hh;
     const uint8_t* gs = gu_scale_l + (size_t)e * I * Hs;
     const float lim = p.swiglu_limit;
@@ -553,6 +842,25 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       return f32_to_bf16(v * v);
     };
     int i = i0;
+#if CPU_MOE_X86 && defined(CPU_MOE_HAS_AVX512BF16)
+    if (use_avx512_bf16_) {
+      float out4[4];
+      for (; i + 4 <= i1; i += 4) {
+        dot4_dsfp4_avx512bf16(gp + (size_t)i * Hh, gs + (size_t)i * Hs, (size_t)Hh, (size_t)Hs,
+                              x, H, e8m0_lut_, i + 8 <= i1, out4);
+        g[i] = finish_crelu2(out4[0]);
+        g[i + 1] = finish_crelu2(out4[1]);
+        g[i + 2] = finish_crelu2(out4[2]);
+        g[i + 3] = finish_crelu2(out4[3]);
+      }
+      for (; i < i1; ++i) {
+        g[i] = finish_crelu2(dot_dsfp4_avx512bf16(gp + (size_t)i * Hh, gs + (size_t)i * Hs, x, H, e8m0_lut_));
+      }
+      return;
+    }
+#endif
+    const float* xe = xe_.data() + (size_t)tok * (H / 2);
+    const float* xo = xo_.data() + (size_t)tok * (H / 2);
 #if CPU_MOE_X86
     if (use_avx512_) {
       float out4[4];
@@ -597,18 +905,50 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       int j = 0;
       auto run_chunk = [&](auto tag) {
         constexpr int M = decltype(tag)::value;
-        const float* xes[M];
-        const float* xos[M];
-        for (int m = 0; m < M; ++m) {
-          xes[m] = xe_.data() + (size_t)toks[j + m] * (H / 2);
-          xos[m] = xo_.data() + (size_t)toks[j + m] * (H / 2);
-        }
-        float out[M];
-        for (int i = i0; i < i1; ++i) {
-          dot_dsfp4_multi_avx512<M>(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, (size_t)Hh,
-                                    xes, xos, H, e2m1_lut_, e8m0_lut_, i + 4 < i1, out);
+        int i = i0;
+#ifdef CPU_MOE_HAS_AVX512BF16
+        if (use_avx512_bf16_) {
+          const bf16_t* xs[M];
+          for (int m = 0; m < M; ++m) xs[m] = io_x + (size_t)toks[j + m] * H;
+          float out0[M], out1[M];
+          for (; i + 2 <= i1; i += 2) {
+            dot2_dsfp4_multi_avx512bf16<M>(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, (size_t)Hh, (size_t)Hs,
+                                           xs, H, e8m0_lut_, i + 6 <= i1, out0, out1);
+            for (int m = 0; m < M; ++m) {
+              gs[j + m][i] = finish_crelu2(out0[m]);
+              gs[j + m][i + 1] = finish_crelu2(out1[m]);
+            }
+          }
+          for (; i < i1; ++i) {
+            for (int m = 0; m < M; ++m) {
+              gs[j + m][i] = finish_crelu2(
+                  dot_dsfp4_avx512bf16(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, xs[m], H, e8m0_lut_));
+            }
+          }
+        } else
+#endif
+        {
+          const float* xes[M];
+          const float* xos[M];
           for (int m = 0; m < M; ++m) {
-            gs[j + m][i] = finish_crelu2(out[m]);
+            xes[m] = xe_.data() + (size_t)toks[j + m] * (H / 2);
+            xos[m] = xo_.data() + (size_t)toks[j + m] * (H / 2);
+          }
+          float out0[M], out1[M];
+          for (; i + 2 <= i1; i += 2) {
+            dot2_dsfp4_multi_avx512<M>(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, (size_t)Hh, (size_t)Hs,
+                                       xes, xos, H, e2m1_lut_, e8m0_lut_, i + 6 <= i1, out0, out1);
+            for (int m = 0; m < M; ++m) {
+              gs[j + m][i] = finish_crelu2(out0[m]);
+              gs[j + m][i + 1] = finish_crelu2(out1[m]);
+            }
+          }
+          for (; i < i1; ++i) {
+            dot_dsfp4_multi_avx512<M>(gp + (size_t)i * Hh, gsc + (size_t)i * Hs, (size_t)Hh,
+                                      xes, xos, H, e2m1_lut_, e8m0_lut_, i + 4 < i1, out0);
+            for (int m = 0; m < M; ++m) {
+              gs[j + m][i] = finish_crelu2(out0[m]);
+            }
           }
         }
         if (down_col_major_) {
@@ -762,6 +1102,16 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       const size_t b0 = (size_t)b * 32;
       const uint8_t* bi = blk_idx + b0;
       const float* bv = blk_val + b0;
+      int b_next = b + 1;
+      while (b_next < nb_i && blk_cnt[b_next] == 0) ++b_next;
+      const int cnt_next = (b_next < nb_i) ? blk_cnt[b_next] : 0;
+      const size_t b0_next = (size_t)b_next * 32;
+      const uint8_t* bi_next = (b_next < nb_i) ? (blk_idx + b0_next) : nullptr;
+      if (b_next < nb_i) {
+        const char* sc_next = reinterpret_cast<const char*>(ds_e + (size_t)b_next * H + h0);
+        _mm_prefetch(sc_next, _MM_HINT_T0);
+        _mm_prefetch(sc_next + 64, _MM_HINT_T0);
+      }
       __m512 b0_lo = _mm512_setzero_ps(), b0_hi = _mm512_setzero_ps();
       __m512 b1_lo = _mm512_setzero_ps(), b1_hi = _mm512_setzero_ps();
       __m512 b2_lo = _mm512_setzero_ps(), b2_hi = _mm512_setzero_ps();
@@ -769,6 +1119,11 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       for (int k = 0; k < cnt; ++k) {
         if (k + 4 < cnt) {
           _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+        } else if (bi_next) {
+          const int nk = k + 4 - cnt;
+          if (nk < cnt_next) {
+            _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0_next + (size_t)bi_next[nk]) * Hh + tile_off), _MM_HINT_T0);
+          }
         }
         const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + tile_off;
         const __m512 vv = _mm512_set1_ps(bv[k]);
@@ -831,6 +1186,11 @@ class Mxfp4Crelu2Format final : public MoeFormat {
       const uint8_t* bi = blk_idx + b0;
       const float* bv = blk_val + b0;
       const uint8_t* sc_base = ds_e + (size_t)b * H + h0;
+      int b_next = b + 1;
+      while (b_next < nb_i && blk_cnt[b_next] == 0) ++b_next;
+      const int cnt_next = (b_next < nb_i) ? blk_cnt[b_next] : 0;
+      const size_t b0_next = (size_t)b_next * 32;
+      const uint8_t* bi_next = (b_next < nb_i) ? (blk_idx + b0_next) : nullptr;
       for (int sub = 0; sub < 4; ++sub) {
         __m256 blk_lo0 = _mm256_setzero_ps();
         __m256 blk_lo1 = _mm256_setzero_ps();
@@ -838,8 +1198,15 @@ class Mxfp4Crelu2Format final : public MoeFormat {
         __m256 blk_hi1 = _mm256_setzero_ps();
         const size_t sub_off = tile_off + (size_t)sub * 16;
         for (int k = 0; k < cnt; ++k) {
-          if (sub == 0 && k + 4 < cnt) {
-            _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+          if (sub == 0) {
+            if (k + 4 < cnt) {
+              _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0 + (size_t)bi[k + 4]) * Hh + tile_off), _MM_HINT_T0);
+            } else if (bi_next) {
+              const int nk = k + 4 - cnt;
+              if (nk < cnt_next) {
+                _mm_prefetch(reinterpret_cast<const char*>(dp_e + (b0_next + (size_t)bi_next[nk]) * Hh + tile_off), _MM_HINT_T0);
+              }
+            }
           }
           const uint8_t* col = dp_e + (b0 + (size_t)bi[k]) * Hh + sub_off;
           const __m256 vv = _mm256_set1_ps(bv[k]);
@@ -987,6 +1354,9 @@ class Mxfp4Crelu2Format final : public MoeFormat {
 
  private:
   dsdot_fn dot_;
+#ifdef CPU_MOE_HAS_AVX512BF16
+  bool use_avx512_bf16_ = false;
+#endif
   bool use_avx512_ = false;
   bool use_avx2_ = false;
   bool down_col_major_ = false;

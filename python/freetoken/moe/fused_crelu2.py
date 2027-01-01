@@ -13,6 +13,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice as tl_libdevice
 
 from freetoken.kernel.triton.dsv4.fused_moe import (
     _e2m1_to_f32_reg,
@@ -167,6 +168,7 @@ def _decode_crelu2_down_col_kernel(
     TOP_K: tl.constexpr,
     TILES_PER_CTA: tl.constexpr,  # number of 32-output tiles per CTA (4 -> 128 outputs = 64 coalesced bytes)
     compute_type: tl.constexpr,
+    SPARSE_SKIP: tl.constexpr = False,
 ):
     route_id = tl.program_id(0)
     cta_h = tl.program_id(1)
@@ -192,25 +194,42 @@ def _decode_crelu2_down_col_kernel(
     a_base = a_ptr + route_id * stride_am
     packed_slot = packed_ptr + slot * stride_pe
     scale_slot = scale_ptr + slot * stride_se
-    offs_32 = tl.arange(0, 32)
     byte_cols = cta_h * B_BYTES + offs_b
+    p_col_base = packed_slot + byte_cols * stride_phb
 
     acc_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
     acc_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
     nb = I // 32
-    for b in range(0, nb):
-        a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
-        p_ptrs = packed_slot + (b * 32 + offs_32[:, None]) * stride_pi + byte_cols[None, :] * stride_phb
-        bytes_ = tl.load(p_ptrs).to(tl.int32)
-        w_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
-        w_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
-        blk_lo = tl.sum(w_lo * a_blk[:, None], axis=0)
-        blk_hi = tl.sum(w_hi * a_blk[:, None], axis=0)
-        sc_base = scale_slot + b * stride_sb
-        sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
-        sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
-        acc_lo += blk_lo * sc_lo
-        acc_hi += blk_hi * sc_hi
+    if SPARSE_SKIP:
+        for b in range(0, nb):
+            blk_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+            blk_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+            any_nz = 0
+            for k_in in range(32):
+                a_i = tl.load(a_base + (b * 32 + k_in) * stride_ak).to(tl.float32)
+                if a_i != 0.0:
+                    any_nz = 1
+                    bytes_ = tl.load(p_col_base + (b * 32 + k_in) * stride_pi, eviction_policy="evict_first").to(tl.int32)
+                    blk_lo += _e2m1_to_f32_reg(bytes_ & 0xF) * a_i
+                    blk_hi += _e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_i
+            if any_nz != 0:
+                sc_base = scale_slot + b * stride_sb
+                sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh, eviction_policy="evict_first").to(tl.int32))
+                sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh, eviction_policy="evict_first").to(tl.int32))
+                acc_lo += blk_lo * sc_lo
+                acc_hi += blk_hi * sc_hi
+    else:
+        offs_32 = tl.arange(0, 32)
+        for b in range(0, nb):
+            a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
+            bytes_ = tl.load(p_col_base[None, :] + (b * 32 + offs_32[:, None]) * stride_pi).to(tl.int32)
+            blk_lo = tl.sum(_e2m1_to_f32_reg(bytes_ & 0xF) * a_blk[:, None], axis=0)
+            blk_hi = tl.sum(_e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_blk[:, None], axis=0)
+            sc_base = scale_slot + b * stride_sb
+            sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
+            sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
+            acc_lo += blk_lo * sc_lo
+            acc_hi += blk_hi * sc_hi
 
     weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
     acc_lo = acc_lo * weight
@@ -231,6 +250,373 @@ def _decode_crelu2_down_col_splitk_kernel(
     H,
     I,
     stride_am, stride_ak,
+    stride_pe, stride_pi, stride_phb,
+    stride_se, stride_sb, stride_sh,
+    stride_pm, stride_pk, stride_ph,
+    stride_tw_m, stride_tw_k,
+    stride_tid_m, stride_tid_k,
+    TOP_K: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    SPARSE_SKIP: tl.constexpr = False,
+):
+    route_id = tl.program_id(0)
+    cta_h = tl.program_id(1)
+    sk = tl.program_id(2)
+    token_id = route_id // TOP_K
+    route_k = route_id - token_id * TOP_K
+
+    B_BYTES: tl.constexpr = TILES_PER_CTA * 16
+    offs_b = tl.arange(0, B_BYTES)
+    tile_id = offs_b // 16
+    lane_16 = offs_b - tile_id * 16
+    h_base = cta_h * (TILES_PER_CTA * 32)
+    h_lo = h_base + tile_id * 32 + lane_16
+    h_hi = h_base + tile_id * 32 + 16 + lane_16
+
+    slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    p_out = partial_ptr + route_id * stride_pm + sk * stride_pk
+    if slot < 0:
+        z = tl.zeros((B_BYTES,), dtype=tl.float32)
+        tl.store(p_out + h_lo * stride_ph, z, mask=route_id < total_routes)
+        tl.store(p_out + h_hi * stride_ph, z, mask=route_id < total_routes)
+        return
+
+    nb = I // 32
+    b_per_sk = tl.cdiv(nb, SPLIT_K)
+    b_start = tl.minimum(nb, sk * b_per_sk)
+    b_end = tl.minimum(nb, b_start + b_per_sk)
+
+    a_base = a_ptr + route_id * stride_am
+    packed_slot = packed_ptr + slot * stride_pe
+    scale_slot = scale_ptr + slot * stride_se
+    byte_cols = cta_h * B_BYTES + offs_b
+    p_col_base = packed_slot + byte_cols * stride_phb
+
+    acc_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+    acc_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+    if SPARSE_SKIP:
+        for b in range(b_start, b_end):
+            blk_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+            blk_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+            any_nz = 0
+            for k_in in range(32):
+                a_i = tl.load(a_base + (b * 32 + k_in) * stride_ak).to(tl.float32)
+                if a_i != 0.0:
+                    any_nz = 1
+                    bytes_ = tl.load(p_col_base + (b * 32 + k_in) * stride_pi, eviction_policy="evict_first").to(tl.int32)
+                    blk_lo += _e2m1_to_f32_reg(bytes_ & 0xF) * a_i
+                    blk_hi += _e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_i
+            if any_nz != 0:
+                sc_base = scale_slot + b * stride_sb
+                sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh, eviction_policy="evict_first").to(tl.int32))
+                sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh, eviction_policy="evict_first").to(tl.int32))
+                acc_lo += blk_lo * sc_lo
+                acc_hi += blk_hi * sc_hi
+    else:
+        offs_32 = tl.arange(0, 32)
+        for b in range(b_start, b_end):
+            a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
+            bytes_ = tl.load(p_col_base[None, :] + (b * 32 + offs_32[:, None]) * stride_pi).to(tl.int32)
+            blk_lo = tl.sum(_e2m1_to_f32_reg(bytes_ & 0xF) * a_blk[:, None], axis=0)
+            blk_hi = tl.sum(_e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_blk[:, None], axis=0)
+            sc_base = scale_slot + b * stride_sb
+            sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
+            sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
+            acc_lo += blk_lo * sc_lo
+            acc_hi += blk_hi * sc_hi
+
+    weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
+    tl.store(p_out + h_lo * stride_ph, acc_lo * weight, mask=route_id < total_routes)
+    tl.store(p_out + h_hi * stride_ph, acc_hi * weight, mask=route_id < total_routes)
+
+
+@triton.jit
+def _reduce_down_col_splitk_kernel(
+    partial_ptr,  # [total_routes, SPLIT_K, H] fp32
+    out_ptr,      # [total_routes, H] compute_type
+    H,
+    stride_pm, stride_pk, stride_ph,
+    stride_om, stride_oh,
+    SPLIT_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    compute_type: tl.constexpr,
+):
+    route_id = tl.program_id(0)
+    cta_h = tl.program_id(1)
+    h_offs = cta_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = h_offs < H
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    base = partial_ptr + route_id * stride_pm + h_offs * stride_ph
+    for sk in tl.static_range(0, SPLIT_K):
+        acc += tl.load(base + sk * stride_pk, mask=mask, other=0.0)
+    tl.store(out_ptr + route_id * stride_om + h_offs * stride_oh, acc.to(compute_type), mask=mask)
+
+
+@triton.jit
+def _decode_crelu2_gate_up_shared_kernel(
+    a_ptr,             # [M, K] compute_type (1 <= M <= 4)
+    packed_ptr,        # [S, N, K // 2] uint8
+    scale_ptr,         # [S, N, K // 32] uint8
+    out_ptr,           # [M * TOP_K, N] compute_type (post-crelu2)
+    nz_mask_ptr,       # [M * TOP_K, N // 32] int32 bitmask (bit j = lane j != 0)
+    topk_ids_ptr,      # [M * TOP_K] int32 contiguous -> cache slot (-1 = inactive)
+    total_routes,
+    N,
+    K,
+    limit,
+    stride_am, stride_ak,
+    stride_pe, stride_pn, stride_pkb,
+    stride_se, stride_sn, stride_sblk,
+    stride_or, stride_on,
+    stride_nm_r, stride_nm_b,
+    BLOCK_SIZE_N: tl.constexpr,   # 32 -> matches 32-bit nz_mask word
+    BLOCK_SIZE_KB: tl.constexpr,  # 128 / 64 / 32 / 16 bytes
+    TOP_K: tl.constexpr,
+    MAX_R: tl.constexpr,          # next pow2 of total_routes
+    M_TOKENS: tl.constexpr,       # 1..4
+    compute_type: tl.constexpr,
+):
+    route_id = tl.program_id(0)
+    n_block_id = tl.program_id(1)
+    offs_n = n_block_id * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    n_mask = offs_n < N
+
+    slot = tl.load(topk_ids_ptr + route_id).to(tl.int32)
+    if slot < 0:
+        tl.store(
+            out_ptr + route_id * stride_or + offs_n * stride_on,
+            tl.zeros((BLOCK_SIZE_N,), dtype=compute_type),
+            mask=(route_id < total_routes) & n_mask,
+        )
+        tl.store(nz_mask_ptr + route_id * stride_nm_r + n_block_id * stride_nm_b, tl.full((), 0, tl.int32))
+        return
+
+    # Deduplicate colliding tokens (1 <= M_TOKENS <= 4) so each unique slot loads W_gate_up[slot] ONCE.
+    # Duplicate slots within the same token (synthetic edge case) run independently without merging.
+    my_tok = route_id // TOP_K
+    r_offs = tl.arange(0, MAX_R)
+    r_valid = r_offs < total_routes
+    all_slots = tl.load(topk_ids_ptr + r_offs, mask=r_valid, other=-2)
+    same = r_valid & (all_slots == slot)
+    tok_of_r = r_offs // TOP_K
+    dup_in_my_tok = tl.sum((same & (tok_of_r == my_tok) & (r_offs < route_id)).to(tl.int32), axis=0) > 0
+    if not dup_in_my_tok:
+        has_earlier_tok = tl.sum((same & (tok_of_r < my_tok)).to(tl.int32), axis=0) > 0
+        if has_earlier_tok:
+            return
+
+    INF_R: tl.constexpr = 0x7FFFFFFF
+    if dup_in_my_tok:
+        h0 = my_tok == 0
+        r0 = route_id
+        h1 = my_tok == 1
+        r1 = route_id
+        h2 = my_tok == 2
+        r2 = route_id
+        h3 = my_tok == 3
+        r3 = route_id
+    else:
+        m0 = same & (tok_of_r == 0)
+        h0 = tl.sum(m0.to(tl.int32), axis=0) > 0
+        r0 = tl.min(tl.where(m0, r_offs, INF_R), axis=0)
+
+        h1 = tl.full((), False, tl.int1)
+        r1 = tl.full((), 0, tl.int32)
+        if M_TOKENS > 1:
+            m1 = same & (tok_of_r == 1)
+            h1 = tl.sum(m1.to(tl.int32), axis=0) > 0
+            r1 = tl.min(tl.where(m1, r_offs, INF_R), axis=0)
+
+        h2 = tl.full((), False, tl.int1)
+        r2 = tl.full((), 0, tl.int32)
+        if M_TOKENS > 2:
+            m2 = same & (tok_of_r == 2)
+            h2 = tl.sum(m2.to(tl.int32), axis=0) > 0
+            r2 = tl.min(tl.where(m2, r_offs, INF_R), axis=0)
+
+        h3 = tl.full((), False, tl.int1)
+        r3 = tl.full((), 0, tl.int32)
+        if M_TOKENS > 3:
+            m3 = same & (tok_of_r == 3)
+            h3 = tl.sum(m3.to(tl.int32), axis=0) > 0
+            r3 = tl.min(tl.where(m3, r_offs, INF_R), axis=0)
+
+    NB: tl.constexpr = BLOCK_SIZE_KB // 16
+    offs_kb = tl.arange(0, BLOCK_SIZE_KB)
+    offs_nb = tl.arange(0, NB)
+    K_BYTES = K // 2
+
+    acc0 = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
+    acc3 = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
+
+    slot64 = slot.to(tl.int64)
+    packed_slot = packed_ptr + slot64 * stride_pe
+    scale_slot = scale_ptr + slot64 * stride_se
+
+    for kb_start in range(0, K_BYTES // BLOCK_SIZE_KB):
+        byte_idx = kb_start * BLOCK_SIZE_KB + offs_kb
+        p_ptrs = packed_slot + offs_n[:, None] * stride_pn + byte_idx[None, :] * stride_pkb
+        bytes_ = tl.load(p_ptrs, mask=n_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
+        b_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
+
+        sblk = kb_start * NB + offs_nb
+        codes = tl.load(
+            scale_slot + offs_n[:, None] * stride_sn + sblk[None, :] * stride_sblk,
+            mask=n_mask[:, None], other=0, eviction_policy="evict_first",
+        ).to(tl.int32)
+        sc = _e8m0_to_f32_reg(codes)
+
+        if h0:
+            a_lo = tl.load(a_ptr + (2 * byte_idx) * stride_ak).to(tl.float32)
+            a_hi = tl.load(a_ptr + (2 * byte_idx + 1) * stride_ak).to(tl.float32)
+            prod = b_lo * a_lo[None, :] + b_hi * a_hi[None, :]
+            acc0 += tl.sum(tl.sum(tl.reshape(prod, (BLOCK_SIZE_N, NB, 16)), axis=2) * sc, axis=1)
+        if M_TOKENS > 1:
+            if h1:
+                a_lo = tl.load(a_ptr + stride_am + (2 * byte_idx) * stride_ak).to(tl.float32)
+                a_hi = tl.load(a_ptr + stride_am + (2 * byte_idx + 1) * stride_ak).to(tl.float32)
+                prod = b_lo * a_lo[None, :] + b_hi * a_hi[None, :]
+                acc1 += tl.sum(tl.sum(tl.reshape(prod, (BLOCK_SIZE_N, NB, 16)), axis=2) * sc, axis=1)
+        if M_TOKENS > 2:
+            if h2:
+                a_lo = tl.load(a_ptr + 2 * stride_am + (2 * byte_idx) * stride_ak).to(tl.float32)
+                a_hi = tl.load(a_ptr + 2 * stride_am + (2 * byte_idx + 1) * stride_ak).to(tl.float32)
+                prod = b_lo * a_lo[None, :] + b_hi * a_hi[None, :]
+                acc2 += tl.sum(tl.sum(tl.reshape(prod, (BLOCK_SIZE_N, NB, 16)), axis=2) * sc, axis=1)
+        if M_TOKENS > 3:
+            if h3:
+                a_lo = tl.load(a_ptr + 3 * stride_am + (2 * byte_idx) * stride_ak).to(tl.float32)
+                a_hi = tl.load(a_ptr + 3 * stride_am + (2 * byte_idx + 1) * stride_ak).to(tl.float32)
+                prod = b_lo * a_lo[None, :] + b_hi * a_hi[None, :]
+                acc3 += tl.sum(tl.sum(tl.reshape(prod, (BLOCK_SIZE_N, NB, 16)), axis=2) * sc, axis=1)
+
+    bit_shift = tl.full((BLOCK_SIZE_N,), 1, tl.int32) << tl.arange(0, BLOCK_SIZE_N)
+    if h0:
+        # Match gate_up_out.clamp_(0.0, limit).square_() rounding in compute_type
+        v = tl.minimum(tl.maximum(acc0.to(compute_type).to(tl.float32), 0.0), limit).to(compute_type).to(tl.float32)
+        act = (v * v).to(compute_type)
+        tl.store(out_ptr + r0 * stride_or + offs_n * stride_on, act, mask=n_mask)
+        mw = tl.sum(tl.where((act.to(tl.float32) != 0.0) & n_mask, bit_shift, 0), axis=0)
+        tl.store(nz_mask_ptr + r0 * stride_nm_r + n_block_id * stride_nm_b, mw)
+    if M_TOKENS > 1:
+        if h1:
+            v = tl.minimum(tl.maximum(acc1.to(compute_type).to(tl.float32), 0.0), limit).to(compute_type).to(tl.float32)
+            act = (v * v).to(compute_type)
+            tl.store(out_ptr + r1 * stride_or + offs_n * stride_on, act, mask=n_mask)
+            mw = tl.sum(tl.where((act.to(tl.float32) != 0.0) & n_mask, bit_shift, 0), axis=0)
+            tl.store(nz_mask_ptr + r1 * stride_nm_r + n_block_id * stride_nm_b, mw)
+    if M_TOKENS > 2:
+        if h2:
+            v = tl.minimum(tl.maximum(acc2.to(compute_type).to(tl.float32), 0.0), limit).to(compute_type).to(tl.float32)
+            act = (v * v).to(compute_type)
+            tl.store(out_ptr + r2 * stride_or + offs_n * stride_on, act, mask=n_mask)
+            mw = tl.sum(tl.where((act.to(tl.float32) != 0.0) & n_mask, bit_shift, 0), axis=0)
+            tl.store(nz_mask_ptr + r2 * stride_nm_r + n_block_id * stride_nm_b, mw)
+    if M_TOKENS > 3:
+        if h3:
+            v = tl.minimum(tl.maximum(acc3.to(compute_type).to(tl.float32), 0.0), limit).to(compute_type).to(tl.float32)
+            act = (v * v).to(compute_type)
+            tl.store(out_ptr + r3 * stride_or + offs_n * stride_on, act, mask=n_mask)
+            mw = tl.sum(tl.where((act.to(tl.float32) != 0.0) & n_mask, bit_shift, 0), axis=0)
+            tl.store(nz_mask_ptr + r3 * stride_nm_r + n_block_id * stride_nm_b, mw)
+
+
+@triton.jit
+def _decode_crelu2_down_col_ffs_kernel(
+    a_ptr,             # [M * TOP_K, I] activated route inputs
+    nz_mask_ptr,       # [M * TOP_K, I // 32] int32 bitmask
+    packed_ptr,        # [S, I, H // 2] uint8
+    scale_ptr,         # [S, I // 32, H] uint8
+    c_ptr,             # [M, TOP_K, H] output
+    topk_weights_ptr,  # [M, TOP_K] fp32
+    topk_ids_ptr,      # [M, TOP_K] int32 -> cache slot (-1 = inactive)
+    total_routes,
+    H,
+    I,
+    stride_am, stride_ak,
+    stride_nm_r, stride_nm_b,
+    stride_pe, stride_pi, stride_phb,
+    stride_se, stride_sb, stride_sh,
+    stride_cm, stride_ck, stride_ch,
+    stride_tw_m, stride_tw_k,
+    stride_tid_m, stride_tid_k,
+    TOP_K: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
+    compute_type: tl.constexpr,
+):
+    route_id = tl.program_id(0)
+    cta_h = tl.program_id(1)
+    token_id = route_id // TOP_K
+    route_k = route_id - token_id * TOP_K
+
+    B_BYTES: tl.constexpr = TILES_PER_CTA * 16
+    offs_b = tl.arange(0, B_BYTES)
+    tile_id = offs_b // 16
+    lane_16 = offs_b - tile_id * 16
+    h_base = cta_h * (TILES_PER_CTA * 32)
+    h_lo = h_base + tile_id * 32 + lane_16
+    h_hi = h_base + tile_id * 32 + 16 + lane_16
+
+    slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    c_base = c_ptr + token_id * stride_cm + route_k * stride_ck
+    if slot < 0:
+        z = tl.zeros((B_BYTES,), dtype=compute_type)
+        tl.store(c_base + h_lo * stride_ch, z, mask=route_id < total_routes)
+        tl.store(c_base + h_hi * stride_ch, z, mask=route_id < total_routes)
+        return
+
+    a_base = a_ptr + route_id * stride_am
+    nm_base = nz_mask_ptr + route_id * stride_nm_r
+    packed_slot = packed_ptr + slot * stride_pe
+    scale_slot = scale_ptr + slot * stride_se
+    byte_cols = cta_h * B_BYTES + offs_b
+    p_col_base = packed_slot + byte_cols * stride_phb
+
+    acc_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+    acc_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+    nb = I // 32
+    for b in range(0, nb):
+        m = tl.load(nm_base + b * stride_nm_b)
+        if m != 0:
+            blk_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+            blk_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+            while m != 0:
+                k_in = tl_libdevice.ffs(m) - 1
+                m = m & (m - 1)
+                idx_i = b * 32 + k_in
+                a_i = tl.load(a_base + idx_i * stride_ak).to(tl.float32)
+                bytes_ = tl.load(p_col_base + idx_i * stride_pi, eviction_policy="evict_first").to(tl.int32)
+                blk_lo += _e2m1_to_f32_reg(bytes_ & 0xF) * a_i
+                blk_hi += _e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_i
+            sc_base = scale_slot + b * stride_sb
+            sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh, eviction_policy="evict_first").to(tl.int32))
+            sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh, eviction_policy="evict_first").to(tl.int32))
+            acc_lo += blk_lo * sc_lo
+            acc_hi += blk_hi * sc_hi
+
+    weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
+    tl.store(c_base + h_lo * stride_ch, (acc_lo * weight).to(compute_type), mask=route_id < total_routes)
+    tl.store(c_base + h_hi * stride_ch, (acc_hi * weight).to(compute_type), mask=route_id < total_routes)
+
+
+@triton.jit
+def _decode_crelu2_down_col_splitk_ffs_kernel(
+    a_ptr,             # [M * TOP_K, I] activated route inputs
+    nz_mask_ptr,       # [M * TOP_K, I // 32] int32 bitmask
+    packed_ptr,        # [S, I, H // 2] uint8
+    scale_ptr,         # [S, I // 32, H] uint8
+    partial_ptr,       # [M * TOP_K, SPLIT_K, H] fp32 partial sums
+    topk_weights_ptr,  # [M, TOP_K] fp32
+    topk_ids_ptr,      # [M, TOP_K] int32 -> cache slot (-1 = inactive)
+    total_routes,
+    H,
+    I,
+    stride_am, stride_ak,
+    stride_nm_r, stride_nm_b,
     stride_pe, stride_pi, stride_phb,
     stride_se, stride_sb, stride_sh,
     stride_pm, stride_pk, stride_ph,
@@ -268,26 +654,32 @@ def _decode_crelu2_down_col_splitk_kernel(
     b_end = tl.minimum(nb, b_start + b_per_sk)
 
     a_base = a_ptr + route_id * stride_am
+    nm_base = nz_mask_ptr + route_id * stride_nm_r
     packed_slot = packed_ptr + slot * stride_pe
     scale_slot = scale_ptr + slot * stride_se
-    offs_32 = tl.arange(0, 32)
     byte_cols = cta_h * B_BYTES + offs_b
-    p_col_base = packed_slot + byte_cols[None, :] * stride_phb
+    p_col_base = packed_slot + byte_cols * stride_phb
 
     acc_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
     acc_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
     for b in range(b_start, b_end):
-        a_blk = tl.load(a_base + (b * 32 + offs_32) * stride_ak).to(tl.float32)
-        bytes_ = tl.load(p_col_base + (b * 32 + offs_32[:, None]) * stride_pi).to(tl.int32)
-        w_lo = _e2m1_to_f32_reg(bytes_ & 0xF)
-        w_hi = _e2m1_to_f32_reg((bytes_ >> 4) & 0xF)
-        blk_lo = tl.sum(w_lo * a_blk[:, None], axis=0)
-        blk_hi = tl.sum(w_hi * a_blk[:, None], axis=0)
-        sc_base = scale_slot + b * stride_sb
-        sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh).to(tl.int32))
-        sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh).to(tl.int32))
-        acc_lo += blk_lo * sc_lo
-        acc_hi += blk_hi * sc_hi
+        m = tl.load(nm_base + b * stride_nm_b)
+        if m != 0:
+            blk_lo = tl.zeros((B_BYTES,), dtype=tl.float32)
+            blk_hi = tl.zeros((B_BYTES,), dtype=tl.float32)
+            while m != 0:
+                k_in = tl_libdevice.ffs(m) - 1
+                m = m & (m - 1)
+                idx_i = b * 32 + k_in
+                a_i = tl.load(a_base + idx_i * stride_ak).to(tl.float32)
+                bytes_ = tl.load(p_col_base + idx_i * stride_pi, eviction_policy="evict_first").to(tl.int32)
+                blk_lo += _e2m1_to_f32_reg(bytes_ & 0xF) * a_i
+                blk_hi += _e2m1_to_f32_reg((bytes_ >> 4) & 0xF) * a_i
+            sc_base = scale_slot + b * stride_sb
+            sc_lo = _e8m0_to_f32_reg(tl.load(sc_base + h_lo * stride_sh, eviction_policy="evict_first").to(tl.int32))
+            sc_hi = _e8m0_to_f32_reg(tl.load(sc_base + h_hi * stride_sh, eviction_policy="evict_first").to(tl.int32))
+            acc_lo += blk_lo * sc_lo
+            acc_hi += blk_hi * sc_hi
 
     weight = tl.load(topk_weights_ptr + token_id * stride_tw_m + route_k * stride_tw_k)
     tl.store(p_out + h_lo * stride_ph, acc_lo * weight, mask=route_id < total_routes)
@@ -295,25 +687,122 @@ def _decode_crelu2_down_col_splitk_kernel(
 
 
 @triton.jit
-def _reduce_down_col_splitk_kernel(
-    partial_ptr,  # [total_routes, SPLIT_K, H] fp32
-    out_ptr,      # [total_routes, H] compute_type
+def _reduce_down_col_splitk_sum_kernel(
+    partial_ptr,  # [T * TOP_K, SPLIT_K, H] fp32
+    out_ptr,      # [T, H] compute_type
     H,
     stride_pm, stride_pk, stride_ph,
     stride_om, stride_oh,
+    TOP_K: tl.constexpr,
     SPLIT_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
     compute_type: tl.constexpr,
 ):
-    route_id = tl.program_id(0)
+    """Fused split-K + TOP_K route-sum epilogue for single-pass routed_experts_crelu2."""
+    tok = tl.program_id(0)
     cta_h = tl.program_id(1)
     h_offs = cta_h * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = h_offs < H
-    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    base = partial_ptr + route_id * stride_pm + h_offs * stride_ph
-    for sk in tl.static_range(0, SPLIT_K):
-        acc += tl.load(base + sk * stride_pk, mask=mask, other=0.0)
-    tl.store(out_ptr + route_id * stride_om + h_offs * stride_oh, acc.to(compute_type), mask=mask)
+    tok_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for k in tl.static_range(0, TOP_K):
+        route_id = tok * TOP_K + k
+        base = partial_ptr + route_id * stride_pm + h_offs * stride_ph
+        r_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for sk in tl.static_range(0, SPLIT_K):
+            r_acc += tl.load(base + sk * stride_pk, mask=mask, other=0.0)
+        # Preserve exact per-route compute_type rounding before sum(dim=1)
+        tok_sum += r_acc.to(compute_type).to(tl.float32)
+    tl.store(out_ptr + tok * stride_om + h_offs * stride_oh, tok_sum.to(compute_type), mask=mask)
+
+
+def _crelu2_fused_decode_down_col(
+    x: torch.Tensor,              # [T, H] compute dtype (1 <= T <= 4)
+    topk_ids: torch.Tensor,       # [T, top_k] int32 -> cache slot (-1 = inactive)
+    topk_weights: torch.Tensor,   # [T, top_k] fp32
+    gate_up: torch.Tensor,        # [S, I, H // 2] uint8
+    gate_up_scale: torch.Tensor,  # [S, I, H // 32] e8m0
+    down_col: torch.Tensor,       # [S, I, H // 2] uint8
+    down_scale_col: torch.Tensor, # [S, I // 32, H] e8m0
+    limit: float,
+) -> torch.Tensor:
+    """3-kernel fused crelu2 decode (shared colliding gate_up+crelu2+nz_mask -> ffs down_col -> fused sum)."""
+    T, top_k = topk_ids.shape
+    I = int(gate_up.shape[1])
+    H = int(x.shape[1])
+    total_routes = T * top_k
+    k_bytes = H // 2
+    bkb = 128 if (k_bytes % 128 == 0) else (64 if (k_bytes % 64 == 0) else (32 if (k_bytes % 32 == 0) else 16))
+    ids_flat = topk_ids.reshape(-1).contiguous()
+    act_flat = torch.empty((total_routes, I), dtype=x.dtype, device=x.device)
+    nz_mask = torch.empty((total_routes, I // 32), dtype=torch.int32, device=x.device)
+    gu_s_u8 = gate_up_scale.view(torch.uint8)
+    ctype = _compute_type(x.dtype)
+    _decode_crelu2_gate_up_shared_kernel[(total_routes, I // 32)](
+        x, gate_up, gu_s_u8, act_flat, nz_mask, ids_flat,
+        total_routes, I, H, float(limit),
+        x.stride(0), x.stride(1),
+        gate_up.stride(0), gate_up.stride(1), gate_up.stride(2),
+        gu_s_u8.stride(0), gu_s_u8.stride(1), gu_s_u8.stride(2),
+        act_flat.stride(0), act_flat.stride(1),
+        nz_mask.stride(0), nz_mask.stride(1),
+        BLOCK_SIZE_N=32,
+        BLOCK_SIZE_KB=bkb,
+        TOP_K=top_k,
+        MAX_R=max(2, triton.next_power_of_2(total_routes)),
+        M_TOKENS=T,
+        compute_type=ctype,
+        num_warps=4,
+    )
+    dn_s_u8 = down_scale_col.view(torch.uint8)
+    tiles_per_cta = 4 if (H % 128 == 0) else (2 if (H % 64 == 0) else 1)
+    nb = I // 32
+    split_k = 8 if (total_routes <= 128 and nb >= 16) else (4 if (total_routes <= 128 and nb >= 8) else 1)
+    if split_k > 1:
+        partial = torch.empty((total_routes, split_k, H), dtype=torch.float32, device=x.device)
+        _decode_crelu2_down_col_splitk_ffs_kernel[(total_routes, H // (tiles_per_cta * 32), split_k)](
+            act_flat, nz_mask, down_col, dn_s_u8, partial, topk_weights, topk_ids,
+            total_routes, H, I,
+            act_flat.stride(0), act_flat.stride(1),
+            nz_mask.stride(0), nz_mask.stride(1),
+            down_col.stride(0), down_col.stride(1), down_col.stride(2),
+            dn_s_u8.stride(0), dn_s_u8.stride(1), dn_s_u8.stride(2),
+            partial.stride(0), partial.stride(1), partial.stride(2),
+            topk_weights.stride(0), topk_weights.stride(1),
+            topk_ids.stride(0), topk_ids.stride(1),
+            TOP_K=top_k,
+            TILES_PER_CTA=tiles_per_cta,
+            SPLIT_K=split_k,
+            num_warps=2 if tiles_per_cta == 4 else 4,
+        )
+        out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+        _reduce_down_col_splitk_sum_kernel[(T, triton.cdiv(H, 128))](
+            partial, out, H,
+            partial.stride(0), partial.stride(1), partial.stride(2),
+            out.stride(0), out.stride(1),
+            TOP_K=top_k,
+            SPLIT_K=split_k,
+            BLOCK_H=128,
+            compute_type=ctype,
+            num_warps=4,
+        )
+        return out
+    routes_out = torch.empty((T, top_k, H), dtype=x.dtype, device=x.device)
+    _decode_crelu2_down_col_ffs_kernel[(total_routes, H // (tiles_per_cta * 32))](
+        act_flat, nz_mask, down_col, dn_s_u8, routes_out, topk_weights, topk_ids,
+        total_routes, H, I,
+        act_flat.stride(0), act_flat.stride(1),
+        nz_mask.stride(0), nz_mask.stride(1),
+        down_col.stride(0), down_col.stride(1), down_col.stride(2),
+        dn_s_u8.stride(0), dn_s_u8.stride(1), dn_s_u8.stride(2),
+        routes_out.stride(0), routes_out.stride(1), routes_out.stride(2),
+        topk_weights.stride(0), topk_weights.stride(1),
+        topk_ids.stride(0), topk_ids.stride(1),
+        TOP_K=top_k,
+        TILES_PER_CTA=tiles_per_cta,
+        compute_type=ctype,
+        num_warps=2 if tiles_per_cta == 4 else 4,
+    )
+    return routes_out.sum(dim=1).to(x.dtype)
 
 
 def _grouped_decode_down_col(
@@ -336,6 +825,7 @@ def _grouped_decode_down_col(
     # (for NemoChonk H=768, I=4096: grid=(40, 6)=240 CTAs at T=4 and (10, 6)=60 CTAs at T=1).
     # Splitting K=8 raises occupancy to 1,920 / 480 CTAs (~960 KiB fp32 partials at 40 routes,
     # 1.63x-2.26x faster on RTX 4080 microbenches) while larger prefill GEMV fallbacks stay single-pass.
+    sparse_skip = os.environ.get("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "0").strip().lower() in ("1", "true", "yes", "on")
     split_k = 8 if (total_routes <= 128 and nb >= 16) else (4 if (total_routes <= 128 and nb >= 8) else 1)
     if split_k > 1:
         partial = torch.empty((total_routes, split_k, H), dtype=torch.float32, device=a.device)
@@ -352,6 +842,7 @@ def _grouped_decode_down_col(
             TOP_K=top_k,
             TILES_PER_CTA=tiles_per_cta,
             SPLIT_K=split_k,
+            SPARSE_SKIP=sparse_skip,
             num_warps=2 if tiles_per_cta == 4 else 4,
         )
         out_flat = out.view(total_routes, H)
@@ -379,6 +870,7 @@ def _grouped_decode_down_col(
         TOP_K=top_k,
         TILES_PER_CTA=tiles_per_cta,
         compute_type=_compute_type(a.dtype),
+        SPARSE_SKIP=sparse_skip,
         num_warps=2 if tiles_per_cta == 4 else 4,
     )
     return out
@@ -494,6 +986,19 @@ def routed_experts_crelu2(
                 )
 
     T = x.shape[0]
+    if (
+        not is_prefill
+        and 1 <= T <= 4
+        and x.is_cuda
+        and os.environ.get("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "0").strip().lower() in ("1", "true", "yes", "on")
+        and _is_down_col_major(down, down_scale, gate_up, int(x.shape[1]))
+        and int(gate_up.shape[1]) % 32 == 0
+        and int(x.shape[1]) % 32 == 0
+        and (int(x.shape[1]) // 2) % 16 == 0
+    ):
+        return _crelu2_fused_decode_down_col(
+            x, topk_ids, topk_weights, gate_up, gate_up_scale, down, down_scale, limit,
+        )
     # Sub-chunk large prefills so [chunk, top_k, I] stays <= ~42 MiB on 16 GB WDDM GPUs
     # (avoids spiking past 16 GiB into Windows shared-RAM paging on 1.5k-8k extends).
     if T > 512:

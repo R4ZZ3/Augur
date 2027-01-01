@@ -163,8 +163,9 @@ inline bool cpu_feature_supported(const char* feat) {
   if (!std::strcmp(feat, "avx2")) return ymm_ok && ((leaf7[1] & (1 << 5)) != 0);
   if (!std::strcmp(feat, "fma")) return ymm_ok && has_fma;
   if (!std::strcmp(feat, "avx512f")) return zmm_ok && ((leaf7[1] & (1 << 16)) != 0);
+  if (!std::strcmp(feat, "avx512bw")) return zmm_ok && ((leaf7[1] & (1 << 30)) != 0);
   if (!std::strcmp(feat, "avx512vnni")) return zmm_ok && ((leaf7[2] & (1 << 11)) != 0);
-  if (!std::strcmp(feat, "avx512bf16")) return zmm_ok && ((leaf7_1[0] & (1 << 5)) != 0);
+  if (!std::strcmp(feat, "avx512bf16")) return zmm_ok && ((leaf7[1] & (1 << 30)) != 0) && ((leaf7_1[0] & (1 << 5)) != 0);
   if (!std::strcmp(feat, "avxvnni")) return ymm_ok && ((leaf7_1[0] & (1 << 4)) != 0);
   return false;
 }
@@ -187,7 +188,8 @@ inline IsaTier pick_isa() {
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) best = ISA_AVX2;
   if (best >= ISA_AVX2 && __builtin_cpu_supports("avx512f")) best = ISA_AVX512;
 #ifdef CPU_MOE_HAS_AVX512BF16
-  if (best >= ISA_AVX512 && __builtin_cpu_supports("avx512bf16")) best = ISA_AVX512BF16;
+  if (best >= ISA_AVX512 && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512bf16"))
+    best = ISA_AVX512BF16;
 #endif
 #endif
   if (const char* f = getenv("FREETOKEN_CPU_MOE_ISA")) {

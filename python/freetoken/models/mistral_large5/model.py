@@ -46,6 +46,9 @@ _ML5_DENSE = os.environ.get("ML5_DENSE", "") == "1"
 # Opt-in short-prefill indexer skip (same causal key set, chronological order vs score order).
 # Decode/verify always uses forward_keys_only() because q_idx/w_idx are discarded there.
 _ML5_SDSA_SKIP_Q = os.environ.get("FREETOKEN_ML5_SDSA_SKIP_Q", "0") == "1"
+_ML5_FUSED_GDP_PREP = os.environ.get("FREETOKEN_ML5_FUSED_GDP_PREP", "0") == "1"
+_ML5_FUSED_ROUTER = os.environ.get("FREETOKEN_ML5_FUSED_ROUTER", "0") == "1"
+_ML5_FUSED_CRELU2_ACT = os.environ.get("FREETOKEN_ML5_FUSED_CRELU2_ACT", "0") == "1"
 
 
 class ParamBag(BaseOP):
@@ -89,7 +92,12 @@ def _crelu2(x: torch.Tensor, body: _FFNBody, clamp: float) -> torch.Tensor:
         return out
     h = torch.matmul(x, body.w1.weight.t())
     if total <= 512:
-        h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
+        if _ML5_FUSED_CRELU2_ACT and h.is_cuda:
+            from freetoken.kernel.triton.ml5_router_gdp import ml5_crelu2_act
+
+            h = ml5_crelu2_act(h, clamp)
+        else:
+            h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
         return torch.matmul(h, body.w2.weight.t())
     # Keep original W1/W2 GEMM M-dimension identical; tile only the FP32 clamp/square epilogue.
     for s in range(0, total, 512):
@@ -428,11 +436,52 @@ class GatedDeltaProduct(BaseOP):
                 mixed_full, pool.conv_states[li], self._conv_w, fla.cache_indices
             )
 
+        decay_beta = torch.matmul(x, self._decay_beta.t())
+        if _ML5_FUSED_GDP_PREP and not batch.is_prefill and mixed.is_cuda:
+            from freetoken.kernel.triton.ml5_router_gdp import ml5_gdp_prep
+
+            bs = fla.cu_seqlens.numel() - 1 if verify else 1
+            if verify:
+                stash_k, stash_v, stash_g, stash_beta = fla.verify_scratch.input_stash(li)
+                q_e, k_e, v_e, g_e, b_e = ml5_gdp_prep(
+                    mixed, decay_beta, self._a_log, self._dt_bias,
+                    hk=hk, hv=hv, nh=nh, dk=dk, dv=dv,
+                    stash_k=stash_k, stash_v=stash_v, stash_g=stash_g, stash_beta=stash_beta,
+                    bs=bs,
+                )
+                ssm_idx = fla.cache_indices.view(-1, 1)
+            else:
+                q_e, k_e, v_e, g_e, b_e = ml5_gdp_prep(
+                    mixed, decay_beta, self._a_log, self._dt_bias,
+                    hk=hk, hv=hv, nh=nh, dk=dk, dv=dv,
+                )
+                ssm_idx = fla.cache_indices.view(-1, 1).repeat_interleave(nh, dim=1)
+            core = fused_recurrent_gated_delta_rule(
+                q=q_e.reshape(1, total * nh, hk, dk),
+                k=k_e.reshape(1, total * nh, hk, dk),
+                v=v_e.reshape(1, total * nh, hv, dv),
+                g=g_e.reshape(1, total * nh, hv),
+                beta=b_e.reshape(1, total * nh, hv),
+                scale=dk**-0.5,
+                initial_state=pool.recurrent_states[li],
+                inplace_final_state=not verify,
+                cu_seqlens=fla.cu_seqlens.to(torch.int64) * nh,
+                ssm_state_indices=ssm_idx,
+                use_qk_l2norm_in_kernel=True,
+                store_final_state=not verify,
+            )[0].reshape(total, nh, hv, dv)[:, -1]
+            core = core.reshape(total, hv * dv)
+            gated = rms_norm_gated(
+                x=core, weight=self.o_norm.weight, bias=None, z=gate,
+                eps=self.eps, group_size=dv, norm_before_gate=False,
+                is_rms_norm=True, activation="silu",
+            )
+            return torch.matmul(gated, self._wo.t())
+
         qf, kf, vf = torch.split(mixed, [self.q_dim, self.k_dim, self.v_dim], dim=-1)
         q = qf.reshape(total, hk, dk)
         k = kf.reshape(total, hk, nh, dk)
         v = vf.reshape(total, hv, nh, dv)
-        decay_beta = torch.matmul(x, self._decay_beta.t())
         a_raw, b_raw = torch.split(decay_beta, [hv, hv * nh], dim=-1)
         g = -self._a_log.exp() * F.softplus(a_raw.float() + self._dt_bias)  # [T, hv]
         beta = b_raw.float().sigmoid().reshape(total, hv, nh)  # [T, hv, nh]
@@ -672,6 +721,68 @@ class SparseMQA(BaseOP):
             state.slabs[leader.block_idx] = slab
         return slab
 
+    def forward_prefill_selected(self, x: torch.Tensor, output_rows: torch.Tensor) -> torch.Tensor:
+        """State-only prefill attention for dense NoPE MQA (e.g. MTP draft).
+
+        Always projects and stores K/V for all ``T`` prompt rows so KV state stays exact,
+        then computes Q, attention, and ``W_o`` strictly on ``output_rows`` (returning an
+        empty ``(0, H)`` tensor immediately on non-final prefill chunks).
+        """
+        ctx = get_global_ctx()
+        batch = ctx.batch
+        kv_cache = ctx.kv_cache
+        q_dim = self.n_heads * self.head_dim
+        kv_dim = self.n_kv * self.head_dim
+        if kv_cache.kv_format.quantized and output_rows.numel() > 0:
+            return self.forward(x).index_select(0, output_rows)
+        kv = torch.matmul(x, self._wqkv[q_dim:].t())
+        k, v = torch.split(kv, [kv_dim, kv_dim], dim=-1)
+        kv_cache.store_kv(k.contiguous(), v.contiguous(), batch.out_loc, self.layer_id)
+        if output_rows.numel() == 0:
+            return x.new_empty((0, self.hidden))
+        row_ids = output_rows.tolist()
+        req_spans: list[tuple[int, int, Any]] = []
+        off = 0
+        for req in batch.reqs:
+            el = int(req.extend_len)
+            req_spans.append((off, off + el, req))
+            off += el
+        resolved: list[tuple[Any, int]] = []
+        for r_idx in row_ids:
+            owner = None
+            r_off = 0
+            for s0, s1, req in req_spans:
+                if s0 <= r_idx < s1:
+                    owner = req
+                    r_off = s0
+                    break
+            if owner is None:
+                raise IndexError(f"output_row {r_idx} out of prefill batch bounds [0, {off})")
+            resolved.append((owner, int(owner.device_len) - int(owner.extend_len) + (r_idx - r_off) + 1))
+        x_sel = x.index_select(0, output_rows)
+        q_sel = torch.matmul(x_sel, self._wqkv[:q_dim].t()).reshape(x_sel.shape[0], self.n_heads, self.head_dim)
+        k_rows, v_rows = kv_cache.kv_rows(self.layer_id)
+        page_table = ctx.page_table
+        out_heads = torch.empty((len(row_ids), self.n_heads, self.head_dim), dtype=x.dtype, device=x.device)
+        scale = 1.0 / (self.head_dim ** 0.5)
+        rep = self.n_heads // self.n_kv
+        for out_i, (owner, hist_len) in enumerate(resolved):
+            slots = page_table[owner.table_idx, :hist_len].long()
+            k_h = k_rows[slots].view(hist_len, self.n_kv, self.head_dim).permute(1, 0, 2).unsqueeze(0)
+            v_h = v_rows[slots].view(hist_len, self.n_kv, self.head_dim).permute(1, 0, 2).unsqueeze(0)
+            q_h = q_sel[out_i : out_i + 1].permute(1, 0, 2).unsqueeze(0)
+            if rep > 1:
+                if self.n_kv == 1:
+                    # Zero-copy strided broadcast for MQA (avoids ~180 MiB repeat_interleave copy on 12k prompts)
+                    k_h = k_h.expand(1, self.n_heads, hist_len, self.head_dim)
+                    v_h = v_h.expand(1, self.n_heads, hist_len, self.head_dim)
+                else:
+                    k_h = k_h.repeat_interleave(rep, dim=1)
+                    v_h = v_h.repeat_interleave(rep, dim=1)
+            o_h = F.scaled_dot_product_attention(q_h, k_h, v_h, is_causal=False, scale=scale)
+            out_heads[out_i] = o_h[0, :, 0, :]
+        return torch.matmul(out_heads.reshape(len(row_ids), -1), self._wo.t())
+
     def forward(self, x: torch.Tensor, state: _SparseState | None = None,
                 leader: SparseMQA | None = None) -> torch.Tensor:
         ctx = get_global_ctx()
@@ -877,6 +988,20 @@ class DecoderLayer(BaseOP):
 
     def _route_shortcut(self, shortcut_in: torch.Tensor):
         args = self.args
+        if (
+            _ML5_FUSED_ROUTER
+            and shortcut_in.is_cuda
+            and 1 <= shortcut_in.shape[0] <= 4
+            and not get_global_ctx().batch.is_prefill
+        ):
+            from freetoken.kernel.triton.ml5_router_gdp import ml5_router_logits, ml5_router_sigmoid_topk
+
+            logits = ml5_router_logits(shortcut_in, self.gate.weight)
+            weights, ids = ml5_router_sigmoid_topk(
+                logits, self.router_biases, args.num_experts_per_tok, args.routed_scale
+            )
+            down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
+            return logits, down, weights, ids
         logits = torch.matmul(shortcut_in.float(), self.gate.weight.t().float())
         probs = torch.sigmoid(logits + self.router_biases)
         weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)

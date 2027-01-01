@@ -840,3 +840,144 @@ def test_cpu_moe_sparse_wdown_64b_route_tile128_parity_and_determinism(h: int, b
         assert torch.all(y_col_mt[-1] == 0)
     rel_err = (y_row.float() - y_col_mt.float()).abs().mean().item() / max(1e-6, y_row.float().abs().mean().item())
     assert rel_err < 1e-3, f"h={h} bs={bs} t={num_threads} rel_err={rel_err}"
+
+
+@pytest.mark.parametrize("layout", ["row", "col"])
+@pytest.mark.parametrize("bs", [2, 3, 4])
+@pytest.mark.parametrize("isa_override", [None, "avx512"])
+def test_cpu_moe_dot2_multi_cancellation_batch_invariance(layout: str, bs: int, isa_override: str | None, monkeypatch):
+    """Exact cancellation regression test: bs=1 vs bs=2/3/4 colliding on expert 0 must be bit-exact.
+
+    Verifies separate even/odd block accumulators and post-pair scale FMA preserve
+    (2^25 - 2^25) + 1 = 1 on AVX-512 paths (including forcing avx512 so Zen 5 does not bypass via BF16)
+    and bit-exact batch invariance across all ISAs (AVX-512, AVX2, scalar) on both row and col layouts.
+    """
+    from types import SimpleNamespace
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    if isa_override is None:
+        monkeypatch.delenv("FREETOKEN_CPU_MOE_ISA", raising=False)
+    else:
+        monkeypatch.setenv("FREETOKEN_CPU_MOE_ISA", isa_override)
+    h, inter, num_experts, top_k = 768, 4096, 2, 1
+    gu = torch.zeros((num_experts, inter, h // 2), dtype=torch.uint8)
+    gus = torch.full((num_experts, inter, h // 32), 127, dtype=torch.uint8)
+    dn = torch.zeros((num_experts, h, inter // 2), dtype=torch.uint8)
+    dns = torch.full((num_experts, h, inter // 32), 127, dtype=torch.uint8)
+    gu[0, 0, [0, 16, 32]] = 2  # E2M1 code 2 == 1.0 on even lanes of blocks 0, 1, 2
+    gus[0, 0, [0, 2]] = 152    # 2^(152-127) = 2^25 on even blocks 0 and 2; block 1 stays 2^0 = 1
+    dn[0, :, 0] = 2            # E2M1 code 2 == 1.0 at i=0 across all H outputs
+    if layout == "col":
+        dn_use = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+        _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_use.numpy(), num_experts, h, inter)
+        dns_use = dns.transpose(-1, -2).contiguous()
+    else:
+        dn_use, dns_use = dn, dns
+
+    cache = SimpleNamespace(
+        num_layers=1,
+        num_experts=num_experts,
+        quant_format="mxfp4_crelu2",
+        bank_sources={"gate_up": [gu], "gate_up_scale": [gus], "down": [dn_use], "down_scale": [dns_use]},
+    )
+    ex = CpuMoeExecutor(
+        cache, top_k=top_k, activation="clamped_relu2_no_mul",
+        apply_router_weight_on_input=False, num_threads=2, max_tokens=4,
+        device=torch.device("cpu"), swiglu_limit=7.0,
+    )
+    x_one = torch.zeros((1, h), dtype=torch.bfloat16)
+    x_one[0, 0] = 1.0
+    x_one[0, 32] = 1.0
+    x_one[0, 64] = -1.0
+
+    def _eval(n_tok: int) -> torch.Tensor:
+        ex._io["x"][:n_tok].copy_(x_one.expand(n_tok, h))
+        ex._io["ids"][:n_tok].fill_(0)
+        ex._io["w"][:n_tok].fill_(1.0)
+        ex._ext.run(0, n_tok)
+        return ex._io["y"][:n_tok].clone()
+
+    y1 = _eval(1)
+    ym = _eval(bs)
+    y1_again = _eval(1)
+    if "avx512" in ex._ext.isa_name():
+        assert torch.all(y1 == 1.0), f"isa={ex._ext.isa_name()} expected 1.0 under even/odd cancellation, got {y1[0, :4]}"
+    assert torch.equal(y1, y1_again)
+    for t in range(bs):
+        assert torch.equal(ym[t : t + 1], y1), f"isa={ex._ext.isa_name()} layout={layout} bs={bs} tok={t} mismatch"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("h,inter,bs", [(768, 4096, 4), (768, 4096, 2), (768, 4096, 1), (256, 96, 4), (256, 288, 3)])
+def test_gpu_fused_crelu2_shared_gateup_ffs_parity_and_edges(h: int, inter: int, bs: int, monkeypatch):
+    """Verify Block 3B 3-kernel fused crelu2 decode (shared colliding gate_up + ffs down_col + fused sum):
+    - matches GPU_SPARSE_DOWN=0 within BF16 tolerance across split-K, unsplit, and odd nb (I=96, 288)
+    - handles colliding slots, duplicate-within-same-token slots, all-inactive (-1) batches
+    - keeps routed_experts_crelu2_split intact and CUDA-graph capture/replay bit-exact.
+    """
+    from freetoken.kernel import _cpu_moe
+    from freetoken.moe.fused_crelu2 import routed_experts_crelu2, routed_experts_crelu2_split
+
+    num_experts, top_k = 16, 10
+    gu, gus, dn, dns = _make_synthetic_mxfp4_crelu2(num_experts=num_experts, h=h, inter=inter, seed=503 + h + inter + bs)
+    dn_col = torch.empty((num_experts, inter, h // 2), dtype=torch.uint8)
+    _cpu_moe.repack_mxfp4_down_col(dn.numpy(), dn_col.numpy(), num_experts, h, inter)
+    dns_col = dns.transpose(-1, -2).contiguous()
+
+    dev = torch.device("cuda")
+    gu_g, gus_g = gu.to(dev), gus.to(dev)
+    dnc_g, dnsc_g = dn_col.to(dev), dns_col.to(dev)
+    torch.manual_seed(601 + bs)
+    x = (torch.randn(bs, h, dtype=torch.float32, device=dev) * 0.25).to(torch.bfloat16)
+    tw = torch.linspace(0.05, 0.15, bs * top_k, dtype=torch.float32, device=dev).view(bs, top_k)
+
+    # 1. Colliding slots + inactive (-1) slots
+    ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(bs)]).to(torch.int32).to(dev)
+    if bs >= 2:
+        ids[1, :4] = ids[0, :4]
+    if bs >= 3:
+        ids[2, :2] = ids[0, :2]
+    ids[0, -1] = -1
+
+    monkeypatch.setenv("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "0")
+    y_dense = routed_experts_crelu2(x, ids, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    monkeypatch.setenv("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "1")
+    y_fused = routed_experts_crelu2(x, ids, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    rel = (y_dense.float() - y_fused.float()).abs().mean().item() / max(1e-6, y_dense.float().abs().mean().item())
+    assert rel < 1e-3, f"h={h} inter={inter} bs={bs} rel={rel}"
+
+    # 2. Adversarial duplicate slot within the SAME token
+    ids_dup = ids.clone()
+    ids_dup[0, 1] = ids_dup[0, 0]
+    monkeypatch.setenv("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "0")
+    y_dup_ref = routed_experts_crelu2(x, ids_dup, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    monkeypatch.setenv("FREETOKEN_CRELU2_GPU_SPARSE_DOWN", "1")
+    y_dup_got = routed_experts_crelu2(x, ids_dup, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    rel_dup = (y_dup_ref.float() - y_dup_got.float()).abs().mean().item() / max(1e-6, y_dup_ref.float().abs().mean().item())
+    assert rel_dup < 1e-3, f"dup-in-token rel={rel_dup}"
+
+    # 3. All-inactive (-1) batch -> exact zeros
+    ids_neg = torch.full((bs, top_k), -1, dtype=torch.int32, device=dev)
+    y_neg = routed_experts_crelu2(x, ids_neg, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    assert torch.all(y_neg == 0)
+
+    # 4. Split-pass caller keeps complementary per-route merge intact
+    res_mask = torch.zeros(bs * top_k, dtype=torch.int32, device=dev)
+    res_mask[::2] = 1
+    y_split = routed_experts_crelu2_split(x, ids, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0, res_mask, lambda: None)
+    rel_sp = (y_fused.float() - y_split.float()).abs().mean().item() / max(1e-6, y_fused.float().abs().mean().item())
+    assert rel_sp < 1e-3, f"split rel={rel_sp}"
+
+    # 5. CUDA-graph capture + replay bit-exactness
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
+        _ = routed_experts_crelu2(x, ids, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    torch.cuda.current_stream().wait_stream(s_cap)
+    g_cap = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_cap, stream=s_cap):
+        y_graph = routed_experts_crelu2(x, ids, tw, gu_g, gus_g, dnc_g, dnsc_g, 7.0)
+    g_cap.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(y_graph, y_fused)
