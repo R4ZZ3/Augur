@@ -255,9 +255,10 @@ class MistralLarge5MTPDraft(BaseOP):
     ) -> torch.Tensor:
         """Draft hidden of each row from the embedding of its token and the hidden of the position before it.
 
-        When ``output_rows`` (1-D int64 device indices into ``0..T-1``) is provided, attention still
-        runs on all ``T`` rows so every shifted KV entry is written, then the strictly tokenwise
-        FFN/MoE and final norm execute only on ``output_rows``.
+        When ``output_rows`` (1-D int64 device indices into ``0..T-1``) is provided, all ``T`` rows
+        still write shifted KV entries; under ``FREETOKEN_MTP_STATE_ONLY_PREFILL=1`` on unquantized
+        prefill KV, only ``output_rows`` run Q/attention (returning empty on empty ``output_rows``),
+        and the strictly tokenwise FFN/MoE and final norm execute only on ``output_rows``.
         """
         x = self.mtp_linear.forward(
             torch.cat([self.mtp_norm_e.forward(embeds), self.mtp_norm_h.forward(prev_hidden)], dim=-1)
@@ -268,6 +269,24 @@ class MistralLarge5MTPDraft(BaseOP):
         # while the shortcut routed MoE reads pre-attention `x` (shortcut_moe_pos1).
         from freetoken.core import get_global_ctx
         from .model import _crelu2
+
+        use_state_only = (
+            output_rows is not None
+            and os.environ.get("FREETOKEN_MTP_STATE_ONLY_PREFILL", "0").strip().lower() in ("1", "true", "yes", "on")
+            and hasattr(layer.attention, "forward_prefill_selected")
+            and not getattr(layer.attention, "sparse", False)
+            and getattr(layer.attention, "indexer", None) is None
+        )
+        if use_state_only and get_global_ctx().batch.is_prefill:
+            attn_out = layer.attention.forward_prefill_selected(layer.attention_norm.forward(x), output_rows)
+            if output_rows.numel() == 0:
+                return attn_out
+            x = x.index_select(0, output_rows)
+            s = x + attn_out
+            ffn_in = layer.ffn_norm.forward(s)
+            shortcut_in = layer.shortcut_moe_pre_norm.forward(x)
+            routed, shared = layer._moe_forward(ffn_in, shortcut_in)
+            return self.mtp_norm.forward(s + routed + shared)
 
         if getattr(layer, "_premixer_overlap", False) and not get_global_ctx().batch.is_prefill:
             if output_rows is None:
