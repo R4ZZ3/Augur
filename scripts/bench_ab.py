@@ -59,6 +59,7 @@ OFF_TRACK1_ENV = {
     "FREETOKEN_SPEC_EMA_ONLY": "0",
     "FREETOKEN_SPEC_HYBRID_3WAY": "0",
     "FREETOKEN_SPEC_ADMIT_GATE": "0",
+    "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
     "FREETOKEN_SPEC_VICTIM_QUEUE": "0",
     "FREETOKEN_SPEC_AUTO_SPLIT": "0",
     "FREETOKEN_MTP_OFFLOAD_SLOTS": "0",
@@ -1037,6 +1038,7 @@ def main() -> int:
             f"`TILE={common_env.get('FREETOKEN_ML5_PREFILL_TILE', '0')}` | "
             f"Arm B: `OVERLAP_RES={augur_env.get('FREETOKEN_OVERLAP_RESIDENT', '0')}`, "
             f"`SCRATCH={augur_env.get('FREETOKEN_SPEC_FETCH_SCRATCH', '4')}`, "
+            f"`ADMIT_MARGIN={augur_env.get('FREETOKEN_SPEC_ADMIT_MARGIN', '0.0')}`, "
             f"`MIN_ROWS={augur_env.get('FREETOKEN_SPEC_SCRATCH_MIN_ROWS', '2')}`, "
             f"`SCAN_ALL={augur_env.get('FREETOKEN_SPEC_SCAN_ALL_MISSES', '0')}`, "
             f"`AUTO_SPLIT={augur_env.get('FREETOKEN_SPEC_AUTO_SPLIT', '0')}`"

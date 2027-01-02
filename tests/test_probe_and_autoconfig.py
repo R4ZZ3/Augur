@@ -2647,3 +2647,45 @@ def test_resolve_token_map_path_and_nemochonk_optout(monkeypatch, tmp_path, caps
     assert doc_fb16["fallback_lru_argv"] is not None
     assert "--speculative-token-map" not in doc_fb16["fallback_lru_argv"]
     assert doc_fb16["fallback_lru_argv"][doc_fb16["fallback_lru_argv"].index("--moe-cache-size") + 1] == "1216"
+
+
+def test_nemochonk_admit_margin_and_zero_scratch_override(monkeypatch):
+    """Verify FREETOKEN_SPEC_ADMIT_MARGIN and FREETOKEN_SPEC_FETCH_SCRATCH=0 validate and isolate to Arm B."""
+    import os
+    from types import SimpleNamespace
+
+    bench_ab = _load_bench_ab()
+    monkeypatch.setattr(bench_ab, "detect_platform", lambda: "Windows Native")
+    monkeypatch.setenv("FREETOKEN_SPEC_ADMIT_MARGIN", "-0.10")
+    monkeypatch.setenv("FREETOKEN_SPEC_FETCH_SCRATCH", "0")
+    args = SimpleNamespace(
+        preset="nemochonk-nano-95b",
+        model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        draft=None, predictor="auto", profile=None, slots=0, auto_slots_b=False,
+        memory_ratio=None, num_pages=None, max_seq_len=None, max_fetch=None,
+        max_prefill_length=None, embed_weights=None, pin_budget_gb=None,
+        ple_backend=None, ple_cache_mb=None,
+    )
+    _, cenv, aenv = bench_ab.build_preset(args, 16376, ram_gib=(64.0, 54.0))
+    env_a = {**os.environ, **cenv, **bench_ab.OFF_TRACK1_ENV}
+    env_b = {**os.environ, **cenv, **aenv}
+    assert env_a["FREETOKEN_SPEC_ADMIT_MARGIN"] == "0.0"
+    assert env_a["FREETOKEN_SPEC_FETCH_SCRATCH"] == "0"
+    assert env_b["FREETOKEN_SPEC_ADMIT_MARGIN"] == "-0.1"
+    assert env_b["FREETOKEN_SPEC_FETCH_SCRATCH"] == "0"
+
+    for raw_ok, exp_ok in (("-0.5", "-0.5"), ("0.5", "0.5"), ("-0.1234567", "-0.1234567"), ("-0.0", "0.0")):
+        monkeypatch.setenv("FREETOKEN_SPEC_ADMIT_MARGIN", raw_ok)
+        doc_ok = recommend_profile(
+            _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+            preset="nemochonk-nano-95b",
+        )
+        assert doc_ok["settings"]["recommended_env"]["FREETOKEN_SPEC_ADMIT_MARGIN"] == exp_ok
+
+    for bad in ("-0.6", "0.6", "nan", "inf", "bogus"):
+        monkeypatch.setenv("FREETOKEN_SPEC_ADMIT_MARGIN", bad)
+        with pytest.raises(ValueError, match="FREETOKEN_SPEC_ADMIT_MARGIN"):
+            recommend_profile(
+                _hw(platform_name="Windows Native", is_wddm=True, vram_gib=16.0, ram_total_gib=64.0, ram_avail_gib=54.0),
+                preset="nemochonk-nano-95b",
+            )
