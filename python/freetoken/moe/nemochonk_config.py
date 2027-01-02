@@ -108,6 +108,27 @@ def _parse_int_flag(
     return val
 
 
+def _parse_float_range(
+    name: str,
+    raw: str | None,
+    default: float,
+    *,
+    min_val: float,
+    max_val: float,
+) -> str:
+    if raw is None or raw.strip() == "":
+        return "0.0" if default == 0.0 else str(default)
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a finite float in [{min_val:g}, {max_val:g}] (got {raw!r})") from exc
+    if not (math.isfinite(val) and min_val <= val <= max_val):
+        raise ValueError(f"{name} must be a finite float in [{min_val:g}, {max_val:g}] (got {raw!r})")
+    if val == 0.0:
+        return "0.0"
+    return str(val)
+
+
 def _parse_float_positive(name: str, raw: str | float | int | None) -> float | None:
     if raw is None:
         return None
@@ -486,6 +507,13 @@ def resolve_nemochonk_launch(
 
     # Track 1 Arm-B-only validated overrides (OFF_TRACK1_ENV always zeros these on Arm A)
     auto_split = _parse_bool_flag("FREETOKEN_SPEC_AUTO_SPLIT", src_env.get("FREETOKEN_SPEC_AUTO_SPLIT"), "0")
+    admit_margin = _parse_float_range(
+        "FREETOKEN_SPEC_ADMIT_MARGIN",
+        src_env.get("FREETOKEN_SPEC_ADMIT_MARGIN"),
+        0.0,
+        min_val=-0.5,
+        max_val=0.5,
+    )
     fetch_scratch = _parse_int_flag(
         "FREETOKEN_SPEC_FETCH_SCRATCH",
         src_env.get("FREETOKEN_SPEC_FETCH_SCRATCH"),
@@ -578,7 +606,7 @@ def resolve_nemochonk_launch(
         "FREETOKEN_SPEC_CONF_MIN_ROWS": "1",
         "FREETOKEN_SPEC_HYBRID_3WAY": "1",
         "FREETOKEN_SPEC_ADMIT_GATE": "1",
-        "FREETOKEN_SPEC_ADMIT_MARGIN": "0.0",
+        "FREETOKEN_SPEC_ADMIT_MARGIN": admit_margin,
         "FREETOKEN_SPEC_VICTIM_QUEUE": "1",
         "FREETOKEN_OVERLAP_RESIDENT": overlap_resident,
         "FREETOKEN_SPEC_ROW_WEIGHT": "1.0",
